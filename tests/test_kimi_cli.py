@@ -1,5 +1,6 @@
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -12,6 +13,7 @@ from blackhole_agent.kernels.kimi_cli import (
     KimiCliConfig,
     KimiCliKernel,
     KimiCommandLineTooLong,
+    allocate_run_artifact_paths,
     build_kimi_command,
     build_kimi_provider_preflight,
     extract_kimi_stream,
@@ -103,6 +105,31 @@ def test_cmd_shim_does_not_spawn_a_prompt_past_the_cmd_limit(tmp_path, monkeypat
     assert artifact["returncode"] == 1
     assert "命令行太长" in artifact["stderr_tail"]
     assert "x" * 9000 not in json.dumps(artifact)
+
+
+def test_overlapping_launches_reserve_their_own_prompt_before_writing(tmp_path):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        records = list(pool.map(lambda _: allocate_run_artifact_paths(tmp_path, "same-second"), range(8)))
+    assert len({task for task, _, _ in records}) == len(records)
+    assert all(task.is_file() for task, _, _ in records)
+
+
+def test_oversized_route_still_refused_with_file_transport(tmp_path):
+    # A local npm layout with an existing task file. Moving the prompt cannot shrink the model option.
+    entry = tmp_path / "node_modules/@moonshot-ai/kimi-code/dist/main.mjs"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    shim = tmp_path / "node_modules/.bin/kimi.CMD"
+    shim.parent.mkdir()
+    shim.touch()
+    (shim.parent / "node.exe").touch()
+    task = tmp_path / "task.md"
+    task.write_bytes(b"hello")
+    config = KimiCliConfig(kimi_bin=str(shim), model="m" * 34000)
+    local_command = build_kimi_command(KimiCliConfig(kimi_bin=str(shim)), prompt="hello")
+    assert local_command[:2] == [str(shim.parent / "node.exe"), str(entry)]
+    with pytest.raises(KimiCommandLineTooLong):
+        build_kimi_command(config, prompt="hello", task_path=task)
 
 
 def test_kimi_kernel_writes_artifacts_extracts_session_and_redacts_recorded_prompt(tmp_path, monkeypatch):

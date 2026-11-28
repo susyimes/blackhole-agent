@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import quote
 
+from blackhole_agent.file_guard import atomic_write_text
 from blackhole_agent.process_capture import run_captured_process
 
 # Bound at import time: tests that monkeypatch the subprocess module attribute
@@ -21,6 +23,18 @@ _DEFAULT_COMMAND_RUNNER = subprocess.run
 CMD_COMMAND_LINE_LIMIT = 8191
 CREATE_PROCESS_COMMAND_LINE_LIMIT = 32767
 _COMMAND_LINE_TOO_LONG_STDERR = "命令行太长。\nThe command line is too long.\n"
+
+# Kimi's npm entry point accepts a string argument. Load that argument inside
+# Node when it cannot travel in the OS argv. The task is always data.
+_PROMPT_FILE_PRELOAD = "--import=data:text/javascript," + quote("""
+import { readFileSync } from 'node:fs';
+const ownFlag = process.execArgv.indexOf('--import=' + import.meta.url);
+if (ownFlag !== -1) process.execArgv.splice(ownFlag, 1);
+if (process.argv.at(-2) === '--blackhole-prompt-file') {
+    const prompt = readFileSync(process.argv.at(-1), 'utf8');
+    process.argv.splice(-2, 2, '--prompt', prompt);
+}
+""".strip(), safe="")
 
 
 class KimiCommandLineTooLong(RuntimeError):
@@ -37,11 +51,11 @@ def windows_command_line_limit(executable: str) -> int:
 
     if Path(executable).suffix.lower() in {".cmd", ".bat"}:
         return CMD_COMMAND_LINE_LIMIT
-    return CREATE_PROCESS_COMMAND_LINE_LIMIT
+    return CREATE_PROCESS_COMMAND_LINE_LIMIT - 1  # CreateProcessW counts the terminating NUL.
 
 
 def command_line_length(command: list[str]) -> int:
-    return len(subprocess.list2cmdline([str(part) for part in command]))
+    return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2
 
 
 @dataclass(frozen=True)
@@ -97,41 +111,24 @@ class KimiCliKernel:
         output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         task_path, last_message_path, result_path = allocate_run_artifact_paths(output_dir, timestamp)
-        task_path.write_text(task, encoding="utf-8")
+        task_path.write_bytes(task.encode("utf-8"))  # Preserve mixed line endings for the CLI.
 
         provider_preflight = build_kimi_provider_preflight(self.config)
-        preflight_path = output_dir / f"kimi-provider-preflight-{timestamp}.json"
+        suffix = result_path.stem.removeprefix("kimi-run-")
+        preflight_path = output_dir / f"kimi-provider-preflight-{suffix}.json"
         preflight_text = json.dumps(provider_preflight, indent=2, sort_keys=True) + "\n"
-        preflight_path.write_text(preflight_text, encoding="utf-8")
-        (output_dir / "latest-kimi-provider-preflight.json").write_text(
-            preflight_text,
-            encoding="utf-8",
-        )
+        atomic_write_text(preflight_path, preflight_text)
+        atomic_write_text(output_dir / "latest-kimi-provider-preflight.json", preflight_text)
         if not provider_preflight["ok"]:
             diagnostics = "; ".join(str(item) for item in provider_preflight["diagnostics"])
             raise ValueError(f"Kimi provider/config preflight failed: {diagnostics}")
 
-        try:
-            invocation_command = build_kimi_command(self.config, prompt=task)
-        except KimiCommandLineTooLong as overflow:
-            self._record_unspawned_overflow(
-                task_path=task_path,
-                last_message_path=last_message_path,
-                result_path=result_path,
-                output_dir=output_dir,
-                cwd=cwd,
-                provider_preflight=provider_preflight,
-            )
-            raise RuntimeError(
-                "Kimi CLI failed with exit code 1; the command line is too long. 命令行太长。"
-            ) from overflow
-        recorded_command = redact_prompt_argument(invocation_command, task_path=task_path)
         timed_out = False
+        overflow = None
         try:
+            invocation_command = build_kimi_command(self.config, prompt=task, task_path=task_path)
+            recorded_command = redact_prompt_argument(invocation_command, task_path=task_path)
             if self._command_runner is _DEFAULT_COMMAND_RUNNER:
-                # Production path: own the kernel process tree and capture to
-                # files so a timed-out turn cannot hang on an inherited-pipe
-                # EOF wait or leave descendants writing after return.
                 completed = run_captured_process(invocation_command, cwd=cwd, timeout=timeout_seconds)
             else:
                 completed = self._command_runner(
@@ -146,6 +143,10 @@ class KimiCliKernel:
             returncode = int(completed.returncode)
             stdout = completed.stdout or ""
             stderr = completed.stderr or ""
+        except KimiCommandLineTooLong as error:
+            overflow = error
+            recorded_command = ["<not-spawned>", "--prompt", f"<prompt stored at {task_path}>"]
+            returncode, stdout, stderr = 1, "", _COMMAND_LINE_TOO_LONG_STDERR
         except subprocess.TimeoutExpired as error:
             timed_out = True
             returncode = 124
@@ -153,7 +154,7 @@ class KimiCliKernel:
             stderr = timeout_text(error.stderr) or f"Timed out after {timeout_seconds} seconds."
 
         last_message, streamed_session_id, tool_titles = extract_kimi_stream(stdout)
-        session_id = streamed_session_id or str(self.config.resume_session_id or "")
+        session_id = "" if overflow else streamed_session_id or str(self.config.resume_session_id or "")
         if last_message:
             last_message_path.write_text(last_message, encoding="utf-8")
         result = KimiCliRunResult(
@@ -172,9 +173,11 @@ class KimiCliKernel:
         )
         payload = serialize_run_result(result, cwd=cwd)
         result_text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        result_path.write_text(result_text, encoding="utf-8")
-        (output_dir / "latest-kimi-run.json").write_text(result_text, encoding="utf-8")
+        atomic_write_text(result_path, result_text)
+        atomic_write_text(output_dir / "latest-kimi-run.json", result_text)
 
+        if overflow:
+            raise RuntimeError("Kimi CLI failed with exit code 1; the command line is too long. 命令行太长。") from overflow
         if result.timed_out:
             raise TimeoutError(
                 f"Kimi CLI timed out after {timeout_seconds} seconds; result details were written to {result_path}."
@@ -189,36 +192,6 @@ class KimiCliKernel:
             raise RuntimeError(f"Kimi CLI returned no final message; result details were written to {result_path}.")
         return result
 
-    def _record_unspawned_overflow(
-        self,
-        *,
-        task_path: Path,
-        last_message_path: Path,
-        result_path: Path,
-        output_dir: Path,
-        cwd: Path,
-        provider_preflight: dict[str, Any],
-    ) -> None:
-        """Write the harvested death without starting the overflowing process."""
-
-        result = KimiCliRunResult(
-            command=["<not-spawned>", "--prompt", f"<prompt stored at {task_path}>"],
-            provider_preflight=provider_preflight,
-            returncode=1,
-            timed_out=False,
-            task_path=task_path,
-            last_message_path=last_message_path,
-            result_path=result_path,
-            stdout_tail="",
-            stderr_tail=_COMMAND_LINE_TOO_LONG_STDERR,
-            last_message="",
-            session_id="",
-            tool_titles=(),
-        )
-        result_text = json.dumps(serialize_run_result(result, cwd=cwd), indent=2, sort_keys=True) + "\n"
-        result_path.write_text(result_text, encoding="utf-8")
-        (output_dir / "latest-kimi-run.json").write_text(result_text, encoding="utf-8")
-
 
 def allocate_run_artifact_paths(output_dir: Path, timestamp: str) -> tuple[Path, Path, Path]:
     for index in range(1000):
@@ -226,42 +199,59 @@ def allocate_run_artifact_paths(output_dir: Path, timestamp: str) -> tuple[Path,
         task_path = output_dir / f"kimi-task-{suffix}.md"
         last_message_path = output_dir / f"kimi-last-message-{suffix}.md"
         result_path = output_dir / f"kimi-run-{suffix}.json"
-        if not task_path.exists() and not last_message_path.exists() and not result_path.exists():
-            return task_path, last_message_path, result_path
+        if last_message_path.exists() or result_path.exists():
+            continue
+        try:
+            task_path.touch(exist_ok=False)  # Reserve this prompt before another launch can select it.
+        except FileExistsError:
+            continue
+        return task_path, last_message_path, result_path
     raise RuntimeError(f"Could not allocate unique Kimi run artifact paths for timestamp {timestamp}")
 
 
-def build_kimi_command(config: KimiCliConfig, *, prompt: str) -> list[str]:
-    command = resolve_kimi_invocation_prefix(config.kimi_bin)
+def build_kimi_command(config: KimiCliConfig, *, prompt: str, task_path: Path | None = None) -> list[str]:
+    """Use the saved UTF-8 task for an npm launch when the prompt cannot travel in argv."""
+    prefix = resolve_kimi_invocation_prefix(config.kimi_bin)
+    arguments = []
     if config.model:
-        command.extend(["--model", config.model])
+        arguments.extend(["--model", config.model])
     if config.resume_session_id:
-        command.extend(["--session", config.resume_session_id])
-    command.extend(config.extra_args)
-    command.extend(["--output-format", config.output_format, "--prompt", prompt])
-    limit = windows_command_line_limit(command[0] if command else "")
+        arguments.extend(["--session", config.resume_session_id])
+    arguments.extend([*config.extra_args, "--output-format", config.output_format])
+    command = [*prefix, *arguments, "--prompt", prompt]
+    limit = windows_command_line_limit(prefix[0])
     length = command_line_length(command)
+    if task_path is not None and len(prefix) == 2 and (length > limit or "\0" in prompt):
+        node, entrypoint = prefix
+        command = [
+            node, _PROMPT_FILE_PRELOAD, entrypoint, *arguments, "--blackhole-prompt-file", str(task_path.resolve()),
+        ]
+        length = command_line_length(command)
     if length > limit:
-        # The harvested 2026-07-31 runs put a 12KB prompt on kimi.CMD.
-        # cmd.exe printed 命令行太长 and the launch was retried.
         raise KimiCommandLineTooLong(length=length, limit=limit)
     return command
 
 
 def resolve_kimi_invocation_prefix(kimi_bin: str) -> list[str]:
-    """Bypass the Windows npm batch shim so long prompts reach Kimi intact."""
+    """Identify the npm entry point behind a Windows shim or a POSIX bin link."""
 
     resolved_value = shutil.which(kimi_bin) or kimi_bin
     resolved_binary = Path(resolved_value)
-    if resolved_binary.suffix.lower() not in {".cmd", ".bat"}:
-        return [resolved_value]
-
-    entrypoint = resolved_binary.parent / "node_modules" / "@moonshot-ai" / "kimi-code" / "dist" / "main.mjs"
-    bundled_node = resolved_binary.parent / "node.exe"
-    node_binary = str(bundled_node) if bundled_node.is_file() else shutil.which("node")
-    if entrypoint.is_file() and node_binary:
-        return [node_binary, str(entrypoint)]
-    return [str(resolved_binary)]
+    package_entry = Path("@moonshot-ai/kimi-code/dist/main.mjs")
+    if resolved_binary.suffix.lower() in {".cmd", ".bat"}:
+        directory = resolved_binary.parent
+        modules = directory.parent if directory.name == ".bin" else directory / "node_modules"
+        entrypoint = modules / package_entry
+    else:
+        entrypoint = resolved_binary.resolve()
+        if not entrypoint.match(str(package_entry)):
+            return [resolved_value]
+    if entrypoint.is_file():
+        bundled = resolved_binary.parent / "node.exe"
+        node = str(bundled) if bundled.is_file() else shutil.which("node")
+        if node:
+            return [node, str(entrypoint.resolve())]
+    return [resolved_value]
 
 
 def build_kimi_provider_preflight(
@@ -311,7 +301,8 @@ def extract_kimi_stream(stdout: str) -> tuple[str, str, tuple[str, ...]]:
     assistant_messages: list[str] = []
     session_id = ""
     tool_titles: list[str] = []
-    for raw_line in stdout.splitlines():
+    # JSON Lines uses LF. Unicode line and paragraph separators can occur inside a reply.
+    for raw_line in stdout.split("\n"):
         line = raw_line.strip()
         if not line:
             continue
@@ -345,12 +336,9 @@ def extract_kimi_stream(stdout: str) -> tuple[str, str, tuple[str, ...]]:
 
 def redact_prompt_argument(command: list[str], *, task_path: Path) -> list[str]:
     recorded = list(command)
-    try:
-        prompt_index = recorded.index("--prompt") + 1
-    except ValueError:
-        return recorded
-    if prompt_index < len(recorded):
-        recorded[prompt_index] = f"<prompt stored at {task_path}>"
+    for index, argument in enumerate(command[:-1]):
+        if argument in {"-p", "--prompt"}:
+            recorded[index + 1] = f"<prompt stored at {task_path}>"
     return recorded
 
 
