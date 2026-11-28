@@ -1,5 +1,6 @@
 import json
 import os
+from functools import partial
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -28,49 +29,10 @@ from blackhole_agent.loop_login_task import (
     register_loop_restore_at_login,
 )
 from blackhole_agent.mission_selection import assess_mission_selection
+from tests.loop_login_fixtures import RecordingScheduler, seed_orphaned_loop
 
 
-class RecordingScheduler:
-    def __init__(self) -> None:
-        self.tasks: dict[str, dict] = {}
-
-    @staticmethod
-    def _key(payload: dict) -> str:
-        return f"{payload.get('name') or ''}|{payload.get('repo_path') or ''}"
-
-    def __call__(self, payload: dict) -> dict:
-        action = payload.get("action")
-        if action == "list":
-            return {
-                "backend": "test",
-                "listed": True,
-                "tasks": [dict(task) for task in self.tasks.values()],
-            }
-        key = self._key(payload)
-        if action == "unschedule":
-            self.tasks.pop(key, None)
-            return {"backend": "test", "unscheduled": True}
-        self.tasks[key] = dict(payload)
-        return {"backend": "test", "applied": True}
-
-
-def seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
-    path = unbound.continuous_loop_state_path(repo)
-    unbound.save_continuous_loop_state(
-        path,
-        {
-            "loop_id": "login-scrub-test",
-            "status": status,
-            "pid": pid,
-            "orphaned_from_status": "running_mission" if status == "orphaned" else "",
-            "current_mission_id": "unfinished",
-            "current_state_path": str(repo / "mission.json"),
-            "last_error": "preserve diagnostic",
-            "stop_reason": "controller_process_missing" if status == "orphaned" else "operator_stop",
-        },
-    )
-    (repo / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-    return path
+seed_orphaned = partial(seed_orphaned_loop, loop_id="login-scrub-test")
 
 
 def test_builtin_proof_scrubs_swept_artifacts_without_disturbing_live_owner():

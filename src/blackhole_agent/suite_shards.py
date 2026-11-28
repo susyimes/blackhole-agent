@@ -390,6 +390,8 @@ def run_suite_shards(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the unit suite in bounded, resumable shards.")
     parser.add_argument("--repo", default=".", help="repository root containing tests/")
+    parser.add_argument("--replay-promotion", type=Path, metavar="PASS.json",
+                        help="re-run named pytest failures on the two commits in a supervisor pass")
     parser.add_argument("--shards", type=int, default=DEFAULT_SHARD_COUNT, help="number of shards")
     parser.add_argument("--shard-timeout", type=int, default=DEFAULT_SHARD_TIMEOUT, help="per-shard timeout in seconds")
     parser.add_argument("--case-timeout", type=float, default=os.environ.get("BLACKHOLE_PYTEST_CASE_TIMEOUT"),
@@ -398,6 +400,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-resume", action="store_true", help="re-run shards even when the ledger is green")
     parser.add_argument("--no-balance", action="store_true", help="pack round-robin and ignore duration profiles")
     args = parser.parse_args(argv)
+    if args.replay_promotion is not None:
+        from blackhole_agent.promotion_replay import replay_promotion
+
+        report = replay_promotion(Path(args.repo), args.replay_promotion, timeout=args.shard_timeout)
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["ok"] else 1
     if args.case_timeout is not None and (not math.isfinite(args.case_timeout) or args.case_timeout <= 0):
         parser.error("--case-timeout must be positive and finite")
     report = run_suite_shards(

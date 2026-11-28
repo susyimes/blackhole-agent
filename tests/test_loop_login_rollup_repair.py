@@ -1,6 +1,5 @@
 import json
 import os
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -43,30 +42,7 @@ from blackhole_agent.loop_login_sweep import sweep_login_tasks_missing_registrat
 from blackhole_agent.loop_login_tombstone import LOGIN_AUDIT_TOMBSTONE_EVENT
 from blackhole_agent.loop_login_verify import verify_login_audit_rollup
 from blackhole_agent.mission_selection import assess_mission_selection
-
-
-class RecordingScheduler:
-    def __init__(self) -> None:
-        self.tasks: dict[str, dict] = {}
-
-    @staticmethod
-    def _key(payload: dict) -> str:
-        return f"{payload.get('name') or ''}|{payload.get('repo_path') or ''}"
-
-    def __call__(self, payload: dict) -> dict:
-        action = payload.get("action")
-        if action == "list":
-            return {
-                "backend": "test",
-                "listed": True,
-                "tasks": [dict(task) for task in self.tasks.values()],
-            }
-        key = self._key(payload)
-        if action == "unschedule":
-            self.tasks.pop(key, None)
-            return {"backend": "test", "unscheduled": True}
-        self.tasks[key] = dict(payload)
-        return {"backend": "test", "applied": True}
+from tests.loop_login_fixtures import RecordingScheduler, aged_iso
 
 
 def seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
@@ -86,10 +62,6 @@ def seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
         },
     )
     return path
-
-
-def aged_iso(days: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
 
 
 def tombstone(task_name: str, *, pruned_days: int) -> dict:
@@ -206,7 +178,6 @@ def test_drifted_rollup_is_corrected_and_reverified(tmp_path: Path):
 
 def test_repair_merges_duplicate_rollups_and_fixes_counts_and_span(tmp_path: Path):
     path = login_audit_log_path(tmp_path)
-    base = json.dumps(tombstone("kept-task", pruned_days=30), sort_keys=True) + "\n"
 
     def repair_with(lines):
         path.write_text(

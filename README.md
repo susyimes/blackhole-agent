@@ -686,6 +686,21 @@ next invocation. Scheduled callers can set `BLACKHOLE_PYTEST_CASE_TIMEOUT` in se
 With only a shard deadline, `active_at_shard_timeout` identifies the serial case running
 when the budget expired. A timeout during collection has no active case.
 
+To investigate a rejected promotion after its worktree has been removed, replay its failed pytest cases.
+
+```bash
+uv run --extra dev python -m blackhole_agent.suite_shards --repo . --replay-promotion path/to/supervisor-pass.json
+```
+
+The command reads named failures from the pre-merge pytest summary. It checks out the recorded
+target and candidate commits in two temporary local clones. It invokes pytest directly for a serial
+replay of the matching cases using the current Python test dependencies. Both Git objects must still be available.
+Each result includes both observations. A passing target and failing candidate yields `introduced`.
+Two failures with the same source location and diagnostic yield `inherited`. A difference in either
+yields `changed_failure`. A candidate that now passes yields `not_reproduced` when the target
+also ran. Missing tests, skips, setup errors and timeouts yield `inconclusive`. The command exits
+zero when it can classify every named case. `--shard-timeout` limits each pytest run.
+
 Run lint:
 
 ```bash
