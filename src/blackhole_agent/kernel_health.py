@@ -143,6 +143,10 @@ def _read_health_record(repo_path: Path) -> Mapping[str, Any]:
         return {}
 
 
+def load_health_file(path: Path) -> KernelHealth:
+    return KernelHealth.from_dict(_read_health_file(path))
+
+
 def load_kernel_health(repo_path: Path) -> KernelHealth:
     return KernelHealth.from_dict(_read_health_record(repo_path))
 
@@ -168,8 +172,8 @@ def _merge_breaker(
     return current
 
 
-def _persist_health(repo_path: Path, health: KernelHealth, now: datetime | None) -> tuple[Path, tuple[str, ...]]:
-    path = health_path(repo_path)
+def persist_health_file(path: Path, health: KernelHealth, now: datetime | None = None) -> tuple[Path, tuple[str, ...]]:
+    """Merge one caller's observations into the selected durable health record."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_guard(path):
         record = _read_health_file(path)
@@ -195,7 +199,7 @@ def _persist_health(repo_path: Path, health: KernelHealth, now: datetime | None)
 
 def save_kernel_health(repo_path: Path, health: KernelHealth, *, now: datetime | None = None) -> Path:
     """Commit this caller's changes and refresh its in-memory view of every provider."""
-    path, _ = _persist_health(repo_path, health, now)
+    path, _ = persist_health_file(health_path(repo_path), health, now)
     return path
 
 
@@ -284,7 +288,7 @@ def persist_half_open_kernel_health(
     """Persist computed half-open status so the on-disk record is not still open."""
 
     live = health if health is not None else KernelHealth()
-    path, changed = _persist_health(repo_path, live, now)
+    path, changed = persist_health_file(health_path(repo_path), live, now)
     return path, live, changed
 
 

@@ -14,7 +14,7 @@ import shlex
 import subprocess
 import time
 from copy import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -27,6 +27,7 @@ from rich.console import Console
 from blackhole_agent.experience_fuel import harvest_experience, merge_experience_into_proposals
 from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, file_guard, json_text
 from blackhole_agent.github_quota import GitHubQuota
+from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt
 from blackhole_agent.intake_publication import next_digest_archive, publish_intake_batch, recover_intake_batch
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel
@@ -37,8 +38,8 @@ from blackhole_agent.protected_paths import PROTECTED_PATH_INSTRUCTION
 from blackhole_agent.proposal_synthesis import (
     DEFAULT_PROPOSAL_MODE,
     PROPOSAL_MODES,
-    ProposalSynthesisReview,
     build_proposal_evidence_package,
+    rejected_review,
     render_proposal_synthesis_prompt,
     review_llm_proposal_response,
     stable_hash,
@@ -1410,21 +1411,15 @@ def synthesize_digest_proposals(
         )
         review = review_llm_proposal_response(raw_text, evidence_package, mode=normalized_mode)
     except Exception as error:
-        review = ProposalSynthesisReview(
-            schema_version=1,
+        review = rejected_review(
             mode=normalized_mode,
-            status="rejected",
             reason=f"proposal interpretation failed: {error}",
             input_digest_id=str(evidence_package.get("digest_id") or ""),
             input_hash=stable_hash(evidence_package),
             output_hash="",
-            accepted_count=0,
-            rejected_count=0,
-            accepted_candidates=[],
-            rejected_candidates=[],
-            interpretation={},
-            self_model_reading={},
         )
+        if isinstance(error, GrowthProviderDeferred):
+            review = replace(review, status="deferred", reason=str(error))
     write_proposal_synthesis_artifacts(output_dir, evidence_package=evidence_package, review=review)
     if review.status != "accepted":
         return heuristic_proposals
@@ -1469,13 +1464,12 @@ def run_proposal_interpretation_kernel(
         reader = CodexCliKernel(config, command_runner=command_runner)
     else:
         raise ValueError("kernel must be one of: codex, grok, kimi")
-    result = reader.run(
-        render_proposal_synthesis_prompt(evidence_package),
-        cwd=repo_path,
-        output_dir=output_dir / "proposal-synthesis",
-        timeout_seconds=timeout_seconds,
-    )
-    return result.last_message
+    with growth_provider_attempt(output_dir, kernel, model, profile):
+        result = reader.run(
+            render_proposal_synthesis_prompt(evidence_package), cwd=repo_path,
+            output_dir=output_dir / "proposal-synthesis", timeout_seconds=timeout_seconds,
+        )
+        return result.last_message
 
 
 def clamp_llm_candidates_to_proposals(
@@ -3412,30 +3406,21 @@ def run_self_evolution_codex(
     bypass_approvals_and_sandbox: bool = False,
     timeout_seconds: int = 3600,
     command_runner: Any = subprocess.run,
+    allow_dirty: bool | None = None,
 ) -> SelfEvolutionRunResult:
-    config = CodexCliConfig(
-        model=model,
-        profile=profile,
-        require_explicit_route=require_codex_route,
-        sandbox=sandbox,
-        approval_policy=approval_policy,
-        ignore_user_config=ignore_user_config,
+    options = dict(
+        model=model, profile=profile, require_explicit_route=require_codex_route,
+        sandbox=sandbox, approval_policy=approval_policy, ignore_user_config=ignore_user_config,
         bypass_approvals_and_sandbox=bypass_approvals_and_sandbox,
     )
-    kernel = CodexCliKernel(config, command_runner=command_runner)
+    kernel = CodexCliKernel(CodexCliConfig(**options), command_runner=command_runner)
     codex_metadata = {
-        "model": config.model,
-        "profile": config.profile,
-        "require_explicit_route": config.require_explicit_route,
+        **options,
         "claude_sdk_permission_mode": claude_sdk_permission_mode,
         "allow_claude_sdk_auto_permission_mode": allow_claude_sdk_auto_permission_mode,
-        "sandbox": config.sandbox,
-        "approval_policy": config.approval_policy,
-        "ignore_user_config": config.ignore_user_config,
-        "bypass_approvals_and_sandbox": config.bypass_approvals_and_sandbox,
     }
     return _run_evolution_kernel(
-        plan, output_dir, kernel, "codex", codex_metadata, timeout_seconds, command_runner,
+        plan, output_dir, kernel, "codex", codex_metadata, timeout_seconds, command_runner, allow_dirty,
     )
 
 
@@ -3449,6 +3434,7 @@ def run_self_evolution_grok(
     permission_mode: str = "bypassPermissions",
     timeout_seconds: int = 3600,
     command_runner: Any = subprocess.run,
+    allow_dirty: bool | None = None,
 ) -> SelfEvolutionRunResult:
     """Run one self-evolution task through Grok CLI and preserve controller artifacts."""
 
@@ -3471,7 +3457,7 @@ def run_self_evolution_grok(
         "controller_owned_git_actions_denied": ["commit", "push"],
     }
     return _run_evolution_kernel(
-        plan, output_dir, kernel, "grok", grok_metadata, timeout_seconds, command_runner,
+        plan, output_dir, kernel, "grok", grok_metadata, timeout_seconds, command_runner, allow_dirty,
     )
 
 
@@ -3483,6 +3469,7 @@ def run_self_evolution_kimi(
     require_explicit_route: bool = True,
     timeout_seconds: int = 3600,
     command_runner: Any = subprocess.run,
+    allow_dirty: bool | None = None,
 ) -> SelfEvolutionRunResult:
     """Run one self-evolution task through Kimi CLI and preserve controller artifacts."""
 
@@ -3500,7 +3487,7 @@ def run_self_evolution_kimi(
         "native_session_persistence": True,
     }
     return _run_evolution_kernel(
-        plan, output_dir, kernel, "kimi", kimi_metadata, timeout_seconds, command_runner,
+        plan, output_dir, kernel, "kimi", kimi_metadata, timeout_seconds, command_runner, allow_dirty,
     )
 
 
@@ -3512,15 +3499,18 @@ def _run_evolution_kernel(
     metadata: dict[str, Any],
     timeout_seconds: int,
     command_runner: Any,
+    allow_dirty: bool | None,
 ) -> SelfEvolutionRunResult:
-    started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    monotonic_started = time.monotonic()
-    result = kernel.run(
-        plan.task,
-        cwd=Path(plan.repo_path),
-        output_dir=output_dir,
-        timeout_seconds=timeout_seconds,
-    )
+    with growth_provider_attempt(output_dir, name, metadata["model"], metadata.get("profile")):
+        # Direct API callers supply a prepared branch. The CLI supplies its checkout policy.
+        if allow_dirty is not None:
+            prepare_self_evolution_branch(
+                plan, output_dir=output_dir, allow_dirty=allow_dirty, command_runner=command_runner,
+            )
+            console.print(f"Wrote rollback point to [bold green]{output_dir / 'latest-rollback-point.md'}[/bold green]")
+        started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        monotonic_started = time.monotonic()
+        result = kernel.run(plan.task, cwd=Path(plan.repo_path), output_dir=output_dir, timeout_seconds=timeout_seconds)
     finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     elapsed_seconds = round(time.monotonic() - monotonic_started, 3)
     run_result = SelfEvolutionRunResult(
@@ -3642,6 +3632,9 @@ def run_intake_once(
     normalized_repos = ["/".join(parse_repo_spec(repo)) for repo in repo_specs]
     state_file = state_path or output_dir / "state.json"
     memory_file = memory_path or output_dir / "memory.json"
+    billing_directory = (output_dir / BILLING_DIRECTORY).resolve()
+    if any(dest.resolve().is_relative_to(billing_directory) for dest in (state_file, memory_file)):
+        raise ValueError("Intake state and memory paths must be outside the provider billing directory")
     github = client or GitHubEventsClient(token=token)
 
     # A scheduler and a manual poll can share a cursor. Read it under the
@@ -3901,70 +3894,43 @@ def main(
             )
         console.print(f"Wrote {len(result.digest['items'])} item(s) to [bold green]{result.markdown_path}[/bold green]")
         console.print(f"Updated memory at [bold green]{result.memory_path}[/bold green]")
-        if evolution_mode in {"plan", "codex"}:
-            plan = build_self_evolution_plan(
-                result.digest,
-                repo_path=repo_path.resolve(),
-                branch_prefix=branch_prefix,
-                force=force_evolve,
-                extra_instructions=extra_instruction,
-                self_model_path=self_model_path,
-            )
-            if plan is None:
-                console.print("No self-evolution plan created because no proposals matched this pass.")
+        if evolution_mode == "digest":
+            continue
+        plan = build_self_evolution_plan(
+            result.digest, repo_path=repo_path.resolve(), branch_prefix=branch_prefix, force=force_evolve,
+            extra_instructions=extra_instruction, self_model_path=self_model_path,
+        )
+        if plan is None:
+            console.print("No self-evolution plan created because no proposals matched this pass.")
+            continue
+        _, markdown_path = write_self_evolution_plan(output_dir, plan)
+        console.print(f"Wrote self-evolution plan to [bold green]{markdown_path}[/bold green]")
+        if evolution_mode == "plan":
+            continue
+        options = dict(output_dir=output_dir, model=model, timeout_seconds=codex_timeout_seconds, allow_dirty=allow_dirty)
+        try:
+            if kernel == "grok":
+                run_result = run_self_evolution_grok(
+                    plan, **options, require_explicit_route=require_codex_route, sandbox=sandbox,
+                    permission_mode="bypassPermissions" if bypass_approvals_and_sandbox else "dontAsk",
+                )
+            elif kernel == "kimi":
+                run_result = run_self_evolution_kimi(plan, **options, require_explicit_route=require_codex_route)
             else:
-                _, markdown_path = write_self_evolution_plan(output_dir, plan)
-                console.print(f"Wrote self-evolution plan to [bold green]{markdown_path}[/bold green]")
-                if evolution_mode == "codex":
-                    rollback_point = prepare_self_evolution_branch(
-                        plan,
-                        output_dir=output_dir,
-                        allow_dirty=allow_dirty,
-                    )
-                    if rollback_point is not None:
-                        console.print(
-                            "Wrote rollback point to "
-                            f"[bold green]{output_dir / 'latest-rollback-point.md'}[/bold green]"
-                        )
-                    if kernel == "grok":
-                        run_result = run_self_evolution_grok(
-                            plan,
-                            output_dir=output_dir,
-                            model=model,
-                            require_explicit_route=require_codex_route,
-                            sandbox=sandbox,
-                            permission_mode=(
-                                "bypassPermissions" if bypass_approvals_and_sandbox else "dontAsk"
-                            ),
-                            timeout_seconds=codex_timeout_seconds,
-                        )
-                    elif kernel == "kimi":
-                        run_result = run_self_evolution_kimi(
-                            plan,
-                            output_dir=output_dir,
-                            model=model,
-                            require_explicit_route=require_codex_route,
-                            timeout_seconds=codex_timeout_seconds,
-                        )
-                    else:
-                        run_result = run_self_evolution_codex(
-                            plan,
-                            output_dir=output_dir,
-                            model=model,
-                            profile=profile,
-                            require_codex_route=require_codex_route,
-                            claude_sdk_permission_mode=claude_sdk_permission_mode,
-                            allow_claude_sdk_auto_permission_mode=allow_claude_sdk_auto_permission_mode,
-                            sandbox=sandbox,
-                            approval_policy=approval_policy,
-                            ignore_user_config=ignore_user_config,
-                            bypass_approvals_and_sandbox=bypass_approvals_and_sandbox,
-                            timeout_seconds=codex_timeout_seconds,
-                        )
-                    console.print(
-                        f"{kernel.title()} kernel exited with {run_result.returncode}; last message: "
-                        f"[bold green]{run_result.last_message_path}[/bold green]"
-                    )
+                run_result = run_self_evolution_codex(
+                    plan, **options, require_codex_route=require_codex_route, profile=profile, sandbox=sandbox,
+                    claude_sdk_permission_mode=claude_sdk_permission_mode,
+                    allow_claude_sdk_auto_permission_mode=allow_claude_sdk_auto_permission_mode,
+                    approval_policy=approval_policy, ignore_user_config=ignore_user_config,
+                    bypass_approvals_and_sandbox=bypass_approvals_and_sandbox,
+                )
+        except GrowthProviderDeferred as error:
+            console.print(str(error), markup=False)
+            raise typer.Exit(75) from None
+        console.print(
+            f"{kernel.title()} kernel exited with {run_result.returncode}; last message: "
+            f"[bold green]{run_result.last_message_path}[/bold green]"
+        )
 
 
 if __name__ == "__main__":

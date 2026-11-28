@@ -565,6 +565,15 @@ signals -> heuristic proposals -> Codex self-evolution task
 
 The LLM cannot add evidence URLs, remove risk flags, grant permissions, or decide final validation gates. Invalid or unsafe output falls back to heuristic proposals and writes `latest-llm-proposal-review.json`.
 
+When a model provider reports a billing refusal such as HTTP 402, growth remembers it
+in the output directory across scheduler wakes and checkouts. The cooldown applies to
+the selected kernel, model and Codex profile. GitHub polling, heuristic proposals and
+plan generation continue. During cooldown, a mutation request exits with code 75
+before branch creation and prints the retry time. A mutation that already started and encountered the
+refusal keeps its original failure and rollback evidence. After the first six-hour
+cooldown, one caller may try the route again. Overlapping callers receive code 75
+when requesting that mutation. Further refusals extend the wait up to 24 hours.
+
 ## Memory Layer
 
 `blackhole-agent` keeps a small file-backed memory next to `state.json`.

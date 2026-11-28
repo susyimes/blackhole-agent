@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from blackhole_agent.kernels.run_receipt import CliRunResult, record_preflight, reserve_run_paths, tail_text, timeout_text
 from blackhole_agent.process_capture import run_captured_process
 
 _DEFAULT_COMMAND_RUNNER = subprocess.run
@@ -70,19 +71,9 @@ class CodexCliConfig:
 
 
 @dataclass(frozen=True)
-class CodexCliRunResult:
+class CodexCliRunResult(CliRunResult):
     """Result of one Codex CLI kernel invocation."""
 
-    command: list[str]
-    provider_preflight: dict[str, Any]
-    returncode: int
-    timed_out: bool
-    task_path: Path
-    last_message_path: Path
-    result_path: Path
-    stdout_tail: str
-    stderr_tail: str
-    last_message: str
     session_id: str = ""
 
 
@@ -188,16 +179,7 @@ class CodexCliKernel:
         task_path, last_message_path, result_path = allocate_run_artifact_paths(output_dir, timestamp)
         task_path.write_text(task, encoding="utf-8")
         provider_preflight = build_codex_provider_preflight(self.config)
-        provider_preflight_path = output_dir / f"codex-provider-preflight-{timestamp}.json"
-        provider_preflight_text = json.dumps(provider_preflight, indent=2, sort_keys=True) + "\n"
-        provider_preflight_path.write_text(provider_preflight_text, encoding="utf-8")
-        (output_dir / "latest-codex-provider-preflight.json").write_text(
-            provider_preflight_text,
-            encoding="utf-8",
-        )
-        if not provider_preflight["ok"]:
-            diagnostics = "; ".join(str(item) for item in provider_preflight["diagnostics"])
-            raise ValueError(f"Codex provider/config preflight failed: {diagnostics}")
+        record_preflight("codex", result_path, provider_preflight)
 
         command = build_codex_exec_command(
             self.config,
@@ -239,36 +221,13 @@ class CodexCliKernel:
             last_message=last_message,
             session_id=extract_codex_session_id(stdout),
         )
-        payload = serialize_run_result(result, cwd=cwd)
-        result_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        (output_dir / "latest-codex-run.json").write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        if result.timed_out:
-            raise TimeoutError(
-                f"Codex CLI timed out after {timeout_seconds} seconds; "
-                f"result details were written to {result_path}."
-            )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"Codex CLI failed with exit code {result.returncode}; "
-                f"result details were written to {result_path}."
-            )
+        result.save("codex", serialize_run_result(result, cwd=cwd))
+        result.check_exit("Codex", timeout_seconds)
         return result
 
 
 def allocate_run_artifact_paths(output_dir: Path, timestamp: str) -> tuple[Path, Path, Path]:
-    """Return fresh per-run artifact paths, even for multiple runs in one second."""
-
-    for index in range(1000):
-        suffix = timestamp if index == 0 else f"{timestamp}-{index:03d}"
-        task_path = output_dir / f"codex-task-{suffix}.md"
-        last_message_path = output_dir / f"codex-last-message-{suffix}.md"
-        result_path = output_dir / f"codex-run-{suffix}.json"
-        if not task_path.exists() and not last_message_path.exists() and not result_path.exists():
-            return task_path, last_message_path, result_path
-    raise RuntimeError(f"Could not allocate unique Codex run artifact paths for timestamp {timestamp}")
+    return reserve_run_paths("codex", output_dir, timestamp)
 
 
 def build_codex_exec_command(
@@ -639,25 +598,7 @@ def build_ambient_google_preflight(env: Mapping[str, str | None]) -> dict[str, A
 
 
 def serialize_run_result(result: CodexCliRunResult, *, cwd: Path) -> dict[str, Any]:
-    data = asdict(result)
-    for key in ("task_path", "last_message_path", "result_path"):
-        data[key] = str(data[key])
-    data["cwd"] = str(cwd)
-    return data
-
-
-def tail_text(value: str, *, limit: int = 4000) -> str:
-    if len(value) <= limit:
-        return value
-    return value[-limit:]
-
-
-def timeout_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode(errors="replace")
-    return str(value)
+    return result.receipt(cwd)
 
 
 class CodexStreamParagraphAssembler:

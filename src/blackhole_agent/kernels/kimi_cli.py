@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import quote
 
-from blackhole_agent.file_guard import atomic_write_text
+from blackhole_agent.kernels.run_receipt import CliRunResult, record_preflight, reserve_run_paths, tail_text, timeout_text
 from blackhole_agent.process_capture import run_captured_process
 
 # Bound at import time: tests that monkeypatch the subprocess module attribute
@@ -71,19 +71,9 @@ class KimiCliConfig:
 
 
 @dataclass(frozen=True)
-class KimiCliRunResult:
+class KimiCliRunResult(CliRunResult):
     """Result of one native Kimi Code CLI kernel invocation."""
 
-    command: list[str]
-    provider_preflight: dict[str, Any]
-    returncode: int
-    timed_out: bool
-    task_path: Path
-    last_message_path: Path
-    result_path: Path
-    stdout_tail: str
-    stderr_tail: str
-    last_message: str
     session_id: str
     tool_titles: tuple[str, ...]
 
@@ -114,14 +104,7 @@ class KimiCliKernel:
         task_path.write_bytes(task.encode("utf-8"))  # Preserve mixed line endings for the CLI.
 
         provider_preflight = build_kimi_provider_preflight(self.config)
-        suffix = result_path.stem.removeprefix("kimi-run-")
-        preflight_path = output_dir / f"kimi-provider-preflight-{suffix}.json"
-        preflight_text = json.dumps(provider_preflight, indent=2, sort_keys=True) + "\n"
-        atomic_write_text(preflight_path, preflight_text)
-        atomic_write_text(output_dir / "latest-kimi-provider-preflight.json", preflight_text)
-        if not provider_preflight["ok"]:
-            diagnostics = "; ".join(str(item) for item in provider_preflight["diagnostics"])
-            raise ValueError(f"Kimi provider/config preflight failed: {diagnostics}")
+        record_preflight("kimi", result_path, provider_preflight)
 
         timed_out = False
         overflow = None
@@ -171,21 +154,10 @@ class KimiCliKernel:
             session_id=session_id,
             tool_titles=tool_titles,
         )
-        payload = serialize_run_result(result, cwd=cwd)
-        result_text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        atomic_write_text(result_path, result_text)
-        atomic_write_text(output_dir / "latest-kimi-run.json", result_text)
-
+        result.save("kimi", serialize_run_result(result, cwd=cwd))
         if overflow:
             raise RuntimeError("Kimi CLI failed with exit code 1; the command line is too long. 命令行太长。") from overflow
-        if result.timed_out:
-            raise TimeoutError(
-                f"Kimi CLI timed out after {timeout_seconds} seconds; result details were written to {result_path}."
-            )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"Kimi CLI failed with exit code {result.returncode}; result details were written to {result_path}."
-            )
+        result.check_exit("Kimi", timeout_seconds)
         if not result.session_id:
             raise RuntimeError(f"Kimi CLI returned no native session ID; result details were written to {result_path}.")
         if not result.last_message:
@@ -194,19 +166,7 @@ class KimiCliKernel:
 
 
 def allocate_run_artifact_paths(output_dir: Path, timestamp: str) -> tuple[Path, Path, Path]:
-    for index in range(1000):
-        suffix = timestamp if index == 0 else f"{timestamp}-{index:03d}"
-        task_path = output_dir / f"kimi-task-{suffix}.md"
-        last_message_path = output_dir / f"kimi-last-message-{suffix}.md"
-        result_path = output_dir / f"kimi-run-{suffix}.json"
-        if last_message_path.exists() or result_path.exists():
-            continue
-        try:
-            task_path.touch(exist_ok=False)  # Reserve this prompt before another launch can select it.
-        except FileExistsError:
-            continue
-        return task_path, last_message_path, result_path
-    raise RuntimeError(f"Could not allocate unique Kimi run artifact paths for timestamp {timestamp}")
+    return reserve_run_paths("kimi", output_dir, timestamp)
 
 
 def build_kimi_command(config: KimiCliConfig, *, prompt: str, task_path: Path | None = None) -> list[str]:
@@ -343,33 +303,4 @@ def redact_prompt_argument(command: list[str], *, task_path: Path) -> list[str]:
 
 
 def serialize_run_result(result: KimiCliRunResult, *, cwd: Path) -> dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "provider": "kimi_cli",
-        "command": result.command,
-        "cwd": str(cwd),
-        "provider_preflight": result.provider_preflight,
-        "returncode": result.returncode,
-        "timed_out": result.timed_out,
-        "task_path": str(result.task_path),
-        "last_message_path": str(result.last_message_path),
-        "stdout_tail": result.stdout_tail,
-        "stderr_tail": result.stderr_tail,
-        "last_message": result.last_message,
-        "session_id": result.session_id,
-        "tool_titles": list(result.tool_titles),
-    }
-
-
-def timeout_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode(errors="replace")
-    return str(value)
-
-
-def tail_text(value: str, *, limit: int = 4000) -> str:
-    if len(value) <= limit:
-        return value
-    return value[-limit:]
+    return {**result.receipt(cwd, provider="kimi_cli"), "tool_titles": list(result.tool_titles)}

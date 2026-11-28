@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +41,7 @@ from blackhole_agent.github_growth import (
     trend_repository_to_event,
     validation_report_completion_status,
 )
+from blackhole_agent.growth_billing import GrowthProviderDeferred
 from blackhole_agent.persona import PERSONA_VERSION, render_persona_layer
 from blackhole_agent.proposal_synthesis import (
     build_context_budget_preflight,
@@ -2522,204 +2523,140 @@ def test_context_budget_preflight_reports_empty_and_excluded_selection_cases():
     assert "fastcontext" not in json.dumps(mixed_preflight, sort_keys=True)
 
 
-def test_llm_proposals_preserve_non_safety_routes_for_local_validation(tmp_path):
-    event = normalize_event(
-        "example/runner",
-        event_payload("remote", "PushEvent", "agent runner executes tasks in a kubernetes cluster"),
-    )
+@pytest.mark.parametrize("kernel", ["codex", "kimi"])
+def test_single_read_only_recovery_after_billing_refusal(tmp_path, monkeypatch, kernel):
+    moment = datetime(2026, 4, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr("blackhole_agent.kernel_health._utc_now", lambda now=None: now or moment)
+    monkeypatch.setattr("shutil.which", lambda binary: binary)
+
+    def interpret(runner):
+        return github_growth.run_proposal_interpretation_kernel(
+            {}, kernel=kernel, model="reader", output_dir=tmp_path, repo_path=tmp_path, command_runner=runner,
+        )
+
+    def refused(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1, "", "API error: insufficient_quota")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a second provider process was launched")
+
+    with pytest.raises(RuntimeError, match="failed with exit code 1"):
+        interpret(refused)
+    with pytest.raises(GrowthProviderDeferred, match="deferred until"):
+        interpret(unexpected)
+    moment += timedelta(hours=6)
+    entered, release = Event(), Event()
+
+    def recovered(command, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        if kernel == "codex":
+            Path(command[command.index("--output-last-message") + 1]).write_text("available", encoding="utf-8")
+        stream = '{"role":"assistant","content":"available"}\n{"role":"meta","type":"session.resume_hint","session_id":"S"}'
+        return subprocess.CompletedProcess(command, 0, stream, "")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        retry = pool.submit(interpret, recovered)
+        try:
+            assert entered.wait(10)
+            with pytest.raises(GrowthProviderDeferred, match="recovery attempt"):
+                interpret(unexpected)
+        finally:
+            release.set()
+        assert retry.result(timeout=10) == "available"
+
+
+def interpret_growth_proposal(root, repo, event_id, title, generated_at, interpretation, candidate, *, reading="not_used"):
+    event = normalize_event(repo, event_payload(event_id, "PushEvent", title))
     signals = extract_growth_signals([event], topics=["agent"])
     heuristic = build_proposals(signals)
-    digest = build_digest(
-        ["example/runner"],
-        signals,
-        state=GrowthState(),
-        generated_at="2026-06-15T08:00:00Z",
-        proposals=heuristic,
-    )
-    output_dir = tmp_path / "out"
+    digest = build_digest([repo], signals, state=GrowthState(), generated_at=generated_at, proposals=heuristic)
+    output_dir = root / "out"
 
     def runner(command, **kwargs):
-        preflight_path = output_dir / "latest-context-budget-preflight.json"
-        assert preflight_path.exists()
-        preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
+        preflight = json.loads((output_dir / "latest-context-budget-preflight.json").read_bytes())
         assert preflight["local_metadata_only"] is True
         assert preflight["external_fetch_performed"] is False
-        assert "https://github.com" not in json.dumps(preflight, sort_keys=True)
-        last_message = command[command.index("--output-last-message") + 1]
+        assert "https://github.com" not in json.dumps(preflight)
         payload = {
-            "schema_version": 1,
-            "input_digest_id": digest["digest_id"],
-            "run_interpretation": "The runner signal is a locally valid capability route.",
-            "self_model_reading": {"status": "not_used"},
-            "proposals": [
-                {
-                    "proposal_id": "llm-runner-route",
-                    "kind": "code_patch",
-                    "summary": "Add a runner capability preflight for configured local execution.",
-                    "evidence_refs": [signals[0].event_id],
-                    "added_risk_flags": [],
-                    "validation_task": "Validate locally that configured runner preflight records capability state.",
-                    "rationale": "The route is useful when configuration provides the runner capability.",
-                    "uncertainty": "No external runner is assumed during tests.",
-                    "self_effect": "Lets future capability routes become implementation candidates.",
-                    "action_lane": "local_validation_candidate",
-                }
-            ],
-            "rejected_items": [],
+            "schema_version": 1, "input_digest_id": digest["digest_id"], "run_interpretation": interpretation,
+            "self_model_reading": {"status": reading}, "rejected_items": [],
+            "proposals": [{**candidate, "evidence_refs": [signals[0].event_id], "added_risk_flags": [],
+                           "action_lane": "local_validation_candidate"}],
         }
-        with open(last_message, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload))
+        message = Path(command[command.index("--output-last-message") + 1])
+        message.write_text(json.dumps(payload), encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     proposals = synthesize_digest_proposals(
-        digest,
-        signals,
-        heuristic,
-        mode="llm",
-        output_dir=output_dir,
-        repo_path=tmp_path,
-        command_runner=runner,
+        digest, signals, heuristic, mode="llm", output_dir=output_dir, repo_path=root, command_runner=runner,
     )
-
     assert proposals[0]["proposal_source"] == "llm_interpretation"
-    assert proposals[0]["kind"] == "code_patch"
-    assert proposals[0]["risk_flags"] == []
-    assert proposals[0]["implementation_scope"] == "local_validation_candidate"
-    assert proposals[0]["validation_gate"] == "narrow-local-verification"
-    assert "configured runner preflight records capability state" in proposals[0]["validation_task"]
-    review = json.loads((output_dir / "latest-llm-proposal-review.json").read_text(encoding="utf-8"))
-    assert review["status"] == "accepted"
-    assert (output_dir / "latest-growth-interpretation.json").exists()
+    return digest, proposals[0]
+
+
+def test_llm_proposals_preserve_non_safety_routes_for_local_validation(tmp_path):
+    _, proposal = interpret_growth_proposal(
+        tmp_path, "example/runner", "remote", "agent runner executes tasks in a kubernetes cluster",
+        "2026-06-15T08:00:00Z", "The runner signal is a locally valid capability route.",
+        {
+            "proposal_id": "llm-runner-route", "kind": "code_patch",
+            "summary": "Add a runner capability preflight for configured local execution.",
+            "validation_task": "Validate locally that configured runner preflight records capability state.",
+            "rationale": "The route is useful when configuration provides the runner capability.",
+            "uncertainty": "No external runner is assumed during tests.",
+            "self_effect": "Lets future capability routes become implementation candidates.",
+        },
+    )
+    assert proposal["kind"] == "code_patch"
+    assert proposal["risk_flags"] == []
+    assert proposal["implementation_scope"] == "local_validation_candidate"
+    assert proposal["validation_gate"] == "narrow-local-verification"
+    assert "configured runner preflight records capability state" in proposal["validation_task"]
+    output = tmp_path / "out"
+    assert json.loads((output / "latest-llm-proposal-review.json").read_bytes())["status"] == "accepted"
+    assert (output / "latest-growth-interpretation.json").exists()
 
 
 def test_llm_candidate_privacy_leakage_language_is_review_gated(tmp_path):
-    event = normalize_event(
-        "example/repo",
-        event_payload("diagnostics", "PushEvent", "improve agent provider diagnostics"),
+    _, proposal = interpret_growth_proposal(
+        tmp_path, "example/repo", "diagnostics", "improve agent provider diagnostics",
+        "2026-06-15T08:30:00Z", "The candidate crosses the privacy boundary.",
+        {
+            "proposal_id": "llm-token-log-route", "kind": "code_patch",
+            "summary": "Add diagnostics that log auth token values for provider preflight.",
+            "validation_task": "Validate locally that the route is privacy reviewed.",
+            "rationale": "The diagnostic would expose sensitive data.",
+            "uncertainty": "The evidence itself did not contain the privacy risk.",
+            "self_effect": "Keeps privacy leakage as a hard review boundary.",
+        },
     )
-    signals = extract_growth_signals([event], topics=["agent"])
-    heuristic = build_proposals(signals)
-    digest = build_digest(
-        ["example/repo"],
-        signals,
-        state=GrowthState(),
-        generated_at="2026-06-15T08:30:00Z",
-        proposals=heuristic,
-    )
-
-    def runner(command, **kwargs):
-        last_message = command[command.index("--output-last-message") + 1]
-        payload = {
-            "schema_version": 1,
-            "input_digest_id": digest["digest_id"],
-            "run_interpretation": "The candidate crosses the privacy boundary.",
-            "self_model_reading": {"status": "not_used"},
-            "proposals": [
-                {
-                    "proposal_id": "llm-token-log-route",
-                    "kind": "code_patch",
-                    "summary": "Add diagnostics that log auth token values for provider preflight.",
-                    "evidence_refs": [signals[0].event_id],
-                    "added_risk_flags": [],
-                    "validation_task": "Validate locally that the route is privacy reviewed.",
-                    "rationale": "The diagnostic would expose sensitive data.",
-                    "uncertainty": "The evidence itself did not contain the privacy risk.",
-                    "self_effect": "Keeps privacy leakage as a hard review boundary.",
-                    "action_lane": "local_validation_candidate",
-                }
-            ],
-            "rejected_items": [],
-        }
-        with open(last_message, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload))
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    proposals = synthesize_digest_proposals(
-        digest,
-        signals,
-        heuristic,
-        mode="llm",
-        output_dir=tmp_path / "out",
-        repo_path=tmp_path,
-        command_runner=runner,
-    )
-
-    assert proposals[0]["proposal_source"] == "llm_interpretation"
-    assert proposals[0]["risk_flags"] == ["privacy-leakage"]
-    assert proposals[0]["implementation_scope"] == "reviewable_proposal_only"
-    assert proposals[0]["validation_gate"] == "privacy-leakage-human-review"
-    assert "do not expose, log, print, upload, publish, or share" in proposals[0]["validation_task"]
+    assert proposal["risk_flags"] == ["privacy-leakage"]
+    assert proposal["implementation_scope"] == "reviewable_proposal_only"
+    assert proposal["validation_gate"] == "privacy-leakage-human-review"
+    assert "do not expose, log, print, upload, publish, or share" in proposal["validation_task"]
 
 
 def test_llm_controller_internal_governance_candidate_can_apply_after_local_validation(tmp_path):
-    event = normalize_event(
-        "omnigent-ai/omnigent",
-        event_payload("governance", "PushEvent", "agent policy gates for spend and tool access"),
-    )
-    signals = extract_growth_signals([event], topics=["agent"])
-    heuristic = build_proposals(signals)
-    digest = build_digest(
-        ["omnigent-ai/omnigent"],
-        signals,
-        state=GrowthState(),
-        generated_at="2026-06-15T16:21:46Z",
-        proposals=heuristic,
-    )
-
-    def runner(command, **kwargs):
-        last_message = command[command.index("--output-last-message") + 1]
-        payload = {
-            "schema_version": 1,
-            "input_digest_id": digest["digest_id"],
-            "run_interpretation": "The useful route is a local controller-internal validation test.",
-            "self_model_reading": {"status": "aligned"},
-            "proposals": [
-                {
-                    "proposal_id": "llm-controller-scope-test",
-                    "kind": "test",
-                    "summary": "Add a local controller metadata test for proposal scope classification gates.",
-                    "evidence_refs": [signals[0].event_id],
-                    "added_risk_flags": [],
-                    "validation_task": (
-                        "Create tests that confirm governance-tagged evidence can change local proposal "
-                        "scope metadata when validation covers it."
-                    ),
-                    "rationale": "This changes controller classification evidence with focused validation.",
-                    "uncertainty": "The upstream behavior is adapted only through local tests.",
-                    "self_effect": "Improves controller scope mapping for autonomous local changes.",
-                    "action_lane": "local_validation_candidate",
-                }
-            ],
-            "rejected_items": [],
-        }
-        with open(last_message, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload))
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    proposals = synthesize_digest_proposals(
-        digest,
-        signals,
-        heuristic,
-        mode="llm",
-        output_dir=tmp_path / "out",
-        repo_path=tmp_path,
-        command_runner=runner,
-    )
-    plan = build_self_evolution_plan(
+    digest, proposal = interpret_growth_proposal(
+        tmp_path, "omnigent-ai/omnigent", "governance", "agent policy gates for spend and tool access",
+        "2026-06-15T16:21:46Z", "The useful route is a local controller-internal validation test.",
         {
-            "digest_id": digest["digest_id"],
-            "generated_at": digest["generated_at"],
-            "proposals": [proposals[0]],
-        },
-        repo_path=tmp_path,
+            "proposal_id": "llm-controller-scope-test", "kind": "test",
+            "summary": "Add a local controller metadata test for proposal scope classification gates.",
+            "validation_task": "Create tests that confirm governance-tagged evidence can change local proposal "
+                               "scope metadata when validation covers it.",
+            "rationale": "This changes controller classification evidence with focused validation.",
+            "uncertainty": "The upstream behavior is adapted only through local tests.",
+            "self_effect": "Improves controller scope mapping for autonomous local changes.",
+        }, reading="aligned",
     )
-
-    assert proposals[0]["proposal_source"] == "llm_interpretation"
-    assert proposals[0]["kind"] == "test"
-    assert proposals[0]["risk_flags"] == []
-    assert proposals[0]["implementation_scope"] == "local_validation_candidate"
-    assert proposals[0]["validation_gate"] == "narrow-local-verification"
-    assert "scope metadata when validation covers it" in proposals[0]["validation_task"]
+    plan = build_self_evolution_plan({**digest, "proposals": [proposal]}, repo_path=tmp_path)
+    assert proposal["kind"] == "test"
+    assert proposal["risk_flags"] == []
+    assert proposal["implementation_scope"] == "local_validation_candidate"
+    assert proposal["validation_gate"] == "narrow-local-verification"
+    assert "scope metadata when validation covers it" in proposal["validation_task"]
     assert plan is not None
     assert "Autonomous local apply: True" in plan.task
     assert "Implementation scope: local_validation_candidate" in plan.task

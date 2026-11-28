@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from blackhole_agent.kernels.run_receipt import CliRunResult, record_preflight, reserve_run_paths, tail_text, timeout_text
 from blackhole_agent.process_capture import run_captured_process
 
 _DEFAULT_COMMAND_RUNNER = subprocess.run
@@ -48,19 +49,8 @@ class GrokCliConfig:
 
 
 @dataclass(frozen=True)
-class GrokCliRunResult:
+class GrokCliRunResult(CliRunResult):
     """Result of one headless Grok CLI kernel invocation."""
-
-    command: list[str]
-    provider_preflight: dict[str, Any]
-    returncode: int
-    timed_out: bool
-    task_path: Path
-    last_message_path: Path
-    result_path: Path
-    stdout_tail: str
-    stderr_tail: str
-    last_message: str
 
 
 class GrokCliKernel:
@@ -89,13 +79,7 @@ class GrokCliKernel:
         task_path.write_text(task, encoding="utf-8")
 
         provider_preflight = build_grok_provider_preflight(self.config)
-        preflight_path = output_dir / f"grok-provider-preflight-{timestamp}.json"
-        preflight_text = json.dumps(provider_preflight, indent=2, sort_keys=True) + "\n"
-        preflight_path.write_text(preflight_text, encoding="utf-8")
-        (output_dir / "latest-grok-provider-preflight.json").write_text(preflight_text, encoding="utf-8")
-        if not provider_preflight["ok"]:
-            diagnostics = "; ".join(str(item) for item in provider_preflight["diagnostics"])
-            raise ValueError(f"Grok provider/config preflight failed: {diagnostics}")
+        record_preflight("grok", result_path, provider_preflight)
 
         command = build_grok_command(self.config, cwd=cwd, prompt_file=task_path)
         launch_env = grok_launch_environment()
@@ -143,33 +127,15 @@ class GrokCliKernel:
             stderr_tail=tail_text(stderr),
             last_message=last_message,
         )
-        payload = serialize_run_result(result, cwd=cwd)
-        result_text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        result_path.write_text(result_text, encoding="utf-8")
-        (output_dir / "latest-grok-run.json").write_text(result_text, encoding="utf-8")
-
-        if result.timed_out:
-            raise TimeoutError(
-                f"Grok CLI timed out after {timeout_seconds} seconds; result details were written to {result_path}."
-            )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"Grok CLI failed with exit code {result.returncode}; result details were written to {result_path}."
-            )
+        result.save("grok", serialize_run_result(result, cwd=cwd))
+        result.check_exit("Grok", timeout_seconds)
         if not result.last_message:
             raise RuntimeError(f"Grok CLI returned no final message; result details were written to {result_path}.")
         return result
 
 
 def allocate_run_artifact_paths(output_dir: Path, timestamp: str) -> tuple[Path, Path, Path]:
-    for index in range(1000):
-        suffix = timestamp if index == 0 else f"{timestamp}-{index:03d}"
-        task_path = output_dir / f"grok-task-{suffix}.md"
-        last_message_path = output_dir / f"grok-last-message-{suffix}.md"
-        result_path = output_dir / f"grok-run-{suffix}.json"
-        if not task_path.exists() and not last_message_path.exists() and not result_path.exists():
-            return task_path, last_message_path, result_path
-    raise RuntimeError(f"Could not allocate unique Grok run artifact paths for timestamp {timestamp}")
+    return reserve_run_paths("grok", output_dir, timestamp)
 
 
 def normalize_grok_sandbox(value: str) -> str:
@@ -321,31 +287,4 @@ def extract_grok_last_message(stdout: str) -> str:
 
 
 def serialize_run_result(result: GrokCliRunResult, *, cwd: Path) -> dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "provider": "grok_cli",
-        "command": result.command,
-        "cwd": str(cwd),
-        "provider_preflight": result.provider_preflight,
-        "returncode": result.returncode,
-        "timed_out": result.timed_out,
-        "task_path": str(result.task_path),
-        "last_message_path": str(result.last_message_path),
-        "stdout_tail": result.stdout_tail,
-        "stderr_tail": result.stderr_tail,
-        "last_message": result.last_message,
-    }
-
-
-def timeout_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode(errors="replace")
-    return str(value)
-
-
-def tail_text(value: str, *, limit: int = 4000) -> str:
-    if len(value) <= limit:
-        return value
-    return value[-limit:]
+    return result.receipt(cwd, provider="grok_cli")
