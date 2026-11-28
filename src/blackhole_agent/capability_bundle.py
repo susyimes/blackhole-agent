@@ -1,36 +1,7 @@
-"""Portable capability bundles: proved absorbed capabilities transfer between checkouts.
+"""Transfer a proved capability's files and registration in one SHA-256-sealed bundle.
 
-The compounded ledger's absorbed capabilities are invocable only in the
-checkout that absorbed them: the proof record lives in ``capabilities/ledger.json``
-and the vendored tool tree lives under ``capabilities/absorbed/<slug>/``, and
-nothing moves the pair to another workspace. This module closes that gap with
-a **capability bundle** — one self-contained, digest-sealed JSON artifact that
-carries everything a bare checkout needs to serve the capability:
-
-- ``export_capability_bundle`` collects the vendored tool tree (every file,
-  base64-encoded, each with its sha256) plus the ledger registration record
-  into a canonical payload and seals it with a ``bundle_digest`` — a sha256
-  over the canonical payload. The seal is deterministic: exporting the same
-  capability twice from the same tree yields the same digest.
-- ``import_capability_bundle`` verifies the seal and every per-file digest
-  *before writing anything*, refuses duplicate registrations and path
-  traversal, and then **re-proves the capability in the target checkout**:
-  the bundle is staged in a temporary sibling tree, its manifest is
-  re-validated, and every frozen case is re-executed for real under the
-  plane's governed resource bounds. Only when all cases pass does the staged
-  tree move into ``capabilities/absorbed/<slug>/`` and the target ledger
-  register the capability — proved status in the target is earned by local
-  execution, not copied from the source ledger. A sealed-but-misbehaving
-  bundle (valid digests, wrong behavior) is refused with a ``reproof_failed``
-  verdict and the target is left exactly as it was.
-- Imported capabilities are immediately invocable through the existing
-  governed machinery (:func:`blackhole_agent.capability_service.invoke_capability`)
-  — same scrubbed environment, same resource limits — because import
-  reconstructs exactly the on-disk contract the plane already serves.
-- Tampering fails closed: a flipped byte anywhere in the payload or file
-  contents invalidates the seal or a per-file digest, and the import is
-  refused with a ``tampered`` verdict before a single byte lands in the
-  target checkout.
+Imports verify the payload, re-run its frozen cases in private staging and
+publish the tool against the current ledger. Independent proofs can overlap.
 """
 
 from __future__ import annotations
@@ -42,16 +13,18 @@ import json
 import shutil
 import sys
 import tempfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Mapping, Sequence
 
-from blackhole_agent.capability_absorption import load_manifest
-from blackhole_agent.capability_compounder import atomic_write_json, utc_now_iso
+from blackhole_agent.capability_absorption import SLUG_PATTERN, load_manifest
+from blackhole_agent.capability_compounder import atomic_write_json, default_ledger_path, utc_now_iso
 from blackhole_agent.capability_service import (
     ABSORBED_ID_PREFIX,
     absorbed_root,
+    live_ledger_guard,
     _run_governed_case,
 )
+from blackhole_agent.durable_state import durable_read_path, durable_write_path
 from blackhole_agent.process_capture import ResourceLimits
 
 REPROOF_TIMEOUT_SECONDS = 30
@@ -91,12 +64,8 @@ def _digest(payload: Any) -> str:
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
-def _ledger_path(root: Path) -> Path:
-    return root / "capabilities" / "ledger.json"
-
-
 def _load_ledger_document(root: Path) -> dict[str, Any]:
-    path = _ledger_path(root)
+    path = durable_read_path(default_ledger_path(root))
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -125,7 +94,7 @@ def export_capability_bundle(root: Path, capability_id: str, out_path: Path) -> 
     if entry.get("last_proof_exit_code") != 0:
         raise BundleError("not_proved", f"capability is not proved: {capability_id}")
     slug = capability_id[len(ABSORBED_ID_PREFIX):]
-    tool_root = absorbed_root(root) / slug
+    tool_root = durable_read_path(absorbed_root(root) / slug)
     try:
         manifest = load_manifest(tool_root)
     except ValueError as exc:
@@ -178,12 +147,14 @@ def _verify_bundle(bundle: Any) -> dict[str, Any]:
     slug = str(payload.get("slug") or "")
     if not capability_id.startswith(ABSORBED_ID_PREFIX) or capability_id[len(ABSORBED_ID_PREFIX):] != slug:
         raise BundleError("tampered", "capability_id and slug disagree")
+    if not SLUG_PATTERN.fullmatch(slug):
+        raise BundleError("malformed", "invalid capability slug")
     files = payload.get("files")
     if not isinstance(files, dict) or not files:
         raise BundleError("malformed", "bundle carries no files")
     for relative, record in files.items():
         path = PurePosixPath(relative)
-        if path.is_absolute() or ".." in path.parts or not relative:
+        if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in relative or PureWindowsPath(relative).drive:
             raise BundleError("unsafe_path", f"unsafe bundle member path: {relative!r}")
         if not isinstance(record, dict):
             raise BundleError("malformed", f"bundle member {relative!r} is not an object")
@@ -199,13 +170,16 @@ def _verify_bundle(bundle: Any) -> dict[str, Any]:
     return payload
 
 
-def verify_capability_bundle(bundle_path: Path) -> dict[str, Any]:
-    """Verify a bundle file without importing it; returns its identity summary."""
-
+def _read_bundle(path: Path) -> Any:
     try:
-        bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
+        return json.loads(durable_read_path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise BundleError("malformed", f"bundle is not readable JSON: {exc}")
+        raise BundleError("malformed", f"bundle is not readable JSON: {exc}") from exc
+
+
+def verify_capability_bundle(bundle_path: Path) -> dict[str, Any]:
+    """Verify a bundle file and return its identity summary."""
+    bundle = _read_bundle(bundle_path)
     payload = _verify_bundle(bundle)
     return {
         "ok": True,
@@ -238,30 +212,30 @@ def _reproof_staged_tree(
         for index, result in enumerate(results)
         if not result.get("ok")
     ]
-    return {"cases_passed": len(results) - len(failures), "cases_total": len(results), "failures": failures}
+    if failures:
+        raise BundleError("reproof_failed", f"import-time re-proof failed in target checkout: {failures}")
+    return {"cases_passed": len(results), "cases_total": len(results)}
+
+
+def _check_duplicate(document: dict[str, Any], capability_id: str, overwrite: bool) -> None:
+    if not overwrite and capability_id in document["capabilities"]:
+        raise BundleError("duplicate", f"target ledger already registers {capability_id}")
 
 
 def import_capability_bundle_document(
     bundle: Any, target_root: Path, *, overwrite: bool = False
 ) -> dict[str, Any]:
-    """Import a verified in-memory bundle, fail-closed.
-
-    Same contract as :func:`import_capability_bundle`, but the payload is
-    already a JSON object so the live invocation plane can POST it without
-    a staging file. Verification completes before anything is written.
-    """
-
+    """Verify, prove and install a bundle supplied by either the HTTP service or the CLI."""
     payload = _verify_bundle(bundle)
     seal = str(bundle.get("bundle_digest") or "")
     capability_id = str(payload["capability_id"])
     slug = str(payload["slug"])
     target_root = Path(target_root)
-    document = _load_ledger_document(target_root)
-    if capability_id in document["capabilities"] and not overwrite:
-        raise BundleError("duplicate", f"target ledger already registers {capability_id}")
-    parent = absorbed_root(target_root)
-    parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".bundle-staging-", dir=parent))
+    _check_duplicate(_load_ledger_document(target_root), capability_id, overwrite)
+    tool_root = durable_write_path(absorbed_root(target_root) / slug)
+    tool_root.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".bundle-staging-", dir=tool_root.parent))
+    staging, previous = work / "new", work / "previous"
     try:
         for relative, record in payload["files"].items():
             destination = staging / PurePosixPath(relative)
@@ -271,38 +245,41 @@ def import_capability_bundle_document(
             manifest = load_manifest(staging)
         except ValueError as exc:
             raise BundleError("manifest_invalid", f"staged manifest is invalid: {exc}")
+        if manifest["slug"] != slug:
+            raise BundleError("manifest_invalid", "staged manifest and bundle slugs disagree")
         reproof = _reproof_staged_tree(staging, manifest, root=target_root)
-        if reproof["failures"]:
-            raise BundleError(
-                "reproof_failed",
-                f"import-time re-proof failed in target checkout: {reproof['failures']}",
-            )
-        tool_root = parent / slug
-        if tool_root.exists():
-            shutil.rmtree(tool_root)
-        staging.replace(tool_root)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    registration = dict(payload["registration"])
-    registration.update(
-        {
-            "id": capability_id,
-            "last_proof_exit_code": 0,
-            "origin": "capability-bundle-import",
-            "imported_bundle_digest": seal,
-            "import_reproof": {
-                "cases_passed": reproof["cases_passed"],
-                "cases_total": reproof["cases_total"],
-                "proved_at": utc_now_iso(),
-            },
-            "imported_at": utc_now_iso(),
-            "updated_at": utc_now_iso(),
-        }
-    )
-    document["capabilities"][capability_id] = registration
-    document["updated_at"] = utc_now_iso()
-    atomic_write_json(_ledger_path(target_root), document)
+        with live_ledger_guard(target_root):
+            document = _load_ledger_document(target_root)
+            _check_duplicate(document, capability_id, overwrite)
+            current = document["capabilities"].get(capability_id)
+            now = utc_now_iso()
+            registration = {
+                **payload["registration"], "id": capability_id, "last_proof_exit_code": 0,
+                "origin": "capability-bundle-import", "imported_bundle_digest": seal,
+                "import_reproof": {**reproof, "proved_at": now}, "imported_at": now, "updated_at": now,
+            }
+            if isinstance(current, dict):
+                for field in ("resource_limits", "resource_quarantine"):
+                    if field in current:
+                        registration[field] = current[field]
+            document["capabilities"][capability_id] = registration
+            document["updated_at"] = now
+            if tool_root.exists():
+                tool_root.rename(previous)
+            try:
+                staging.rename(tool_root)
+                atomic_write_json(default_ledger_path(target_root), document)
+            except BaseException:
+                if not staging.exists():
+                    tool_root.rename(staging)
+                if previous.exists():
+                    previous.rename(tool_root)
+                raise
+        shutil.rmtree(previous, ignore_errors=True)
+    finally:
+        # Keep the original tree available for recovery if a rollback itself failed.
+        if not previous.exists():
+            shutil.rmtree(work, ignore_errors=True)
     return {
         "ok": True,
         "imported": True,
@@ -310,29 +287,16 @@ def import_capability_bundle_document(
         "target_root": str(target_root),
         "bundle_digest": seal,
         "file_count": len(payload["files"]),
-        "reproof": {"cases_passed": reproof["cases_passed"], "cases_total": reproof["cases_total"]},
+        "reproof": reproof,
     }
 
 
 def import_capability_bundle(
     bundle_path: Path, target_root: Path, *, overwrite: bool = False
 ) -> dict[str, Any]:
-    """Import a verified bundle into a bare target checkout, fail-closed.
+    """Install a bundle file into the target checkout after local re-proof."""
 
-    Verification (seal, per-file digests, path safety, duplicate policy)
-    completes before anything is written. The vendored tree is then staged
-    in a temporary sibling directory and re-proved locally — every frozen
-    manifest case re-executes under the plane's governed resource bounds —
-    so the target's proved status is earned by its own execution evidence.
-    Only a fully re-proved tree moves into place and registers in the
-    target ledger; any earlier failure leaves the target untouched.
-    """
-
-    try:
-        bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise BundleError("malformed", f"bundle is not readable JSON: {exc}")
-    return import_capability_bundle_document(bundle, target_root, overwrite=overwrite)
+    return import_capability_bundle_document(_read_bundle(bundle_path), target_root, overwrite=overwrite)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

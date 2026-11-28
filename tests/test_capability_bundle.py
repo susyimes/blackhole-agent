@@ -12,7 +12,9 @@ from blackhole_agent.capability_bundle import (
     import_capability_bundle_document,
     verify_capability_bundle,
 )
-from blackhole_agent.capability_service import invoke_capability, load_invocable_capabilities
+from blackhole_agent.capability_service import invoke_capability, load_invocable_capabilities, record_resource_quarantine
+
+REVERSER = "capability.absorbed-text-reverser"
 
 _TOOL_PY = """\
 import json
@@ -43,25 +45,21 @@ def _source_workspace(root: Path, *, proof_exit_code: int = 0) -> None:
     tool_root.mkdir(parents=True)
     (tool_root / "absorption.json").write_text(json.dumps(_MANIFEST, indent=2), encoding="utf-8")
     (tool_root / "tool.py").write_text(_TOOL_PY, encoding="utf-8")
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "capabilities": {
-                    "capability.absorbed-text-reverser": {
-                        "id": "capability.absorbed-text-reverser",
-                        "name": "Absorbed external capability: Text Reverser",
-                        "kind": "python",
-                        "description": "Absorbed fixture tool.",
-                        "last_proof_exit_code": proof_exit_code,
-                        "last_proved_at": "2026-09-13T00:00:00Z",
-                    }
-                },
-                "schema_version": 1,
-                "updated_at": "2026-09-13T00:00:00Z",
-            }
-        ),
-        encoding="utf-8",
-    )
+    entry = {
+        "id": REVERSER, "name": "Absorbed external capability: Text Reverser", "kind": "python",
+        "description": "Absorbed fixture tool.", "last_proof_exit_code": proof_exit_code,
+        "last_proved_at": "2026-09-13T00:00:00Z",
+    }
+    ledger = {"capabilities": {REVERSER: entry}, "schema_version": 1, "updated_at": entry["last_proved_at"]}
+    (root / "capabilities/ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+
+
+@pytest.fixture
+def bundle_path(tmp_path: Path) -> Path:
+    source, path = tmp_path / "source", tmp_path / "bundle.json"
+    _source_workspace(source)
+    export_capability_bundle(source, REVERSER, path)
+    return path
 
 
 def test_export_import_roundtrip_invocable(tmp_path: Path) -> None:
@@ -90,14 +88,9 @@ def test_export_import_roundtrip_invocable(tmp_path: Path) -> None:
     assert outcome["output"] == {"reversed_text": "elbatrop"}
 
 
-def test_import_document_roundtrip_invocable(tmp_path: Path) -> None:
-    source = tmp_path / "source"
+def test_import_document_roundtrip_invocable(tmp_path: Path, bundle_path: Path) -> None:
     target = tmp_path / "target"
-    source.mkdir()
-    target.mkdir()
-    _source_workspace(source)
-    export_capability_bundle(source, "capability.absorbed-text-reverser", tmp_path / "bundle.json")
-    bundle = json.loads((tmp_path / "bundle.json").read_text(encoding="utf-8"))
+    bundle = json.loads(bundle_path.read_bytes())
     imported = import_capability_bundle_document(bundle, target)
     assert imported["imported"] is True
     outcome = invoke_capability(target, "capability.absorbed-text-reverser", {"raw_text": "document"})
@@ -129,15 +122,9 @@ def test_export_refuses_unknown_capability(tmp_path: Path) -> None:
         export_capability_bundle(source, "capability.absorbed-missing", tmp_path / "bundle.json")
 
 
-def test_import_refuses_tampered_bundle_without_writing(tmp_path: Path) -> None:
-    source = tmp_path / "source"
+def test_import_refuses_tampered_bundle_without_writing(tmp_path: Path, bundle_path: Path) -> None:
     target = tmp_path / "target"
-    source.mkdir()
-    target.mkdir()
-    _source_workspace(source)
-    export_capability_bundle(source, "capability.absorbed-text-reverser", tmp_path / "bundle.json")
-
-    bundle = json.loads((tmp_path / "bundle.json").read_text(encoding="utf-8"))
+    bundle = json.loads(bundle_path.read_bytes())
     record = bundle["files"]["tool.py"]
     record["content_b64"] = ("A" if record["content_b64"][0] != "A" else "B") + record["content_b64"][1:]
     (tmp_path / "tampered.json").write_text(json.dumps(bundle), encoding="utf-8")
@@ -148,18 +135,34 @@ def test_import_refuses_tampered_bundle_without_writing(tmp_path: Path) -> None:
     assert not (target / "capabilities").exists()
 
 
-def test_import_refuses_duplicate_registration(tmp_path: Path) -> None:
-    source = tmp_path / "source"
+def test_import_refuses_duplicate_registration(tmp_path: Path, bundle_path: Path) -> None:
     target = tmp_path / "target"
-    source.mkdir()
-    target.mkdir()
-    _source_workspace(source)
-    export_capability_bundle(source, "capability.absorbed-text-reverser", tmp_path / "bundle.json")
-    import_capability_bundle(tmp_path / "bundle.json", target)
+    import_capability_bundle(bundle_path, target)
     with pytest.raises(BundleError, match="already registers"):
-        import_capability_bundle(tmp_path / "bundle.json", target)
-    again = import_capability_bundle(tmp_path / "bundle.json", target, overwrite=True)
+        import_capability_bundle(bundle_path, target)
+    quarantine = record_resource_quarantine(target, REVERSER, {"resource": "memory"})
+    again = import_capability_bundle(bundle_path, target, overwrite=True)
     assert again["ok"] is True
+    assert quarantine and load_invocable_capabilities(target)[REVERSER]["quarantine"] == quarantine
+
+
+def test_failed_overwrite_restores_callable_tool(tmp_path: Path, bundle_path: Path, monkeypatch) -> None:
+    target = tmp_path / "target"
+    _source_workspace(target)
+    tool = target / "capabilities/absorbed/text-reverser/tool.py"
+    original = tool.read_bytes() + b"\n# Previously installed edition\n"
+    tool.write_bytes(original)
+    ledger = target / "capabilities/ledger.json"
+    before = ledger.read_bytes()
+
+    def fail_write(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("blackhole_agent.capability_bundle.atomic_write_json", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        import_capability_bundle(bundle_path, target, overwrite=True)
+    assert ledger.read_bytes() == before and tool.read_bytes() == original
+    assert invoke_capability(target, REVERSER, {"raw_text": "tariff"})["output"] == {"reversed_text": "ffirat"}
 
 
 def _reseal(payload: dict) -> dict:
@@ -169,33 +172,21 @@ def _reseal(payload: dict) -> dict:
     return {**payload, "bundle_digest": hashlib.sha256(canonical.encode("utf-8")).hexdigest()}
 
 
-def test_import_reproves_in_target_and_records_evidence(tmp_path: Path) -> None:
-    source = tmp_path / "source"
+def test_import_reproves_in_target_and_records_evidence(tmp_path: Path, bundle_path: Path) -> None:
     target = tmp_path / "target"
-    source.mkdir()
-    target.mkdir()
-    _source_workspace(source)
-    export_capability_bundle(source, "capability.absorbed-text-reverser", tmp_path / "bundle.json")
-
-    outcome = import_capability_bundle(tmp_path / "bundle.json", target)
+    outcome = import_capability_bundle(bundle_path, target)
     assert outcome["reproof"] == {"cases_passed": 2, "cases_total": 2}
     ledger = json.loads((target / "capabilities" / "ledger.json").read_text(encoding="utf-8"))
     entry = ledger["capabilities"]["capability.absorbed-text-reverser"]
     assert entry["import_reproof"]["cases_passed"] == entry["import_reproof"]["cases_total"] == 2
 
 
-def test_import_refuses_sealed_but_misbehaving_bundle(tmp_path: Path) -> None:
-    source = tmp_path / "source"
+def test_import_refuses_sealed_but_misbehaving_bundle(tmp_path: Path, bundle_path: Path) -> None:
     target = tmp_path / "target"
-    source.mkdir()
-    target.mkdir()
-    _source_workspace(source)
-    export_capability_bundle(source, "capability.absorbed-text-reverser", tmp_path / "bundle.json")
-
     import base64
     import hashlib
 
-    bundle = json.loads((tmp_path / "bundle.json").read_text(encoding="utf-8"))
+    bundle = json.loads(bundle_path.read_bytes())
     payload = {key: value for key, value in bundle.items() if key != "bundle_digest"}
     # A legitimately sealed bundle whose tool contradicts its frozen cases:
     # it echoes the input instead of reversing it.
@@ -215,15 +206,9 @@ def test_import_refuses_sealed_but_misbehaving_bundle(tmp_path: Path) -> None:
     assert leftover_staging == []
 
 
-def test_import_refuses_traversal_paths(tmp_path: Path) -> None:
-    source = tmp_path / "source"
+def test_import_refuses_traversal_paths(tmp_path: Path, bundle_path: Path) -> None:
     target = tmp_path / "target"
-    source.mkdir()
-    target.mkdir()
-    _source_workspace(source)
-    export_capability_bundle(source, "capability.absorbed-text-reverser", tmp_path / "bundle.json")
-
-    bundle = json.loads((tmp_path / "bundle.json").read_text(encoding="utf-8"))
+    bundle = json.loads(bundle_path.read_bytes())
     payload = {key: value for key, value in bundle.items() if key != "bundle_digest"}
     payload["files"]["../escape.py"] = payload["files"].pop("tool.py")
     # Re-seal so only the path safety check can refuse it.

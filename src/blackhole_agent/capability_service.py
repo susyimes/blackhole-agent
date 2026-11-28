@@ -272,7 +272,9 @@ module turns the ledger into a service:
   case is re-proved under the same governed bounds used by CLI import,
   and the capability becomes invocable through ``GET /capabilities`` and
   ``POST /invoke``. A tampered or malformed payload is ``400`` and writes
-  nothing. A duplicate id is ``409``. A plane without the flag stays
+  nothing. Imports can prove concurrently across servers sharing a root.
+  The first install of an id wins and a competing install receives ``409``.
+  A plane without the flag stays
   fail-closed: ``GET /health`` reports ``bundle_import`` false and
   ``POST /bundles`` is ``400 bundle_disabled``. A follow-up reverse
   invoke of an already-absorbed sibling still returns declared output.
@@ -398,7 +400,7 @@ import sys
 import threading
 import uuid
 from collections import OrderedDict, deque
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -419,6 +421,8 @@ from blackhole_agent.capability_compounder import (
     save_ledger,
     utc_now_iso,
 )
+from blackhole_agent.durable_state import durable_read_path, durable_write_path
+from blackhole_agent.file_guard import file_guard
 from blackhole_agent.http_connection_limits import (
     HTTP_CONNECTIONS,
     HTTP_REQUEST_TIMEOUT_ENV,
@@ -1001,10 +1005,17 @@ def absorbed_root(root: Path) -> Path:
     return root / "capabilities" / "absorbed"
 
 
+def live_ledger_guard(root: Path) -> AbstractContextManager[None]:
+    """Serialize catalog commits across the HTTP service and the bundle CLI."""
+    lock = durable_write_path(Path(root) / ".blackhole-agent" / "capability-ledger")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    return file_guard(lock)
+
+
 def load_invocable_capabilities(root: Path) -> dict[str, dict[str, Any]]:
     """Return proved absorbed capabilities with a readable vendored manifest."""
 
-    path = root / "capabilities" / "ledger.json"
+    path = durable_read_path(default_ledger_path(root))
     try:
         ledger = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -1021,7 +1032,7 @@ def load_invocable_capabilities(root: Path) -> dict[str, dict[str, Any]]:
         if entry.get("last_proof_exit_code") != 0:
             continue
         slug = capability_id[len(ABSORBED_ID_PREFIX):]
-        tool_root = absorbed_root(root) / slug
+        tool_root = durable_read_path(absorbed_root(root) / slug)
         try:
             manifest = load_manifest(tool_root)
         except ValueError:
@@ -1274,24 +1285,33 @@ def detect_resource_violation(
     return None
 
 
+def _update_resource_entry(
+    root: Path, capability_id: str, field: str, value: dict[str, Any], *, lift_quarantine: bool = False,
+) -> dict[str, Any] | None:
+    path = default_ledger_path(Path(root).resolve())
+    with live_ledger_guard(root):
+        try:
+            document = json.loads(durable_read_path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        entries = document.get("capabilities") if isinstance(document, dict) else None
+        entry = entries.get(capability_id) if isinstance(entries, dict) else None
+        if not isinstance(entry, dict):
+            return None
+        if lift_quarantine:
+            if not isinstance(entry.get("resource_quarantine"), dict):
+                return None
+            del entry["resource_quarantine"]
+        entry[field] = value
+        document["updated_at"] = utc_now_iso()
+        atomic_write_json(path, document)
+    return value
+
+
 def record_resource_quarantine(
     root: Path, capability_id: str, violation: Mapping[str, Any]
 ) -> dict[str, Any] | None:
-    """Durably quarantine a resource-violating capability in the live ledger.
-
-    The edit is made on the raw ledger document (not a dataclass round-trip)
-    so quarantine works for any ledger entry shape and never rewrites other
-    entries.
-    """
-
-    path = default_ledger_path(Path(root).resolve())
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    entries = document.get("capabilities")
-    if not isinstance(entries, dict) or not isinstance(entries.get(capability_id), dict):
-        return None
+    """Quarantine a resource-violating capability in the live ledger."""
     quarantine = {
         "reason": str(violation.get("reason") or "resource limit violated"),
         "resource": str(violation.get("resource") or "unknown"),
@@ -1301,10 +1321,7 @@ def record_resource_quarantine(
         "user_time_seconds": violation.get("user_time_seconds"),
         "quarantined_at": utc_now_iso(),
     }
-    entries[capability_id]["resource_quarantine"] = quarantine
-    document["updated_at"] = utc_now_iso()
-    atomic_write_json(path, document)
-    return quarantine
+    return _update_resource_entry(root, capability_id, "resource_quarantine", quarantine)
 
 
 def clear_resource_quarantine(
@@ -1312,26 +1329,12 @@ def clear_resource_quarantine(
 ) -> dict[str, Any] | None:
     """Lift a quarantine after a supervised re-proof, recording the event."""
 
-    path = default_ledger_path(Path(root).resolve())
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    entries = document.get("capabilities")
-    if not isinstance(entries, dict) or not isinstance(entries.get(capability_id), dict):
-        return None
-    entry = entries[capability_id]
-    if not isinstance(entry.get("resource_quarantine"), dict):
-        return None
-    entry.pop("resource_quarantine")
-    entry["resource_reproof"] = {
+    reinstatement = {
         "reinstated_at": utc_now_iso(),
         "case_count": int(reproof.get("case_count") or 0),
         "cases_pass": bool(reproof.get("cases_pass")),
     }
-    document["updated_at"] = utc_now_iso()
-    atomic_write_json(path, document)
-    return entry["resource_reproof"]
+    return _update_resource_entry(root, capability_id, "resource_reproof", reinstatement, lift_quarantine=True)
 
 
 def _run_governed_case(
@@ -1389,32 +1392,15 @@ def _run_governed_case(
 def record_resource_profile(
     root: Path, capability_id: str, peak_job_memory_bytes: int, limits: ResourceLimits
 ) -> dict[str, Any] | None:
-    """Record the proof-time resource profile observed under governed execution.
-
-    The profile is evidence for operator limit policies: it captures the peak
-    committed memory the capability's frozen cases actually needed, so a
-    ``resource_limits`` override can be set from observation rather than guesswork.
-    """
-
+    """Record the peak memory observed while re-proving the capability."""
     if peak_job_memory_bytes <= 0:
-        return None
-    path = default_ledger_path(Path(root).resolve())
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    entries = document.get("capabilities")
-    if not isinstance(entries, dict) or not isinstance(entries.get(capability_id), dict):
         return None
     profile = {
         "peak_job_memory_bytes": int(peak_job_memory_bytes),
         "observed_at": utc_now_iso(),
         "observed_under_limit_bytes": limits.memory_bytes,
     }
-    entries[capability_id]["resource_profile"] = profile
-    document["updated_at"] = utc_now_iso()
-    atomic_write_json(path, document)
-    return profile
+    return _update_resource_entry(root, capability_id, "resource_profile", profile)
 
 
 def reproof_capability(

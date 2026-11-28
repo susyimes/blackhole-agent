@@ -1,25 +1,4 @@
-"""Acceptance probe: POST /bundles imports a capability onto the live plane.
-
-CLI bundle transfer already re-proves a sealed payload into a checkout, but
-the live invocation plane had no HTTP import path: a peer-exported bundle
-never became invocable over POST /invoke. This probe starts the plane as a
-separate OS process and requires:
-
-1. GET /health reports bundle_import true when started with --bundle-import.
-2. POST /bundles of a fixture absorbed tool returns HTTP 200 with imported
-   true and the capability id.
-3. GET /capabilities lists that id.
-4. POST /invoke of that id returns the declared output.
-5. POST /bundles of a tampered payload returns HTTP 400 and does not list
-   a second id.
-6. A plane started without --bundle-import reports bundle_import false and
-   POST /bundles is HTTP 400 bundle_disabled.
-7. POST /invoke of the text-reverser still returns the declared reverse.
-
-On the pre-mission plane --bundle-import is unknown or POST /bundles is
-404/400 without importing, so the probe reports passed=false. Both
-outcomes exit 0 with JSON passed and nonempty observed.
-"""
+"""Check live HTTP import, invocation, tamper refusal and disabled-server behavior."""
 
 from __future__ import annotations
 
@@ -82,77 +61,30 @@ def _request(
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
 
 
+def _write_tool(root, slug, name, tool, input_key, output_key, examples, *, description=None):
+    folder = root / "capabilities" / "absorbed" / slug
+    folder.mkdir(parents=True)
+    capability_id = f"capability.absorbed-{slug}"
+    manifest = {
+        "schema_version": 1, "slug": slug, "name": name, "command": ["python", "tool.py"],
+        "requires": [input_key], "provides": [output_key],
+        "cases": [{"input": {input_key: given}, "expect": {output_key: expected}} for given, expected in examples],
+    }
+    (folder / "tool.py").write_text(tool, encoding="utf-8")
+    (folder / "absorption.json").write_text(json.dumps(manifest), encoding="utf-8")
+    entry = {
+        "id": capability_id, "name": name, "description": description or name, "kind": "python",
+        "last_proved_at": "2026-01-01T00:00:00Z", "last_proof_exit_code": 0,
+    }
+    ledger = {"schema_version": 1, "updated_at": "", "capabilities": {capability_id: entry}}
+    (root / "capabilities/ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+
+
 def _write_reverser(root: Path) -> None:
-    root.mkdir(parents=True, exist_ok=True)
+    _write_tool(root, "text-reverser", "probe text reverser", _REVERSE_TOOL, "raw_text", "reversed_text",
+                [("ab", "ba"), ("cd", "dc")], description="probe fixture reverser")
     (root / "pyproject.toml").write_text(
         '[project]\nname = "probe-workspace"\nversion = "0.1.0"\n',
-        encoding="utf-8",
-    )
-    tool_dir = root / "capabilities" / "absorbed" / "text-reverser"
-    tool_dir.mkdir(parents=True, exist_ok=True)
-    (tool_dir / "tool.py").write_text(_REVERSE_TOOL, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "text-reverser",
-                "name": "probe text reverser",
-                "command": ["python", "tool.py"],
-                "requires": ["raw_text"],
-                "provides": ["reversed_text"],
-                "cases": [
-                    {"input": {"raw_text": "ab"}, "expect": {"reversed_text": "ba"}},
-                    {"input": {"raw_text": "cd"}, "expect": {"reversed_text": "dc"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (root / "capabilities").mkdir(parents=True, exist_ok=True)
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "updated_at": "",
-                "capabilities": {
-                    REVERSE_ID: {
-                        "id": REVERSE_ID,
-                        "name": "probe text reverser",
-                        "description": "probe fixture reverser",
-                        "kind": "python",
-                        "last_proved_at": "2026-01-01T00:00:00Z",
-                        "last_proof_exit_code": 0,
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def _write_source_tool(root: Path, *, slug: str, capability_id: str, tool: str, manifest: dict) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / slug
-    tool_dir.mkdir(parents=True, exist_ok=True)
-    (tool_dir / "tool.py").write_text(tool, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (root / "capabilities").mkdir(parents=True, exist_ok=True)
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "updated_at": "",
-                "capabilities": {
-                    capability_id: {
-                        "id": capability_id,
-                        "name": manifest["name"],
-                        "description": manifest["name"],
-                        "kind": "python",
-                        "last_proved_at": "2026-01-01T00:00:00Z",
-                        "last_proof_exit_code": 0,
-                    }
-                },
-            }
-        ),
         encoding="utf-8",
     )
 
@@ -239,25 +171,8 @@ def main() -> dict[str, object]:
         _write_reverser(root)
 
         source = base / "source"
-        source.mkdir()
-        _write_source_tool(
-            source,
-            slug="bundle-shout",
-            capability_id=SHOUT_ID,
-            tool=_SHOUT_TOOL,
-            manifest={
-                "schema_version": 1,
-                "slug": "bundle-shout",
-                "name": "probe bundle shout",
-                "command": ["python", "tool.py"],
-                "requires": ["text"],
-                "provides": ["shout_output"],
-                "cases": [
-                    {"input": {"text": "hi"}, "expect": {"shout_output": "HI!"}},
-                    {"input": {"text": "ok"}, "expect": {"shout_output": "OK!"}},
-                ],
-            },
-        )
+        _write_tool(source, "bundle-shout", "probe bundle shout", _SHOUT_TOOL, "text", "shout_output",
+                    [("hi", "HI!"), ("ok", "OK!")])
         exported = bundles.export_capability_bundle(source, SHOUT_ID, base / "shout.bundle.json")
         bundle = json.loads((base / "shout.bundle.json").read_text(encoding="utf-8"))
         observed["exported"] = exported
@@ -394,17 +309,6 @@ def main() -> dict[str, object]:
         finally:
             observed["closed_stderr"] = (_stop_plane(closed) or "")[-4000:]
 
-        passed = all(
-            (
-                health_ok,
-                import_ok,
-                listed_ok,
-                shout_ok,
-                tamper_ok,
-                reverse_ok,
-                closed_ok,
-            )
-        )
         observed["checks"] = {
             "health": health_ok,
             "import": import_ok,
@@ -414,7 +318,7 @@ def main() -> dict[str, object]:
             "reverse_invoke": reverse_ok,
             "fail_closed": closed_ok,
         }
-        return {"passed": passed, "observed": observed}
+        return {"passed": all(observed["checks"].values()), "observed": observed}
 
 
 if __name__ == "__main__":
