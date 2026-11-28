@@ -111,8 +111,10 @@ from blackhole_agent.capability_compounder import (
     detect_lineage_drift,
 )
 from blackhole_agent.kernel_salvage import (
+    TURN_STATUSES as TURN_STATUSES,
     execute_kernel_turn_with_salvage,
     extract_json_decision as extract_json_decision,
+    recognized_turn_status,
 )
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.capability_repair import run_repair_plane
@@ -140,7 +142,6 @@ DEFAULT_OUTPUT_DIR = Path(".blackhole-agent/unbound")
 DEFAULT_CONTINUOUS_INTERVAL_SECONDS = 1800
 WORKTREE_SETUP_TIMEOUT_SECONDS = 15 * 60
 MISSION_STATUSES = frozenset({"active", "complete", "blocked", "stopped"})
-TURN_STATUSES = frozenset({"continue", "milestone", "complete", "blocked"})
 KERNELS = frozenset({"codex", "grok", "kimi", "cursor"})
 AUTO_KERNEL = "auto"
 LOCAL_KERNEL = "local"
@@ -227,20 +228,15 @@ class TurnDecision:
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "TurnDecision":
-        raw_status = str(payload.get("status") or "continue").strip().lower()
-        aliases = {"working": "continue", "done": "complete", "finished": "complete"}
-        status = aliases.get(raw_status, raw_status)
-        if status not in TURN_STATUSES:
-            status = "continue"
         return cls(
-            status=status,
+            status=recognized_turn_status(payload.get("status")) or "continue",
             summary=str(payload.get("summary") or "").strip(),
             strategy=str(payload.get("strategy") or "").strip(),
             next_step=str(payload.get("next_step") or "").strip(),
             capability_delta=str(payload.get("capability_delta") or "").strip(),
             outcome_evidence=tuple(normalize_evidence(payload.get("outcome_evidence"))),
             validation=tuple(normalize_validation(payload.get("validation"))),
-            done_when_met=bool(payload.get("done_when_met")),
+            done_when_met=payload.get("done_when_met") is True,
             commit_message=str(payload.get("commit_message") or "").strip(),
             mission_goal=str(payload.get("mission_goal") or "").strip(),
             done_when=str(payload.get("done_when") or "").strip(),

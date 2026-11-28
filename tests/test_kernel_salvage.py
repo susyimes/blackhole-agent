@@ -2,7 +2,16 @@ import json
 
 from blackhole_agent.kernel_health import LOCAL_KERNEL
 from blackhole_agent.kernel_salvage import (
+    ABNORMAL_PROCESS_EXIT,
+    AUTH_TEMPORARILY_UNAVAILABLE,
+    BACKGROUND_TASK_WAIT,
+    DOOM_LOOP_REPETITION,
     HARVESTED_GROK_402,
+    INFERENCE_IDLE_TIMEOUT,
+    OUTPUT_TRUNCATED,
+    SESSIONLESS_PROCESS_ABORT,
+    SESSION_ACTOR_DEAD,
+    TOKEN_GENERATION_FAILED,
     builtin_kernel_decision_salvage_proof,
     classify_kernel_failure,
     classify_run_artifact,
@@ -778,235 +787,171 @@ def test_grok_response_stream_is_not_retryable():
     assert bare_mcp_timeout.retryable is True
 
 
-def test_grok_inference_idle_timeout_is_not_a_tool_timeout():
-    from blackhole_agent.kernel_salvage import INFERENCE_IDLE_TIMEOUT, classify_run_artifact
+def _classify_exit(returncode, *, error="", **receipt):
+    """Classify an adapter receipt with empty streams and an absent session by default."""
+    return classify_run_artifact({"returncode": returncode, **receipt}, error=error)
 
-    harvested = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": (
-                "WARN grep timed out timeout_secs=20\n"
-                'ERROR error=Internal error: "inference idle timeout after 3600s with no chunks"\n'
-                "WARN auth: file lock timed out, waiting for sibling to finish\n"
-            ),
-            "stdout_tail": (
-                '{"type":"error","message":"inference idle timeout after 3600s with no chunks"}'
-            ),
-            "last_message": (
-                'Internal error: {\n  "message": "inference idle timeout after 3600s with no chunks"\n}'
-            ),
-            "command": ["grok.EXE", "--session-id", "a3f87572-fb23-4403-9500-d6ad0149baa9"],
-        },
+
+def test_nested_evidence_cannot_decide_completion():
+    from blackhole_agent.unbound import TurnDecision, extract_json_decision
+
+    nested = {"status": "complete", "done_when_met": True}
+    submitted = {"status": "finished", "outcome_evidence": [nested]}
+    response = 'earlier {"status":"continue"}\n' + json.dumps({"status": "delivered", "reply": submitted})
+    assert extract_json_decision(response) == submitted
+    for value in (False, "false", "true", 1, [True], None):
+        assert TurnDecision.from_payload({**submitted, "done_when_met": value}).done_when_met is False
+
+
+def _assert_plain_timeout(stderr, error, *, returncode=124, timed_out=True):
+    result = _classify_exit(returncode, timed_out=timed_out, stderr_tail=stderr, error=error)
+    assert result.class_id == "timeout"
+    assert result.retryable is True
+
+
+def test_grok_inference_idle_timeout_is_not_a_tool_timeout():
+    harvested = _classify_exit(
+        124, timed_out=True,
+        stderr_tail=(
+            "WARN grep timed out timeout_secs=20\n"
+            'ERROR error=Internal error: "inference idle timeout after 3600s with no chunks"\n'
+            "WARN auth: file lock timed out, waiting for sibling to finish\n"
+        ),
+        stdout_tail=(
+            '{"type":"error","message":"inference idle timeout after 3600s with no chunks"}'
+        ),
+        last_message=(
+            'Internal error: {\n  "message": "inference idle timeout after 3600s with no chunks"\n}'
+        ),
+        command=["grok.EXE", "--session-id", "a3f87572-fb23-4403-9500-d6ad0149baa9"],
         error="Grok CLI timed out after 7200 seconds",
     )
     assert harvested.class_id == INFERENCE_IDLE_TIMEOUT
     assert harvested.retryable is False
 
-    bare_timeout = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": "WARN grep timed out timeout_secs=20\nWARN auth: file lock timed out\n",
-            "last_message": "",
-        },
-        error="Grok CLI timed out after 7200 seconds",
+    _assert_plain_timeout(
+        "WARN grep timed out timeout_secs=20\nWARN auth: file lock timed out\n", "Grok CLI timed out after 7200 seconds",
     )
-    assert bare_timeout.class_id == "timeout"
-    assert bare_timeout.retryable is True
 
-    zero_exit = classify_run_artifact(
-        {
-            "returncode": 0,
-            "timed_out": False,
-            "stderr_tail": 'ERROR error=Internal error: "inference idle timeout after 3600s with no chunks"',
-            "last_message": "finished",
-        },
+    zero_exit = _classify_exit(
+        0,
+        stderr_tail='ERROR error=Internal error: "inference idle timeout after 3600s with no chunks"',
+        last_message="finished",
     )
     assert zero_exit.class_id != INFERENCE_IDLE_TIMEOUT
 
 
 def test_grok_doom_loop_is_not_a_tool_timeout():
-    from blackhole_agent.kernel_salvage import DOOM_LOOP_REPETITION, classify_run_artifact
-
     session = "49babe86-c4a7-44ad-a8ce-0608c2acd2c8"
-    harvested = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": (
-                "WARN grep timed out timeout_secs=20\n"
-                "WARN doom-loop recovery: retaining the failed response and retrying with guidance "
-                "reason=doom loop detected: tail_repetition:64@thinking attempt=1 "
-                'max_retries=2 outcome="resampled_with_reminder"\n'
-            ),
-            "last_message": "Still inspecting the repository.",
-            "command": ["grok.EXE", "--session-id", session],
-        },
+    harvested = _classify_exit(
+        124, timed_out=True,
+        stderr_tail=(
+            "WARN grep timed out timeout_secs=20\n"
+            "WARN doom-loop recovery: retaining the failed response and retrying with guidance "
+            "reason=doom loop detected: tail_repetition:64@thinking attempt=1 "
+            'max_retries=2 outcome="resampled_with_reminder"\n'
+        ),
+        last_message="Still inspecting the repository.",
+        command=["grok.EXE", "--session-id", session],
         error="Grok CLI timed out after 7200 seconds",
     )
     assert harvested.class_id == DOOM_LOOP_REPETITION
     assert harvested.retryable is False
 
-    bare_timeout = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": "WARN grep timed out timeout_secs=20\n",
-            "last_message": "",
-        },
-        error="Grok CLI timed out after 7200 seconds",
+    _assert_plain_timeout(
+        "WARN grep timed out timeout_secs=20\n", "Grok CLI timed out after 7200 seconds",
     )
-    assert bare_timeout.class_id == "timeout"
-    assert bare_timeout.retryable is True
 
-    zero_exit = classify_run_artifact(
-        {
-            "returncode": 0,
-            "timed_out": False,
-            "stderr_tail": (
-                "WARN doom-loop recovery: resample budget spent "
-                "reason=doom loop detected: tail_repetition:64@thinking\n"
-            ),
-            "last_message": "finished",
-        },
+    zero_exit = _classify_exit(
+        0,
+        stderr_tail=(
+            "WARN doom-loop recovery: resample budget spent "
+            "reason=doom loop detected: tail_repetition:64@thinking\n"
+        ),
+        last_message="finished",
     )
     assert zero_exit.class_id != DOOM_LOOP_REPETITION
 
 
 def test_kimi_background_task_wait_is_not_a_tool_timeout():
-    from blackhole_agent.kernel_salvage import BACKGROUND_TASK_WAIT, classify_run_artifact
-
-    harvested = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": (
-                "WARN grep timed out timeout_secs=20\n"
-                "Waiting 14s / 10m · 1 background task still running\n"
-            ),
-            "last_message": "Confirmed the failures reproduce at HEAD.",
-            "session_id": "",
-            "command": ["node.EXE", "main.mjs", "--prompt", "task.md"],
-        },
+    harvested = _classify_exit(
+        124, timed_out=True,
+        stderr_tail=(
+            "WARN grep timed out timeout_secs=20\n"
+            "Waiting 14s / 10m · 1 background task still running\n"
+        ),
+        last_message="Confirmed the failures reproduce at HEAD.",
+        command=["node.EXE", "main.mjs", "--prompt", "task.md"],
         error="Kimi CLI timed out after 7200 seconds",
     )
     assert harvested.class_id == BACKGROUND_TASK_WAIT
     assert harvested.retryable is False
 
-    bare_timeout = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": "WARN grep timed out timeout_secs=20\n",
-            "last_message": "",
-        },
-        error="Kimi CLI timed out after 7200 seconds",
+    _assert_plain_timeout(
+        "WARN grep timed out timeout_secs=20\n", "Kimi CLI timed out after 7200 seconds",
     )
-    assert bare_timeout.class_id == "timeout"
-    assert bare_timeout.retryable is True
 
-    zero_exit = classify_run_artifact(
-        {
-            "returncode": 0,
-            "timed_out": False,
-            "stderr_tail": "Waiting 1s / 10m · 1 background task still running\n",
-            "last_message": "The milestone gate rejected the claim.",
-        },
+    zero_exit = _classify_exit(
+        0,
+        stderr_tail="Waiting 1s / 10m · 1 background task still running\n",
+        last_message="The milestone gate rejected the claim.",
     )
     assert zero_exit.class_id != BACKGROUND_TASK_WAIT
 
 
 def test_windows_all_ones_exit_with_a_session_is_not_a_cli_error():
-    from blackhole_agent.kernel_salvage import ABNORMAL_PROCESS_EXIT, classify_run_artifact
-
     session = "b3c94acc-389f-43e5-ad01-34ad7502e679"
-    harvested = classify_run_artifact(
-        {
-            "returncode": 4294967295,
-            "timed_out": False,
-            "stdout_tail": "",
-            "stderr_tail": (
-                "auto worktree gc failed: neither $GROK_HOME nor $HOME is set\n"
-                "extract_initial_tokens warning\n"
-            ),
-            "last_message": "",
-            "session_id": "",
-            "command": ["grok.EXE", "--resume", session, "--prompt", "task.md"],
-        },
+    harvested = _classify_exit(
+        4294967295,
+        stderr_tail=(
+            "auto worktree gc failed: neither $GROK_HOME nor $HOME is set\n"
+            "extract_initial_tokens warning\n"
+        ),
+        command=["grok.EXE", "--resume", session, "--prompt", "task.md"],
         error="Grok CLI failed with exit code 4294967295",
     )
     assert harvested.class_id == ABNORMAL_PROCESS_EXIT
     assert harvested.retryable is False
 
-    signed = classify_run_artifact(
-        {
-            "returncode": -1,
-            "timed_out": False,
-            "stdout_tail": "",
-            "stderr_tail": "",
-            "last_message": "",
-            "session_id": session,
-            "command": ["grok.EXE", "--prompt", "task.md"],
-        },
+    signed = _classify_exit(
+        -1,
+        session_id=session,
+        command=["grok.EXE", "--prompt", "task.md"],
         error="Grok CLI failed with exit code 4294967295",
     )
     assert signed.class_id == ABNORMAL_PROCESS_EXIT
     assert signed.retryable is False
 
-    exit_one = classify_run_artifact(
-        {
-            "returncode": 1,
-            "timed_out": False,
-            "stdout_tail": "",
-            "stderr_tail": "",
-            "last_message": "",
-            "session_id": session,
-            "command": ["grok.EXE", "--resume", session],
-        },
+    exit_one = _classify_exit(
+        1,
+        session_id=session,
+        command=["grok.EXE", "--resume", session],
         error="Grok CLI failed with exit code 1",
     )
     assert exit_one.class_id == "cli_error"
     assert exit_one.retryable is True
 
-    timed = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stdout_tail": "",
-            "stderr_tail": "",
-            "last_message": "",
-            "session_id": session,
-            "command": ["grok.EXE", "--resume", session],
-        },
+    timed = _classify_exit(
+        124, timed_out=True,
+        session_id=session,
+        command=["grok.EXE", "--resume", session],
         error="Grok CLI timed out after 7200 seconds",
     )
     assert timed.class_id == "timeout"
     assert timed.retryable is True
 
-    zero_exit = classify_run_artifact(
-        {
-            "returncode": 0,
-            "timed_out": False,
-            "stdout_tail": "",
-            "stderr_tail": "",
-            "last_message": "finished",
-            "session_id": session,
-            "command": ["grok.EXE", "--resume", session],
-        },
+    zero_exit = _classify_exit(
+        0,
+        last_message="finished",
+        session_id=session,
+        command=["grok.EXE", "--resume", session],
     )
     assert zero_exit.class_id != ABNORMAL_PROCESS_EXIT
 
-    no_session = classify_run_artifact(
-        {
-            "returncode": 4294967295,
-            "timed_out": False,
-            "stdout_tail": "tool output that is not a session",
-            "stderr_tail": "",
-            "last_message": "",
-            "session_id": "",
-            "command": ["kimi", "--prompt", "task.md"],
-        },
+    no_session = _classify_exit(
+        4294967295,
+        stdout_tail="tool output that is not a session",
+        command=["kimi", "--prompt", "task.md"],
         error="Kimi CLI failed with exit code 4294967295",
     )
     assert no_session.class_id == "cli_error"
@@ -1014,86 +959,55 @@ def test_windows_all_ones_exit_with_a_session_is_not_a_cli_error():
 
 
 def test_kimi_tool_result_all_ones_exit_is_not_a_cli_retry():
-    from blackhole_agent.kernel_salvage import (
-        ABNORMAL_PROCESS_EXIT,
-        SESSIONLESS_PROCESS_ABORT,
-        classify_run_artifact,
-    )
-
-    harvested = classify_run_artifact(
-        {
-            "returncode": 4294967295,
-            "timed_out": False,
-            "stdout_tail": (
-                '{"role":"tool","tool_call_id":"tool_1FCbhacfvBuQt0pEYfZwgckE",'
-                '"content":"structural identity alliance vs pact: 1028/2306 = 44.6%"}'
-            ),
-            "stderr_tail": "def builtin_federation_plane() -> dict[str, Any]:",
-            "last_message": "",
-            "session_id": "",
-            "command": [
-                "node.EXE",
-                "main.mjs",
-                "--output-format",
-                "stream-json",
-                "--prompt",
-                "task.md",
-            ],
-        },
+    harvested = _classify_exit(
+        4294967295,
+        stdout_tail=(
+            '{"role":"tool","tool_call_id":"tool_1FCbhacfvBuQt0pEYfZwgckE",'
+            '"content":"structural identity alliance vs pact: 1028/2306 = 44.6%"}'
+        ),
+        stderr_tail="def builtin_federation_plane() -> dict[str, Any]:",
+        command=[
+            "node.EXE",
+            "main.mjs",
+            "--output-format",
+            "stream-json",
+            "--prompt",
+            "task.md",
+        ],
         error="Kimi CLI failed with exit code 4294967295",
     )
     assert harvested.class_id == SESSIONLESS_PROCESS_ABORT
     assert harvested.retryable is False
 
-    spaced = classify_run_artifact(
-        {
-            "returncode": -1,
-            "timed_out": False,
-            "stdout_tail": '{"role": "tool", "content": "partial"}',
-            "last_message": "",
-            "session_id": "",
-            "command": ["node.EXE", "main.mjs", "--prompt", "task.md"],
-        },
+    spaced = _classify_exit(
+        -1,
+        stdout_tail='{"role": "tool", "content": "partial"}',
+        command=["node.EXE", "main.mjs", "--prompt", "task.md"],
         error="Kimi CLI failed with exit code 4294967295",
     )
     assert spaced.class_id == SESSIONLESS_PROCESS_ABORT
 
-    mentioned = classify_run_artifact(
-        {
-            "returncode": 4294967295,
-            "timed_out": False,
-            "stdout_tail": "tool output that is not a session",
-            "last_message": "",
-            "session_id": "",
-            "command": ["kimi", "--prompt", "task.md"],
-        },
+    mentioned = _classify_exit(
+        4294967295,
+        stdout_tail="tool output that is not a session",
+        command=["kimi", "--prompt", "task.md"],
         error="Kimi CLI failed with exit code 4294967295",
     )
     assert mentioned.class_id == "cli_error"
     assert mentioned.retryable is True
 
-    resumed = classify_run_artifact(
-        {
-            "returncode": 4294967295,
-            "timed_out": False,
-            "stdout_tail": '{"role":"tool","content":"partial"}',
-            "last_message": "",
-            "session_id": "",
-            "command": ["grok.EXE", "--resume", "b3c94acc-389f-43e5-ad01-34ad7502e679"],
-        },
+    resumed = _classify_exit(
+        4294967295,
+        stdout_tail='{"role":"tool","content":"partial"}',
+        command=["grok.EXE", "--resume", "b3c94acc-389f-43e5-ad01-34ad7502e679"],
         error="Grok CLI failed with exit code 4294967295",
     )
     assert resumed.class_id == ABNORMAL_PROCESS_EXIT
 
-    exit_one = classify_run_artifact(
-        {
-            "returncode": 1,
-            "timed_out": False,
-            "stdout_tail": '{"role":"tool","content":"partial"}',
-            "last_message": "",
-            "session_id": "",
-            "command": ["node.EXE", "main.mjs", "--prompt", "task.md"],
-        },
+    exit_one = _classify_exit(
+        1,
+        stdout_tail='{"role":"tool","content":"partial"}',
+        command=["node.EXE", "main.mjs", "--prompt", "task.md"],
         error="Kimi CLI failed with exit code 1",
     )
     assert exit_one.class_id == "cli_error"
@@ -1101,222 +1015,146 @@ def test_kimi_tool_result_all_ones_exit_is_not_a_cli_retry():
 
 
 def test_grok_dead_session_actor_is_not_a_file_lock_timeout():
-    from blackhole_agent.kernel_salvage import SESSION_ACTOR_DEAD, classify_run_artifact
-
     session = "858749f4-3c21-4375-955c-65c08166b900"
-    harvested = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": (
-                "WARN auth: file lock timed out, waiting for sibling to finish\n"
-                "WARN Resident session actor exited unexpectedly; reaping as DeadFailed "
-                f"session_id={session}\n"
-            ),
-            "stdout_tail": '{"num_turns": 26}',
-            "last_message": "keep going",
-            "command": ["grok.EXE", "--session-id", session],
-        },
+    harvested = _classify_exit(
+        124, timed_out=True,
+        stderr_tail=(
+            "WARN auth: file lock timed out, waiting for sibling to finish\n"
+            "WARN Resident session actor exited unexpectedly; reaping as DeadFailed "
+            f"session_id={session}\n"
+        ),
+        stdout_tail='{"num_turns": 26}',
+        last_message="keep going",
+        command=["grok.EXE", "--session-id", session],
         error="Grok CLI timed out after 7200 seconds",
     )
     assert harvested.class_id == SESSION_ACTOR_DEAD
     assert harvested.retryable is False
 
-    file_lock = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": "WARN auth: file lock timed out, waiting for sibling to finish\n",
-            "last_message": "",
-        },
-        error="Grok CLI timed out after 7200 seconds",
+    _assert_plain_timeout(
+        "WARN auth: file lock timed out, waiting for sibling to finish\n", "Grok CLI timed out after 7200 seconds",
     )
-    assert file_lock.class_id == "timeout"
-    assert file_lock.retryable is True
 
-    zero_exit = classify_run_artifact(
-        {
-            "returncode": 0,
-            "timed_out": False,
-            "stderr_tail": (
-                "WARN Resident session actor exited unexpectedly; reaping as DeadFailed "
-                f"session_id={session}\n"
-            ),
-            "last_message": "finished",
-        },
+    zero_exit = _classify_exit(
+        0,
+        stderr_tail=(
+            "WARN Resident session actor exited unexpectedly; reaping as DeadFailed "
+            f"session_id={session}\n"
+        ),
+        last_message="finished",
     )
     assert zero_exit.class_id != SESSION_ACTOR_DEAD
 
 
 def test_grok_token_generation_500_is_not_a_tool_timeout():
-    from blackhole_agent.kernel_salvage import TOKEN_GENERATION_FAILED, classify_run_artifact
-
-    harvested = classify_run_artifact(
-        {
-            "returncode": 1,
-            "timed_out": False,
-            "stderr_tail": (
-                "WARN grep timed out timeout_secs=20\n"
-                "ERROR error=Internal error: API error (status 500 Internal Server Error): "
-                "error: Internal error during token generation\n"
-            ),
-            "stdout_tail": (
-                '{"type":"error","message":"API error (status 500 Internal Server Error): '
-                'error: Internal error during token generation"}'
-            ),
-            "last_message": "",
-            "command": ["grok.EXE", "--session-id", "9c8f416d-2184-4380-8ff1-0427cc159e94"],
-        },
+    harvested = _classify_exit(
+        1,
+        stderr_tail=(
+            "WARN grep timed out timeout_secs=20\n"
+            "ERROR error=Internal error: API error (status 500 Internal Server Error): "
+            "error: Internal error during token generation\n"
+        ),
+        stdout_tail=(
+            '{"type":"error","message":"API error (status 500 Internal Server Error): '
+            'error: Internal error during token generation"}'
+        ),
+        command=["grok.EXE", "--session-id", "9c8f416d-2184-4380-8ff1-0427cc159e94"],
         error="Grok CLI failed with exit code 1",
     )
     assert harvested.class_id == TOKEN_GENERATION_FAILED
     assert harvested.retryable is False
 
-    bare_timeout = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": "WARN grep timed out timeout_secs=20",
-            "last_message": "",
-        },
-        error="Grok CLI timed out after 600 seconds",
+    _assert_plain_timeout(
+        "WARN grep timed out timeout_secs=20", "Grok CLI timed out after 600 seconds",
     )
-    assert bare_timeout.class_id == "timeout"
-    assert bare_timeout.retryable is True
 
 
 def test_grok_max_tokens_truncation_hidden_by_grep_timeout():
-    from blackhole_agent.kernel_salvage import OUTPUT_TRUNCATED, classify_run_artifact
-
-    harvested = classify_run_artifact(
-        {
-            "returncode": 1,
-            "timed_out": False,
-            "stderr_tail": (
-                "WARN grep timed out timeout_secs=20\n"
-                "ERROR error=Internal error: {\n"
-                '  "message": "response truncated by max_tokens",\n'
-                '  "error_kind": "max_tokens_truncation"\n'
-                "}\n"
-                "WARN Final signal sync timed out during exit\n"
-            ),
-            "stdout_tail": (
-                '{"type":"error","message":"response truncated by max_tokens",'
-                '"error_kind":"max_tokens_truncation","num_turns":25}'
-            ),
-            "last_message": "",
-            "command": ["grok.EXE", "--session-id", "7878ab71-f28d-4a71-a2d6-bc40e293145e"],
-        },
+    harvested = _classify_exit(
+        1,
+        stderr_tail=(
+            "WARN grep timed out timeout_secs=20\n"
+            "ERROR error=Internal error: {\n"
+            '  "message": "response truncated by max_tokens",\n'
+            '  "error_kind": "max_tokens_truncation"\n'
+            "}\n"
+            "WARN Final signal sync timed out during exit\n"
+        ),
+        stdout_tail=(
+            '{"type":"error","message":"response truncated by max_tokens",'
+            '"error_kind":"max_tokens_truncation","num_turns":25}'
+        ),
+        command=["grok.EXE", "--session-id", "7878ab71-f28d-4a71-a2d6-bc40e293145e"],
         error="Grok CLI failed with exit code 1",
     )
     assert harvested.class_id == OUTPUT_TRUNCATED
     assert harvested.retryable is False
 
-    bare_timeout = classify_run_artifact(
-        {
-            "returncode": 1,
-            "timed_out": False,
-            "stderr_tail": "WARN grep timed out timeout_secs=20\n",
-            "last_message": "",
-        },
-        error="Grok CLI failed with exit code 1",
+    _assert_plain_timeout(
+        "WARN grep timed out timeout_secs=20\n", "Grok CLI failed with exit code 1", returncode=1, timed_out=False,
     )
-    assert bare_timeout.class_id == "timeout"
-    assert bare_timeout.retryable is True
 
-    one_phrase = classify_run_artifact(
-        {
-            "returncode": 1,
-            "timed_out": False,
-            "stderr_tail": (
-                "WARN grep timed out timeout_secs=20\n"
-                "notes mention max_tokens_truncation only\n"
-            ),
-            "last_message": "",
-        },
+    one_phrase = _classify_exit(
+        1,
+        stderr_tail=(
+            "WARN grep timed out timeout_secs=20\n"
+            "notes mention max_tokens_truncation only\n"
+        ),
         error="Grok CLI failed with exit code 1",
     )
     assert one_phrase.class_id == "timeout"
 
-    clean = classify_run_artifact(
-        {
-            "returncode": 1,
-            "timed_out": False,
-            "stderr_tail": 'ERROR error=Internal error: "response truncated by max_tokens"',
-            "last_message": "",
-        },
+    clean = _classify_exit(
+        1,
+        stderr_tail='ERROR error=Internal error: "response truncated by max_tokens"',
         error="Grok CLI failed with exit code 1",
     )
     assert clean.class_id == OUTPUT_TRUNCATED
 
-    zero_exit = classify_run_artifact(
-        {
-            "returncode": 0,
-            "timed_out": False,
-            "stderr_tail": (
-                "response truncated by max_tokens error_kind max_tokens_truncation"
-            ),
-            "last_message": "finished",
-        },
+    zero_exit = _classify_exit(
+        0,
+        stderr_tail=(
+            "response truncated by max_tokens error_kind max_tokens_truncation"
+        ),
+        last_message="finished",
     )
     assert zero_exit.class_id != OUTPUT_TRUNCATED
 
 
 def test_grok_auth_wake_blip_resumes_session_without_tripping_auth():
-    from blackhole_agent.kernel_salvage import AUTH_TEMPORARILY_UNAVAILABLE, classify_run_artifact
-
-    harvested = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": (
-                "WARN headless: background wait timed out, exiting\n"
-                "Authentication is temporarily unavailable (often a network blip right after wake). "
-                "Your session is still signed in and will recover automatically. "
-                "no need to run /login."
-            ),
-            "stdout_tail": "Unauthorized (401) from https://cli-chat-proxy.grok.com/v1/responses",
-            "last_message": "",
-            "command": ["grok.EXE", "--session-id", "2460a176-d5fb-457c-bd14-1bc6fd28b28e"],
-        },
+    harvested = _classify_exit(
+        124, timed_out=True,
+        stderr_tail=(
+            "WARN headless: background wait timed out, exiting\n"
+            "Authentication is temporarily unavailable (often a network blip right after wake). "
+            "Your session is still signed in and will recover automatically. "
+            "no need to run /login."
+        ),
+        stdout_tail="Unauthorized (401) from https://cli-chat-proxy.grok.com/v1/responses",
+        command=["grok.EXE", "--session-id", "2460a176-d5fb-457c-bd14-1bc6fd28b28e"],
         error="Grok CLI timed out after 600 seconds",
     )
     assert harvested.class_id == AUTH_TEMPORARILY_UNAVAILABLE
     assert harvested.retryable is False
 
-    bare_timeout = classify_run_artifact(
-        {
-            "returncode": 124,
-            "timed_out": True,
-            "stderr_tail": "WARN headless: background wait timed out, exiting",
-            "last_message": "",
-        },
-        error="Grok CLI timed out after 600 seconds",
+    _assert_plain_timeout(
+        "WARN headless: background wait timed out, exiting", "Grok CLI timed out after 600 seconds",
     )
-    assert bare_timeout.class_id == "timeout"
-    assert bare_timeout.retryable is True
 
-    bare_401 = classify_run_artifact(
-        {
-            "returncode": 1,
-            "timed_out": False,
-            "stderr_tail": "ERROR Unauthorized (401) Invalid or expired credentials",
-            "last_message": "",
-        },
+    bare_401 = _classify_exit(
+        1,
+        stderr_tail="ERROR Unauthorized (401) Invalid or expired credentials",
         error="Grok CLI failed with exit code 1",
     )
     assert bare_401.class_id == "auth_failed"
 
-    zero_exit = classify_run_artifact(
-        {
-            "returncode": 0,
-            "timed_out": False,
-            "stderr_tail": (
-                "Authentication is temporarily unavailable. "
-                "Your session is still signed in. no need to run /login."
-            ),
-            "last_message": "finished",
-        },
+    zero_exit = _classify_exit(
+        0,
+        stderr_tail=(
+            "Authentication is temporarily unavailable. "
+            "Your session is still signed in. no need to run /login."
+        ),
+        last_message="finished",
     )
     assert zero_exit.class_id != AUTH_TEMPORARILY_UNAVAILABLE
 

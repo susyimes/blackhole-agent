@@ -17,7 +17,8 @@ import json
 import logging
 import shutil
 import tempfile
-from dataclasses import asdict, dataclass
+from copy import copy
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping
@@ -60,6 +61,9 @@ BACKGROUND_TASK_WAIT = "background_task_wait"
 ABNORMAL_PROCESS_EXIT = "abnormal_process_exit"
 SESSIONLESS_PROCESS_ABORT = "sessionless_process_abort"
 _UNSIGNED_PROCESS_EXIT = 0xFFFFFFFF
+TURN_STATUSES = frozenset({"continue", "milestone", "complete", "blocked"})
+_STATUS_ALIASES = {"working": "continue", "done": "complete", "finished": "complete"}
+_CONFIRMATION_TIMEOUT_SECONDS = 120
 
 # Provider failures can change routes. Session-local failures use the retry rules below.
 FAILOVER_CLASSES = TRIP_CLASSES | frozenset(
@@ -112,27 +116,19 @@ STEP_CONTINUE_PROMPT = (
     "Do not restart the mission from the beginning. Continue from files already changed in this session. "
     "Finish the unfinished edit, then reply with only the JSON decision object."
 )
-STREAM_CONTINUE_PROMPT = (
-    "The previous responses stream died before a JSON decision. "
+_RESUME_UNFINISHED_EDIT = (
     "Do not restart the mission from the beginning. Continue the same session from work already done. "
     "Finish the unfinished edit, then reply with only the JSON decision object."
 )
+STREAM_CONTINUE_PROMPT = "The previous responses stream died before a JSON decision. " + _RESUME_UNFINISHED_EDIT
 WAKE_CONTINUE_PROMPT = (
-    "Authentication was temporarily unavailable after wake. The session is still signed in. "
-    "Do not run login. Do not restart the mission from the beginning. "
-    "Continue the same session from work already done. "
-    "Finish the unfinished edit, then reply with only the JSON decision object."
+    "Authentication was temporarily unavailable after wake. The session is still signed in. Do not run login. "
+    + _RESUME_UNFINISHED_EDIT
 )
 TOKEN_GENERATION_CONTINUE_PROMPT = (
-    "Token generation failed with an internal server error. "
-    "Do not restart the mission from the beginning. Continue the same session from work already done. "
-    "Finish the unfinished edit, then reply with only the JSON decision object."
+    "Token generation failed with an internal server error. " + _RESUME_UNFINISHED_EDIT
 )
-INFERENCE_IDLE_CONTINUE_PROMPT = (
-    "Inference went idle and produced no further chunks. "
-    "Do not restart the mission from the beginning. Continue the same session from work already done. "
-    "Finish the unfinished edit, then reply with only the JSON decision object."
-)
+INFERENCE_IDLE_CONTINUE_PROMPT = "Inference went idle and produced no further chunks. " + _RESUME_UNFINISHED_EDIT
 DEAD_ACTOR_CONTINUE_PROMPT = (
     "The resident session actor exited unexpectedly and was reaped as DeadFailed. "
     "Do not resume that session. Continue from files already changed in the workspace. "
@@ -151,9 +147,7 @@ BACKGROUND_CONTINUE_PROMPT = (
     "Finish the unfinished edit, then reply with only the JSON decision object."
 )
 ABNORMAL_EXIT_CONTINUE_PROMPT = (
-    "The previous process exited with Windows status 4294967295 before a JSON decision. "
-    "Do not restart the mission from the beginning. Continue the same session from work already done. "
-    "Finish the unfinished edit, then reply with only the JSON decision object."
+    "The previous process exited with Windows status 4294967295 before a JSON decision. " + _RESUME_UNFINISHED_EDIT
 )
 SESSIONLESS_ABORT_CONTINUE_PROMPT = (
     "The previous process exited with Windows status 4294967295 after a tool result "
@@ -264,23 +258,30 @@ class KernelSalvage:
         return asdict(self)
 
 
-def extract_json_decision(message: str) -> dict[str, Any]:
-    """Find the last valid decision object in a model response."""
+def recognized_turn_status(value: Any) -> str | None:
+    status = str(value or "").strip().lower()
+    status = _STATUS_ALIASES.get(status, status)
+    return status if status in TURN_STATUSES else None
 
+
+def extract_json_decision(message: str) -> dict[str, Any]:
+    """Read the last decision, skipping any status records inside its evidence."""
     decoder = json.JSONDecoder()
-    candidates: list[dict[str, Any]] = []
-    for index, character in enumerate(message):
-        if character != "{":
-            continue
+    decision = None
+    offset = 0
+    while (index := message.find("{", offset)) >= 0:
+        offset = index + 1
         try:
-            payload, _ = decoder.raw_decode(message[index:])
+            payload, end = decoder.raw_decode(message, index)
         except json.JSONDecodeError:
             continue
-        if isinstance(payload, dict) and "status" in payload:
-            candidates.append(payload)
-    if not candidates:
+        if "status" in payload:
+            decision = payload
+            if recognized_turn_status(payload["status"]):
+                offset = end
+    if decision is None:
         raise ValueError("Kernel final message did not contain a JSON decision object.")
-    return candidates[-1]
+    return decision
 
 
 def try_extract_json_decision(message: str) -> dict[str, Any] | None:
@@ -669,6 +670,36 @@ def _switch_kernel(state: Any, kernel: str) -> None:
             state.model = None  # Provider-specific model names cannot cross a failover route.
 
 
+def _confirm_completion(
+    state: Any, session_id: str, condition: str, directory: Path, kernel_runner: Callable[..., Any],
+    command_runner: Callable[..., Any] | None,
+) -> dict[str, Any]:
+    """Ask the author of a submitted decision for its missing boolean exactly once."""
+    prompt = (
+        "Your completion decision omitted done_when_met. Based on the evidence you already submitted, "
+        "is the following completion condition met? Reply with the single JSON literal true or false. "
+        "Use false if the evidence is insufficient. Do not call tools or repeat any work.\n\n" + condition
+    )
+    receipt = {"attempt": str(directory)}
+    try:
+        resumed = copy(state)
+        resumed.session_id = session_id
+        resumed.session_started = True
+        resumed.timeout_seconds = min(getattr(state, "timeout_seconds", _CONFIRMATION_TIMEOUT_SECONDS),
+                                     _CONFIRMATION_TIMEOUT_SECONDS)
+        directory.mkdir()
+        reply = kernel_runner(resumed, prompt, directory, command_runner=command_runner)
+        if reply.kernel != state.kernel or reply.session_id != session_id:
+            return {**receipt, "error": "confirmation session mismatch"}
+        answer = reply.last_message.strip()
+        if answer not in ("true", "false"):
+            return {**receipt, "error": "expected a JSON boolean"}
+        return {**receipt, "answer": answer == "true"}
+    except Exception as error:
+        # A failed confirmation cannot send the already delivered task through failover.
+        return {**receipt, "error": f"{type(error).__name__}: {error}"[:400]}
+
+
 def execute_kernel_turn_with_salvage(
     state: Any,
     prompt: str,
@@ -805,7 +836,8 @@ def execute_kernel_turn_with_salvage(
                     kernel_result = dispatch(attempt)
                 finally:
                     _publish_attempt(attempt, provider)
-                decision = TurnDecision.from_payload(extract_json_decision(kernel_result.last_message))
+                payload = extract_json_decision(kernel_result.last_message)
+                decision = TurnDecision.from_payload(payload)
                 mark_kernel_success(store, state.kernel, now=now)
                 persist()
                 if source == "kernel":
@@ -821,6 +853,16 @@ def execute_kernel_turn_with_salvage(
                     )
                 if source == "decision_only_resume" and hasattr(state, "decision_only_resume"):
                     state.decision_only_resume = False
+                condition = getattr(state, "done_when", "") or decision.done_when
+                if (decision.status == "complete" and "done_when_met" not in payload
+                        and decision.capability_delta and decision.outcome_evidence and condition
+                        and provider in CLI_FAILOVER_ORDER and kernel_result.kernel == provider
+                        and kernel_result.session_id and admit(provider)):
+                    confirmation = _confirm_completion(
+                        state, kernel_result.session_id, condition, attempt / "confirmation", kernel_runner, command_runner,
+                    )
+                    meta["completion_confirmation"] = confirmation
+                    decision = replace(decision, done_when_met=confirmation.get("answer") is True)
                 return kernel_result, decision, with_probe_meta(meta)
             except Exception as error:
                 if kernel_result is not None:
@@ -943,10 +985,17 @@ def builtin_kernel_decision_salvage_proof() -> dict[str, Any]:
         salvaged.source == "message" and salvaged.decision["status"] == "continue"
     )
 
-    timeout = classify_kernel_failure(timed_out=True, error="Timed out after 30 seconds.")
-    checks["timeout_retryable"] = timeout.class_id == "timeout" and timeout.retryable
+    def check_failure(label: str, class_id: str, retryable: bool, **receipt: Any) -> None:
+        result = classify_kernel_failure(**receipt)
+        checks[label] = result.class_id == class_id and result.retryable == retryable
 
-    spending = classify_kernel_failure(
+    check_failure(
+        "timeout_retryable", "timeout", True,
+        timed_out=True, error="Timed out after 30 seconds.",
+    )
+
+    check_failure(
+        "harvested_403_spending_limit", "quota_exhausted", False,
         returncode=1,
         stdout_tail=(
             '{"type":"error","message":"API error (status 403 Forbidden): '
@@ -958,28 +1007,22 @@ def builtin_kernel_decision_salvage_proof() -> dict[str, Any]:
         ),
         error="Grok CLI failed with exit code 1",
     )
-    checks["harvested_403_spending_limit"] = (
-        spending.class_id == "quota_exhausted" and not spending.retryable
-    )
-    kimi_usage = classify_kernel_failure(
+    check_failure(
+        "kimi_usage_limit_is_quota", "quota_exhausted", False,
         returncode=1,
         stderr_tail=(
             "provider.auth_error: 403 You've reached your usage limit for this billing cycle."
         ),
         error="Kimi CLI failed with exit code 1",
     )
-    checks["kimi_usage_limit_is_quota"] = (
-        kimi_usage.class_id == "quota_exhausted" and not kimi_usage.retryable
-    )
-    plain_forbidden = classify_kernel_failure(
+    check_failure(
+        "bare_403_stays_cli_error", "cli_error", True,
         returncode=1,
         stderr_tail="HTTP 403 Forbidden",
         error="request failed",
     )
-    checks["bare_403_stays_cli_error"] = (
-        plain_forbidden.class_id == "cli_error" and plain_forbidden.retryable
-    )
-    signed_out = classify_kernel_failure(
+    check_failure(
+        "grok_signed_out_is_auth", "auth_failed", False,
         returncode=1,
         stderr_tail=(
             'Failed to fetch models: Auth("No auth credentials for cli-chat-proxy")\n'
@@ -991,18 +1034,14 @@ def builtin_kernel_decision_salvage_proof() -> dict[str, Any]:
         ),
         error="Grok CLI failed with exit code 1",
     )
-    checks["grok_signed_out_is_auth"] = (
-        signed_out.class_id == "auth_failed" and not signed_out.retryable
-    )
-    credential_warning = classify_kernel_failure(
+    check_failure(
+        "grok_credential_warning_stays_cli_error", "cli_error", True,
         returncode=1,
         stderr_tail='WARN Failed to fetch models: Auth("No auth credentials for cli-chat-proxy")',
         error="Grok CLI failed with exit code 1",
     )
-    checks["grok_credential_warning_stays_cli_error"] = (
-        credential_warning.class_id == "cli_error" and credential_warning.retryable
-    )
-    response_stream = classify_kernel_failure(
+    check_failure(
+        "grok_response_stream_is_not_retryable", RESPONSE_STREAM_FAILED, False,
         returncode=1,
         stderr_tail=(
             'ERROR error=Internal error: "reqwest error stream: Transport error: '
@@ -1014,10 +1053,8 @@ def builtin_kernel_decision_salvage_proof() -> dict[str, Any]:
         ),
         error="Grok CLI failed with exit code 1",
     )
-    checks["grok_response_stream_is_not_retryable"] = (
-        response_stream.class_id == RESPONSE_STREAM_FAILED and not response_stream.retryable
-    )
-    telemetry = classify_kernel_failure(
+    check_failure(
+        "telemetry_network_error_stays_cli_error", "cli_error", True,
         returncode=1,
         stderr_tail=(
             'ERROR name="BatchSpanProcessor.ExportError" '
@@ -1025,10 +1062,8 @@ def builtin_kernel_decision_salvage_proof() -> dict[str, Any]:
         ),
         error="Grok CLI failed with exit code 1",
     )
-    checks["telemetry_network_error_stays_cli_error"] = (
-        telemetry.class_id == "cli_error" and telemetry.retryable
-    )
-    doom_loop = classify_kernel_failure(
+    check_failure(
+        "grok_doom_loop_is_not_a_tool_timeout", DOOM_LOOP_REPETITION, False,
         returncode=124,
         timed_out=True,
         stderr_tail=(
@@ -1037,9 +1072,6 @@ def builtin_kernel_decision_salvage_proof() -> dict[str, Any]:
             "reason=doom loop detected: tail_repetition:64@thinking"
         ),
         error="Grok CLI timed out after 7200 seconds",
-    )
-    checks["grok_doom_loop_is_not_a_tool_timeout"] = (
-        doom_loop.class_id == DOOM_LOOP_REPETITION and not doom_loop.retryable
     )
 
     events = classify_unbound_turn(
