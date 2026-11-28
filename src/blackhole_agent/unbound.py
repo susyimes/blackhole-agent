@@ -2167,15 +2167,6 @@ def run_unbound_turn(
             except Exception:
                 # A controller checkout that cannot move must not drop the turn.
                 pass
-            try:
-                from blackhole_agent.storage_budget import reclaim_published_checkouts_on_turn
-
-                # The creator captured at controller startup still writes a
-                # receipt with no worktree_reclaim key. This turn is a fresh
-                # interpreter, so the published reclaim runs here.
-                reclaim_published_checkouts_on_turn(controller)
-            except Exception:
-                pass
         iteration = state.iteration + 1
         started_at = utc_now_iso()
         turn_dir = state_path.parent / "turns" / f"{iteration:04d}"
@@ -2185,6 +2176,16 @@ def run_unbound_turn(
             rollback = GenesisRollback(workspace, turn_dir, command_runner)
             prior = state.recent_turns[-1] if state.stage == "genesis" and state.recent_turns else None
             rollback.begin(prior)
+        if controller.exists():
+            try:
+                from blackhole_agent.storage_budget import reclaim_published_checkouts_on_turn
+
+                # The creator captured at controller startup still writes a
+                # receipt with no worktree_reclaim key. This turn is a fresh
+                # interpreter, so the published reclaim runs here.
+                reclaim_published_checkouts_on_turn(controller)
+            except Exception:
+                pass
         context = _prepare_turn_prompt(state, state_path)
 
         def fresh_prompt(*, handoff: bool = True) -> str:

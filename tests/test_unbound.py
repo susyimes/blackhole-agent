@@ -589,16 +589,25 @@ def test_rejected_genesis_restores_workspace_before_the_next_turn():
     assert passed, observed
 
 
-def test_interrupted_genesis_rollback_waits_for_its_checkout_and_resumes(tmp_path):
+@pytest.mark.parametrize(("pending", "hardlinks"), [(False, True), (True, True), (True, False)])
+def test_interrupted_genesis_rollback_waits_for_its_checkout_and_resumes(tmp_path, pending, hardlinks):
     from blackhole_agent.genesis_rollback import GenesisRollback
 
     repo = tmp_path / "repo"
     repo.mkdir()
     init_repository(repo)
+    source = repo / "src/seed.py"
+    if pending:
+        git(repo, "update-index", "--split-index")
+        source.write_bytes(b"staged\0")
+        git(repo, "add", "src/seed.py")
+        source.write_bytes(b"unstaged\r\n")
+    expected_bytes = source.read_bytes()
+    expected_index = git(repo, "ls-files", "--stage")
+    expected_status = git(repo, "status", "--porcelain")
     point = GenesisRollback(repo, tmp_path / "turn", subprocess.run)
     point.begin(None)
     entry = git(repo, "rev-parse", "HEAD")
-    source = repo / "src/seed.py"
     source.write_text("draft\n")
     git(repo, "commit", "-am", "draft")
     tip = git(repo, "rev-parse", "HEAD")
@@ -614,10 +623,77 @@ def test_interrupted_genesis_rollback_waits_for_its_checkout_and_resumes(tmp_pat
         point.restore()
     assert git(repo, "rev-parse", "HEAD") == entry and source.read_text() == "draft\n"
     lock.unlink()
+    if pending:
+        crash = """
+import os, subprocess, sys
+from pathlib import Path
+from blackhole_agent import genesis_rollback as rollback
+replace = rollback.replace_file
+def crash_at_index(source, destination):
+    if destination.name == 'index':
+        os._exit(17)
+    replace(source, destination)
+def unsupported_link(*args):
+    raise OSError('hard links unavailable')
+if sys.argv[3] == 'False':
+    rollback.os.link = unsupported_link
+rollback.replace_file = crash_at_index
+rollback.GenesisRollback(Path(sys.argv[1]), Path(sys.argv[2]), subprocess.run).begin(None)
+"""
+        child = subprocess.run([sys.executable, "-c", crash, str(repo), str(point.path.parent), str(hardlinks)],
+                               capture_output=True, timeout=30)
+        assert child.returncode == 17 and lock.exists(), child.stderr
     GenesisRollback(repo, tmp_path / "turn", subprocess.run).begin(None)
     receipt = json.loads((tmp_path / "turn" / f"rejected-{tip}.json").read_bytes())
     assert git(repo, "rev-parse", receipt["recovery_ref"]) == tip
-    assert git(repo, "status", "--porcelain") == "" and source.read_text() == "VALUE = 1\n"
+    assert git(repo, "status", "--porcelain") == expected_status and source.read_bytes() == expected_bytes
+    assert git(repo, "ls-files", "--stage") == expected_index
+
+
+def test_pending_file_replaces_rejected_directories_only_after_ignored_contents_are_clear(tmp_path):
+    from blackhole_agent.genesis_rollback import GenesisRollback
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_repository(repo)
+    source = repo / "src/seed.py"
+    source.write_bytes(b"unfinished\0")
+    (repo / ".git/info/exclude").write_text("private.note\n", encoding="utf-8")
+    checkpoint = GenesisRollback(repo, tmp_path / "turn", subprocess.run)
+    checkpoint.begin(None)
+    source.unlink()
+    folder = source / "nested"
+    folder.mkdir(parents=True)
+    private = folder / "private.note"
+    private.write_bytes(b"keep")
+    (folder / "rejected.txt").write_bytes(b"remove")
+    checkpoint.record_rejection()
+    with pytest.raises(RuntimeError, match="Rollback pending"):
+        checkpoint.restore()
+    assert private.read_bytes() == b"keep"
+    private.unlink()
+    GenesisRollback(repo, tmp_path / "turn", subprocess.run).begin(None)
+    assert source.read_bytes() == b"unfinished\0"
+
+
+def test_colocated_turn_keeps_its_backup_out_of_git_and_preserves_live_state(tmp_path):
+    from blackhole_agent.genesis_rollback import GenesisRollback
+
+    init_repository(tmp_path)
+    turn = tmp_path / "mission/turns/0001"
+    turn.mkdir(parents=True)
+    draft, state = tmp_path / "notes", tmp_path / "mission/state.json"
+    draft.write_bytes(b"operator")
+    checkpoint = GenesisRollback(tmp_path, turn, subprocess.run)
+    checkpoint.begin(None)
+    draft.unlink()
+    state.write_bytes(b"latest checkpoint")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-m", "proposal")
+    assert ".zip" not in git(tmp_path, "ls-tree", "-r", "--name-only", "HEAD")
+    checkpoint.record_rejection()
+    checkpoint.restore()
+    assert draft.read_bytes() == b"operator" and state.read_bytes() == b"latest checkpoint"
 
 
 def test_create_mission_recovers_when_worktree_add_times_out_after_clean_checkout(tmp_path):

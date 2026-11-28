@@ -252,6 +252,15 @@ missions is temporarily saturated. The gate evidence is written into each turn
 record. Three consecutive rejected genesis choices block that mission so the
 outer loop can rotate instead of spinning locally.
 
+If the checkout already has pending edits when a selection turn begins, the
+controller saves its Git index and the working bytes of Git-visible regular
+files eligible for rollback in the turn's local `entry-edits.zip`. When the
+mission state lives inside the checkout, Git's administrative directory holds
+the archive. A rejected choice restores
+partially staged files to their separate index and working versions. The next
+selection turn reuses that checkpoint on the same branch and commit. Checkpoints
+created by older controllers can recover only the entry commit.
+
 Select `--kernel kimi` instead to run the same mission through Kimi Code CLI.
 
 Cursor Agent CLI is available as `--kernel cursor` (optional `--model`). See

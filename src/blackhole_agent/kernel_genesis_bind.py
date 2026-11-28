@@ -55,77 +55,54 @@ KERNEL_GENESIS_BIND_ID = "capability.kernel-genesis-bind"
 GENESIS_SELECTION_BLOCKED = "genesis_selection_blocked"
 CONSUMED_GROWTH_ID = "capability.kernel-consumed-growth"
 
-KERNEL_GENESIS_BIND_DONE_WHEN = (
-    f"capability_exists:{KERNEL_GENESIS_BIND_ID};"
-    f"capability_proved:{KERNEL_GENESIS_BIND_ID};"
-    "no_skill_route"
-)
+
+def _proof_contract(capability_id: str) -> str:
+    return f"capability_exists:{capability_id};capability_proved:{capability_id};no_skill_route"
+
+
+KERNEL_GENESIS_BIND_DONE_WHEN = _proof_contract(KERNEL_GENESIS_BIND_ID)
 KERNEL_GENESIS_BIND_GOAL = (
     "When a consumed local campaign and closed kernel_turn_failed operational row "
     "leave genesis empty, repair blocked selection: bind a gate-passing successor "
     "mission in-process so saturated forage cannot stall recovered kernels into "
     "blocked status."
 )
-CONSUMED_GROWTH_DONE_WHEN = (
-    f"capability_exists:{CONSUMED_GROWTH_ID};"
-    f"capability_proved:{CONSUMED_GROWTH_ID};"
-    "no_skill_route"
-)
+CONSUMED_GROWTH_DONE_WHEN = _proof_contract(CONSUMED_GROWTH_ID)
 CONSUMED_GROWTH_GOAL = (
     "When cheap inventory ticks are all that remain after a consumed campaign, "
     "repair stalled growth: absorb and prove a new ledger leaf in-process so "
     "recovered kernels compound capability instead of blocking."
 )
 COMPOUND_LOOP_ID = "capability.kernel-compound-loop"
-COMPOUND_LOOP_DONE_WHEN = (
-    f"capability_exists:{COMPOUND_LOOP_ID};"
-    f"capability_proved:{COMPOUND_LOOP_ID};"
-    "no_skill_route"
-)
+COMPOUND_LOOP_DONE_WHEN = _proof_contract(COMPOUND_LOOP_ID)
 COMPOUND_LOOP_GOAL = (
     "When in-process absorbed leaves from consumed campaigns saturate, repair "
     "stalled compounding: run a novelty-ranked growth loop in-process so recovered "
     "kernels keep expanding primitive coverage instead of blocking."
 )
 PRIMITIVE_COMPOSE_ID = "capability.kernel-primitive-compose"
-PRIMITIVE_COMPOSE_DONE_WHEN = (
-    f"capability_exists:{PRIMITIVE_COMPOSE_ID};"
-    f"capability_proved:{PRIMITIVE_COMPOSE_ID};"
-    "no_skill_route"
-)
+PRIMITIVE_COMPOSE_DONE_WHEN = _proof_contract(PRIMITIVE_COMPOSE_ID)
 PRIMITIVE_COMPOSE_GOAL = (
     "When novelty-ranked in-process primitive leaves saturate unique coverage, "
     "repair stalled composition: promote a ready multi-primitive composition "
     "in-process so recovered kernels keep compounding programs instead of blocking."
 )
 COMPOSED_PROGRAM_ID = "capability.kernel-composed-program"
-COMPOSED_PROGRAM_DONE_WHEN = (
-    f"capability_exists:{COMPOSED_PROGRAM_ID};"
-    f"capability_proved:{COMPOSED_PROGRAM_ID};"
-    "no_skill_route"
-)
+COMPOSED_PROGRAM_DONE_WHEN = _proof_contract(COMPOSED_PROGRAM_ID)
 COMPOSED_PROGRAM_GOAL = (
     "When in-process multi-primitive compositions saturate unique coverage, "
     "repair stalled program compounding: promote a ready composed program "
     "in-process so recovered kernels keep stacking programs instead of blocking."
 )
 PROGRAM_STACK_ID = "capability.kernel-program-stack"
-PROGRAM_STACK_DONE_WHEN = (
-    f"capability_exists:{PROGRAM_STACK_ID};"
-    f"capability_proved:{PROGRAM_STACK_ID};"
-    "no_skill_route"
-)
+PROGRAM_STACK_DONE_WHEN = _proof_contract(PROGRAM_STACK_ID)
 PROGRAM_STACK_GOAL = (
     "When in-process composed programs saturate unique coverage, "
     "repair stalled program stacking: promote a ready stacked program "
     "in-process so recovered kernels keep compounding towers instead of blocking."
 )
 PROGRAM_TOWER_ID = "capability.kernel-program-tower"
-PROGRAM_TOWER_DONE_WHEN = (
-    f"capability_exists:{PROGRAM_TOWER_ID};"
-    f"capability_proved:{PROGRAM_TOWER_ID};"
-    "no_skill_route"
-)
+PROGRAM_TOWER_DONE_WHEN = _proof_contract(PROGRAM_TOWER_ID)
 PROGRAM_TOWER_GOAL = (
     "When unique stacked-program coverage saturates, repair stalled lattice "
     "compounding: promote a ready program tower of stacked programs in-process "
@@ -133,100 +110,43 @@ PROGRAM_TOWER_GOAL = (
     "inventory."
 )
 PROGRAM_LATTICE_ID = "capability.kernel-program-lattice"
-PROGRAM_LATTICE_DONE_WHEN = (
-    f"capability_exists:{PROGRAM_LATTICE_ID};"
-    f"capability_proved:{PROGRAM_LATTICE_ID};"
-    "no_skill_route"
-)
+PROGRAM_LATTICE_DONE_WHEN = _proof_contract(PROGRAM_LATTICE_ID)
 PROGRAM_LATTICE_GOAL = (
     "After program towers fill unique coverage, repair stalled fabric "
     "compounding: mint a ready program lattice in-process so recovered kernels "
     "keep compounding fabrics instead of falling back to cheap inventory probes."
 )
 PROGRAM_FABRIC_ID = "capability.kernel-program-fabric"
-PROGRAM_FABRIC_DONE_WHEN = (
-    f"capability_exists:{PROGRAM_FABRIC_ID};"
-    f"capability_proved:{PROGRAM_FABRIC_ID};"
-    "no_skill_route"
-)
+PROGRAM_FABRIC_DONE_WHEN = _proof_contract(PROGRAM_FABRIC_ID)
 PROGRAM_FABRIC_GOAL = (
     "When unique program-lattice coverage saturates, repair stalled weave "
     "compounding: mint a ready program fabric of lattices in-process so recovered "
     "kernels keep compounding weaves instead of probing cheap inventory."
 )
 PROGRAM_WEAVE_ID = "capability.kernel-program-weave"
-PROGRAM_WEAVE_DONE_WHEN = (
-    f"capability_exists:{PROGRAM_WEAVE_ID};"
-    f"capability_proved:{PROGRAM_WEAVE_ID};"
-    "no_skill_route"
-)
+PROGRAM_WEAVE_DONE_WHEN = _proof_contract(PROGRAM_WEAVE_ID)
 PROGRAM_WEAVE_GOAL = (
     "After program fabrics fill unique coverage, repair stalled tapestry "
     "compounding: raise a ready program weave in-process so recovered kernels "
     "keep compounding tapestries instead of falling through to cheap inventory."
 )
 
+
+def _offer(source: str, capability_id: str, goal: str, done_when: str) -> dict[str, str]:
+    return {"id": capability_id, "goal": goal, "done_when": done_when, "source": f"genesis_bind_{source}"}
+
+
 SUCCESSOR_CATALOG: tuple[dict[str, str], ...] = (
-    {
-        "id": KERNEL_GENESIS_BIND_ID,
-        "goal": KERNEL_GENESIS_BIND_GOAL,
-        "done_when": KERNEL_GENESIS_BIND_DONE_WHEN,
-        "source": "genesis_bind_catalog",
-    },
-    {
-        "id": CONSUMED_GROWTH_ID,
-        "goal": CONSUMED_GROWTH_GOAL,
-        "done_when": CONSUMED_GROWTH_DONE_WHEN,
-        "source": "genesis_bind_growth",
-    },
-    {
-        "id": COMPOUND_LOOP_ID,
-        "goal": COMPOUND_LOOP_GOAL,
-        "done_when": COMPOUND_LOOP_DONE_WHEN,
-        "source": "genesis_bind_compound",
-    },
-    {
-        "id": PRIMITIVE_COMPOSE_ID,
-        "goal": PRIMITIVE_COMPOSE_GOAL,
-        "done_when": PRIMITIVE_COMPOSE_DONE_WHEN,
-        "source": "genesis_bind_compose",
-    },
-    {
-        "id": COMPOSED_PROGRAM_ID,
-        "goal": COMPOSED_PROGRAM_GOAL,
-        "done_when": COMPOSED_PROGRAM_DONE_WHEN,
-        "source": "genesis_bind_program",
-    },
-    {
-        "id": PROGRAM_STACK_ID,
-        "goal": PROGRAM_STACK_GOAL,
-        "done_when": PROGRAM_STACK_DONE_WHEN,
-        "source": "genesis_bind_stack",
-    },
-    {
-        "id": PROGRAM_TOWER_ID,
-        "goal": PROGRAM_TOWER_GOAL,
-        "done_when": PROGRAM_TOWER_DONE_WHEN,
-        "source": "genesis_bind_tower",
-    },
-    {
-        "id": PROGRAM_LATTICE_ID,
-        "goal": PROGRAM_LATTICE_GOAL,
-        "done_when": PROGRAM_LATTICE_DONE_WHEN,
-        "source": "genesis_bind_lattice",
-    },
-    {
-        "id": PROGRAM_FABRIC_ID,
-        "goal": PROGRAM_FABRIC_GOAL,
-        "done_when": PROGRAM_FABRIC_DONE_WHEN,
-        "source": "genesis_bind_fabric",
-    },
-    {
-        "id": PROGRAM_WEAVE_ID,
-        "goal": PROGRAM_WEAVE_GOAL,
-        "done_when": PROGRAM_WEAVE_DONE_WHEN,
-        "source": "genesis_bind_weave",
-    },
+    _offer("catalog", KERNEL_GENESIS_BIND_ID, KERNEL_GENESIS_BIND_GOAL, KERNEL_GENESIS_BIND_DONE_WHEN),
+    _offer("growth", CONSUMED_GROWTH_ID, CONSUMED_GROWTH_GOAL, CONSUMED_GROWTH_DONE_WHEN),
+    _offer("compound", COMPOUND_LOOP_ID, COMPOUND_LOOP_GOAL, COMPOUND_LOOP_DONE_WHEN),
+    _offer("compose", PRIMITIVE_COMPOSE_ID, PRIMITIVE_COMPOSE_GOAL, PRIMITIVE_COMPOSE_DONE_WHEN),
+    _offer("program", COMPOSED_PROGRAM_ID, COMPOSED_PROGRAM_GOAL, COMPOSED_PROGRAM_DONE_WHEN),
+    _offer("stack", PROGRAM_STACK_ID, PROGRAM_STACK_GOAL, PROGRAM_STACK_DONE_WHEN),
+    _offer("tower", PROGRAM_TOWER_ID, PROGRAM_TOWER_GOAL, PROGRAM_TOWER_DONE_WHEN),
+    _offer("lattice", PROGRAM_LATTICE_ID, PROGRAM_LATTICE_GOAL, PROGRAM_LATTICE_DONE_WHEN),
+    _offer("fabric", PROGRAM_FABRIC_ID, PROGRAM_FABRIC_GOAL, PROGRAM_FABRIC_DONE_WHEN),
+    _offer("weave", PROGRAM_WEAVE_ID, PROGRAM_WEAVE_GOAL, PROGRAM_WEAVE_DONE_WHEN),
 )
 
 

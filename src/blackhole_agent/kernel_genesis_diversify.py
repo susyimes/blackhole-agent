@@ -61,6 +61,8 @@ from blackhole_agent.kernel_genesis_bind import (
     PROGRAM_TOWER_ID,
     _catalog_item_open,
     _consumed_campaign,
+    _offer,
+    _proof_contract,
     _register_proved,
     _write_complete_mission,
     genesis_bind_is_needed,
@@ -386,11 +388,7 @@ SCHEMA_VERSION = 1
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GENESIS_DIVERSIFY_ID = "capability.kernel-genesis-diversify"
 
-GENESIS_DIVERSIFY_DONE_WHEN = (
-    f"capability_exists:{GENESIS_DIVERSIFY_ID};"
-    f"capability_proved:{GENESIS_DIVERSIFY_ID};"
-    "no_skill_route"
-)
+GENESIS_DIVERSIFY_DONE_WHEN = _proof_contract(GENESIS_DIVERSIFY_ID)
 GENESIS_DIVERSIFY_GOAL = (
     "When experience fuel is empty and every remaining catalog successor fails "
     "controller selection gates, repair the empty successor: mint a diversity-ranked "
@@ -413,11 +411,7 @@ COMPOUNDING_THROUGH_FABRIC = (
 # These four clones stay in the catalog as contracts. Live proofs read the
 # contract here, so importing this module no longer loads their implementations.
 DNS_ACTUATION_ID = "capability.dns-actuation"
-DNS_ACTUATION_DONE_WHEN = (
-    "capability_exists:capability.dns-actuation;"
-    "capability_proved:capability.dns-actuation;"
-    "no_skill_route"
-)
+DNS_ACTUATION_DONE_WHEN = _proof_contract(DNS_ACTUATION_ID)
 DNS_ACTUATION_GOAL = (
     "Repair nameserver TSIG-gated apex record: hosted nameserver tools remain "
     "unsupported so an UPDATE/TSIG/QUERY cycle cannot land and a sealed apex "
@@ -425,11 +419,7 @@ DNS_ACTUATION_GOAL = (
     "fail-closed routing never opts the dns provider in."
 )
 WEBSOCKET_ACTUATION_ID = "capability.websocket-actuation"
-WEBSOCKET_ACTUATION_DONE_WHEN = (
-    "capability_exists:capability.websocket-actuation;"
-    "capability_proved:capability.websocket-actuation;"
-    "no_skill_route"
-)
+WEBSOCKET_ACTUATION_DONE_WHEN = _proof_contract(WEBSOCKET_ACTUATION_ID)
 WEBSOCKET_ACTUATION_GOAL = (
     "Repair rfc6455 websocket upgrade framing: hosted websocket tools remain "
     "unsupported so an HTTP-Upgrade/masked-SEND/RECEIVE/PONG cycle cannot "
@@ -439,11 +429,7 @@ WEBSOCKET_ACTUATION_GOAL = (
     "replay keep the hole falsifiable."
 )
 FTP_ACTUATION_ID = "capability.ftp-actuation"
-FTP_ACTUATION_DONE_WHEN = (
-    "capability_exists:capability.ftp-actuation;"
-    "capability_proved:capability.ftp-actuation;"
-    "no_skill_route"
-)
+FTP_ACTUATION_DONE_WHEN = _proof_contract(FTP_ACTUATION_ID)
 FTP_ACTUATION_GOAL = (
     "Repair rfc959 ftpd pasv transfer: hosted ftp tools remain unsupported so "
     "a USER/PASS/PASV/TYPE/STOR/RETR cycle cannot land and a sealed file "
@@ -452,11 +438,7 @@ FTP_ACTUATION_GOAL = (
     "connection and later-session RETR replay keep the hole falsifiable."
 )
 TFTP_ACTUATION_ID = "capability.tftp-actuation"
-TFTP_ACTUATION_DONE_WHEN = (
-    "capability_exists:capability.tftp-actuation;"
-    "capability_proved:capability.tftp-actuation;"
-    "no_skill_route"
-)
+TFTP_ACTUATION_DONE_WHEN = _proof_contract(TFTP_ACTUATION_ID)
 TFTP_ACTUATION_GOAL = (
     "Repair rfc1350 tftp rrq/wrq/data/ack cycle cannot land over udp lockstep "
     "opcodes: hosted tftp tools remain unsupported so a WRQ then DATA/ACK "
@@ -467,402 +449,83 @@ TFTP_ACTUATION_GOAL = (
 )
 
 DIVERSITY_CATALOG: tuple[dict[str, str], ...] = (
-    {
-        "id": GENESIS_DIVERSIFY_ID,
-        "goal": GENESIS_DIVERSIFY_GOAL,
-        "done_when": GENESIS_DIVERSIFY_DONE_WHEN,
-        "source": "genesis_bind_diversity",
-    },
-    {
-        "id": MISSION_MEMORY_ID,
-        "goal": MISSION_MEMORY_GOAL,
-        "done_when": MISSION_MEMORY_DONE_WHEN,
-        "source": "genesis_bind_memory",
-    },
-    {
-        "id": HALF_OPEN_PERSIST_ID,
-        "goal": HALF_OPEN_PERSIST_GOAL,
-        "done_when": HALF_OPEN_PERSIST_DONE_WHEN,
-        "source": "genesis_bind_half_open",
-    },
-    {
-        "id": MCP_HANDSHAKE_ID,
-        "goal": MCP_HANDSHAKE_GOAL,
-        "done_when": MCP_HANDSHAKE_DONE_WHEN,
-        "source": "genesis_bind_handshake",
-    },
-    {
-        "id": MCP_CALL_ID,
-        "goal": MCP_CALL_GOAL,
-        "done_when": MCP_CALL_DONE_WHEN,
-        "source": "genesis_bind_call_isolation",
-    },
-    {
-        "id": MCP_REVERSE_ID,
-        "goal": MCP_REVERSE_GOAL,
-        "done_when": MCP_REVERSE_DONE_WHEN,
-        "source": "genesis_bind_reverse_channel",
-    },
-    {
-        "id": MCP_HTTP_ID,
-        "goal": MCP_HTTP_GOAL,
-        "done_when": MCP_HTTP_DONE_WHEN,
-        "source": "genesis_bind_http_transport",
-    },
-    {
-        "id": MCP_HTTP_EVENT_ID,
-        "goal": MCP_HTTP_EVENT_GOAL,
-        "done_when": MCP_HTTP_EVENT_DONE_WHEN,
-        "source": "genesis_bind_http_event_stream",
-    },
-    {
-        "id": PUBLICATION_RESILIENCE_ID,
-        "goal": PUBLICATION_RESILIENCE_GOAL,
-        "done_when": PUBLICATION_RESILIENCE_DONE_WHEN,
-        "source": "genesis_bind_publication",
-    },
-    {
-        "id": BROWSER_ACTUATION_ID,
-        "goal": BROWSER_ACTUATION_GOAL,
-        "done_when": BROWSER_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_browser",
-    },
-    {
-        "id": GMAIL_ACTUATION_ID,
-        "goal": GMAIL_ACTUATION_GOAL,
-        "done_when": GMAIL_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_gmail",
-    },
-    {
-        "id": GODOT_ACTUATION_ID,
-        "goal": GODOT_ACTUATION_GOAL,
-        "done_when": GODOT_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_godot",
-    },
-    {
-        "id": MCP_RECONNECT_ID,
-        "goal": MCP_RECONNECT_GOAL,
-        "done_when": MCP_RECONNECT_DONE_WHEN,
-        "source": "genesis_bind_reconnect",
-    },
-    {
-        "id": HALF_OPEN_PROBE_ID,
-        "goal": HALF_OPEN_PROBE_GOAL,
-        "done_when": HALF_OPEN_PROBE_DONE_WHEN,
-        "source": "genesis_bind_half_open_probe",
-    },
-    {
-        "id": MCP_SAMPLING_ID,
-        "goal": MCP_SAMPLING_GOAL,
-        "done_when": MCP_SAMPLING_DONE_WHEN,
-        "source": "genesis_bind_sampling",
-    },
-    {
-        "id": MCP_RESOURCES_ID,
-        "goal": MCP_RESOURCES_GOAL,
-        "done_when": MCP_RESOURCES_DONE_WHEN,
-        "source": "genesis_bind_resources",
-    },
-    {
-        "id": MCP_PROMPTS_ID,
-        "goal": MCP_PROMPTS_GOAL,
-        "done_when": MCP_PROMPTS_DONE_WHEN,
-        "source": "genesis_bind_prompts",
-    },
-    {
-        "id": MCP_COMPLETIONS_ID,
-        "goal": MCP_COMPLETIONS_GOAL,
-        "done_when": MCP_COMPLETIONS_DONE_WHEN,
-        "source": "genesis_bind_completions",
-    },
-    {
-        "id": MCP_LOGGING_ID,
-        "goal": MCP_LOGGING_GOAL,
-        "done_when": MCP_LOGGING_DONE_WHEN,
-        "source": "genesis_bind_logging",
-    },
-    {
-        "id": MCP_ELICITATION_ID,
-        "goal": MCP_ELICITATION_GOAL,
-        "done_when": MCP_ELICITATION_DONE_WHEN,
-        "source": "genesis_bind_elicitation",
-    },
-    {
-        "id": MCP_CANCELLATION_ID,
-        "goal": MCP_CANCELLATION_GOAL,
-        "done_when": MCP_CANCELLATION_DONE_WHEN,
-        "source": "genesis_bind_cancellation",
-    },
-    {
-        "id": MCP_SUBSCRIBE_ID,
-        "goal": MCP_SUBSCRIBE_GOAL,
-        "done_when": MCP_SUBSCRIBE_DONE_WHEN,
-        "source": "genesis_bind_resource_subscribe",
-    },
-    {
-        "id": MCP_ROOTS_CHANGED_ID,
-        "goal": MCP_ROOTS_CHANGED_GOAL,
-        "done_when": MCP_ROOTS_CHANGED_DONE_WHEN,
-        "source": "genesis_bind_roots_list_changed",
-    },
-    {
-        "id": BROWSER_CDP_ID,
-        "goal": BROWSER_CDP_GOAL,
-        "done_when": BROWSER_CDP_DONE_WHEN,
-        "source": "genesis_bind_browser_cdp",
-    },
-    {
-        "id": GITHUB_ACTUATION_ID,
-        "goal": GITHUB_ACTUATION_GOAL,
-        "done_when": GITHUB_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_github",
-    },
-    {
-        "id": SQLITE_ACTUATION_ID,
-        "goal": SQLITE_ACTUATION_GOAL,
-        "done_when": SQLITE_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_sqlite",
-    },
-    {
-        "id": WEBHOOK_ACTUATION_ID,
-        "goal": WEBHOOK_ACTUATION_GOAL,
-        "done_when": WEBHOOK_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_webhook",
-    },
-    {
-        "id": MCP_PROGRESS_ID,
-        "goal": MCP_PROGRESS_GOAL,
-        "done_when": MCP_PROGRESS_DONE_WHEN,
-        "source": "genesis_bind_progress",
-    },
-    {
-        "id": MCP_TOOLS_CHANGED_ID,
-        "goal": MCP_TOOLS_CHANGED_GOAL,
-        "done_when": MCP_TOOLS_CHANGED_DONE_WHEN,
-        "source": "genesis_bind_tools_list_changed",
-    },
-    {
-        "id": SMTP_ACTUATION_ID,
-        "goal": SMTP_ACTUATION_GOAL,
-        "done_when": SMTP_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_smtp",
-    },
-    {
-        "id": MCP_HTTP_AUTH_ID,
-        "goal": MCP_HTTP_AUTH_GOAL,
-        "done_when": MCP_HTTP_AUTH_DONE_WHEN,
-        "source": "genesis_bind_http_auth",
-    },
-    {
-        "id": IMAP_ACTUATION_ID,
-        "goal": IMAP_ACTUATION_GOAL,
-        "done_when": IMAP_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_imap",
-    },
-    {
-        "id": REDIS_ACTUATION_ID,
-        "goal": REDIS_ACTUATION_GOAL,
-        "done_when": REDIS_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_redis",
-    },
-    {
-        "id": MQTT_ACTUATION_ID,
-        "goal": MQTT_ACTUATION_GOAL,
-        "done_when": MQTT_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_mqtt",
-    },
-    {
-        "id": DNS_ACTUATION_ID,
-        "goal": DNS_ACTUATION_GOAL,
-        "done_when": DNS_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_dns",
-    },
-    {
-        "id": LDAP_ACTUATION_ID,
-        "goal": LDAP_ACTUATION_GOAL,
-        "done_when": LDAP_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_ldap",
-    },
-    {
-        "id": POSTGRES_ACTUATION_ID,
-        "goal": POSTGRES_ACTUATION_GOAL,
-        "done_when": POSTGRES_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_postgres",
-    },
-    {
-        "id": S3_ACTUATION_ID,
-        "goal": S3_ACTUATION_GOAL,
-        "done_when": S3_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_s3",
-    },
-    {
-        "id": WATCH_ACTUATION_ID,
-        "goal": WATCH_ACTUATION_GOAL,
-        "done_when": WATCH_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_watch",
-    },
-    {
-        "id": MCP_CURSOR_ID,
-        "goal": MCP_CURSOR_GOAL,
-        "done_when": MCP_CURSOR_DONE_WHEN,
-        "source": "genesis_bind_cursor_pagination",
-    },
-    {
-        "id": MCP_STRUCTURED_ID,
-        "goal": MCP_STRUCTURED_GOAL,
-        "done_when": MCP_STRUCTURED_DONE_WHEN,
-        "source": "genesis_bind_structured_output",
-    },
-    {
-        "id": WEBSOCKET_ACTUATION_ID,
-        "goal": WEBSOCKET_ACTUATION_GOAL,
-        "done_when": WEBSOCKET_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_websocket",
-    },
-    {
-        "id": SSH_ACTUATION_ID,
-        "goal": SSH_ACTUATION_GOAL,
-        "done_when": SSH_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_ssh",
-    },
-    {
-        "id": GRPC_ACTUATION_ID,
-        "goal": GRPC_ACTUATION_GOAL,
-        "done_when": GRPC_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_grpc",
-    },
-    {
-        "id": AMQP_ACTUATION_ID,
-        "goal": AMQP_ACTUATION_GOAL,
-        "done_when": AMQP_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_amqp",
-    },
-    {
-        "id": FTP_ACTUATION_ID,
-        "goal": FTP_ACTUATION_GOAL,
-        "done_when": FTP_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_ftp",
-    },
-    {
-        "id": TFTP_ACTUATION_ID,
-        "goal": TFTP_ACTUATION_GOAL,
-        "done_when": TFTP_ACTUATION_DONE_WHEN,
-        "source": "genesis_bind_tftp",
-    },
-    {
-        "id": LEFTOVER_HANDOFF_REBIND_ID,
-        "goal": LEFTOVER_HANDOFF_REBIND_GOAL,
-        "done_when": LEFTOVER_HANDOFF_REBIND_DONE_WHEN,
-        "source": "genesis_bind_leftover_handoff",
-    },
-    {
-        "id": ORPHAN_LOOP_REAP_ID,
-        "goal": ORPHAN_LOOP_REAP_GOAL,
-        "done_when": ORPHAN_LOOP_REAP_DONE_WHEN,
-        "source": "genesis_bind_orphan_loop",
-    },
-    {
-        "id": LOOP_REBOOT_RESTORE_ID,
-        "goal": LOOP_REBOOT_RESTORE_GOAL,
-        "done_when": LOOP_REBOOT_RESTORE_DONE_WHEN,
-        "source": "genesis_bind_loop_reboot",
-    },
-    {
-        "id": LOOP_LOGIN_TASK_ID,
-        "goal": LOOP_LOGIN_TASK_GOAL,
-        "done_when": LOOP_LOGIN_TASK_DONE_WHEN,
-        "source": "genesis_bind_loop_login",
-    },
-    {
-        "id": LOOP_LOGIN_REPAIR_ID,
-        "goal": LOOP_LOGIN_REPAIR_GOAL,
-        "done_when": LOOP_LOGIN_REPAIR_DONE_WHEN,
-        "source": "genesis_bind_loop_login_repair",
-    },
-    {
-        "id": LOOP_LOGIN_DRIFT_ID,
-        "goal": LOOP_LOGIN_DRIFT_GOAL,
-        "done_when": LOOP_LOGIN_DRIFT_DONE_WHEN,
-        "source": "genesis_bind_loop_login_drift",
-    },
-    {
-        "id": LOOP_LOGIN_STALE_ID,
-        "goal": LOOP_LOGIN_STALE_GOAL,
-        "done_when": LOOP_LOGIN_STALE_DONE_WHEN,
-        "source": "genesis_bind_loop_login_stale",
-    },
-    {
-        "id": LOOP_LOGIN_RETIRE_ID,
-        "goal": LOOP_LOGIN_RETIRE_GOAL,
-        "done_when": LOOP_LOGIN_RETIRE_DONE_WHEN,
-        "source": "genesis_bind_loop_login_retire",
-    },
-    {
-        "id": LOOP_LOGIN_SWEEP_ID,
-        "goal": LOOP_LOGIN_SWEEP_GOAL,
-        "done_when": LOOP_LOGIN_SWEEP_DONE_WHEN,
-        "source": "genesis_bind_loop_login_sweep",
-    },
-    {
-        "id": LOOP_LOGIN_SCRUB_ID,
-        "goal": LOOP_LOGIN_SCRUB_GOAL,
-        "done_when": LOOP_LOGIN_SCRUB_DONE_WHEN,
-        "source": "genesis_bind_loop_login_scrub",
-    },
-    {
-        "id": LOOP_LOGIN_AUDIT_ID,
-        "goal": LOOP_LOGIN_AUDIT_GOAL,
-        "done_when": LOOP_LOGIN_AUDIT_DONE_WHEN,
-        "source": "genesis_bind_loop_login_audit",
-    },
-    {
-        "id": LOOP_LOGIN_PRUNE_ID,
-        "goal": LOOP_LOGIN_PRUNE_GOAL,
-        "done_when": LOOP_LOGIN_PRUNE_DONE_WHEN,
-        "source": "genesis_bind_loop_login_prune",
-    },
-    {
-        "id": LOOP_LOGIN_TOMBSTONE_ID,
-        "goal": LOOP_LOGIN_TOMBSTONE_GOAL,
-        "done_when": LOOP_LOGIN_TOMBSTONE_DONE_WHEN,
-        "source": "genesis_bind_loop_login_tombstone",
-    },
-    {
-        "id": LOOP_LOGIN_COMPACT_ID,
-        "goal": LOOP_LOGIN_COMPACT_GOAL,
-        "done_when": LOOP_LOGIN_COMPACT_DONE_WHEN,
-        "source": "genesis_bind_loop_login_compact",
-    },
-    {
-        "id": LOOP_LOGIN_ROLLUP_ID,
-        "goal": LOOP_LOGIN_ROLLUP_GOAL,
-        "done_when": LOOP_LOGIN_ROLLUP_DONE_WHEN,
-        "source": "genesis_bind_loop_login_rollup",
-    },
-    {
-        "id": LOOP_LOGIN_VERIFY_ID,
-        "goal": LOOP_LOGIN_VERIFY_GOAL,
-        "done_when": LOOP_LOGIN_VERIFY_DONE_WHEN,
-        "source": "genesis_bind_loop_login_verify",
-    },
-    {
-        "id": LOOP_LOGIN_ROLLUP_REPAIR_ID,
-        "goal": LOOP_LOGIN_ROLLUP_REPAIR_GOAL,
-        "done_when": LOOP_LOGIN_ROLLUP_REPAIR_DONE_WHEN,
-        "source": "genesis_bind_loop_login_rollup_repair",
-    },
-    {
-        "id": LOOP_LOGIN_ROLLUP_JOURNAL_ID,
-        "goal": LOOP_LOGIN_ROLLUP_JOURNAL_GOAL,
-        "done_when": LOOP_LOGIN_ROLLUP_JOURNAL_DONE_WHEN,
-        "source": "genesis_bind_loop_login_rollup_journal",
-    },
-    {
-        "id": LOOP_LOGIN_JOURNAL_PRUNE_ID,
-        "goal": LOOP_LOGIN_JOURNAL_PRUNE_GOAL,
-        "done_when": LOOP_LOGIN_JOURNAL_PRUNE_DONE_WHEN,
-        "source": "genesis_bind_loop_login_journal_prune",
-    },
+    _offer("diversity", GENESIS_DIVERSIFY_ID, GENESIS_DIVERSIFY_GOAL, GENESIS_DIVERSIFY_DONE_WHEN),
+    _offer("memory", MISSION_MEMORY_ID, MISSION_MEMORY_GOAL, MISSION_MEMORY_DONE_WHEN),
+    _offer("half_open", HALF_OPEN_PERSIST_ID, HALF_OPEN_PERSIST_GOAL, HALF_OPEN_PERSIST_DONE_WHEN),
+    _offer("handshake", MCP_HANDSHAKE_ID, MCP_HANDSHAKE_GOAL, MCP_HANDSHAKE_DONE_WHEN),
+    _offer("call_isolation", MCP_CALL_ID, MCP_CALL_GOAL, MCP_CALL_DONE_WHEN),
+    _offer("reverse_channel", MCP_REVERSE_ID, MCP_REVERSE_GOAL, MCP_REVERSE_DONE_WHEN),
+    _offer("http_transport", MCP_HTTP_ID, MCP_HTTP_GOAL, MCP_HTTP_DONE_WHEN),
+    _offer("http_event_stream", MCP_HTTP_EVENT_ID, MCP_HTTP_EVENT_GOAL, MCP_HTTP_EVENT_DONE_WHEN),
+    _offer("publication", PUBLICATION_RESILIENCE_ID, PUBLICATION_RESILIENCE_GOAL, PUBLICATION_RESILIENCE_DONE_WHEN),
+    _offer("browser", BROWSER_ACTUATION_ID, BROWSER_ACTUATION_GOAL, BROWSER_ACTUATION_DONE_WHEN),
+    _offer("gmail", GMAIL_ACTUATION_ID, GMAIL_ACTUATION_GOAL, GMAIL_ACTUATION_DONE_WHEN),
+    _offer("godot", GODOT_ACTUATION_ID, GODOT_ACTUATION_GOAL, GODOT_ACTUATION_DONE_WHEN),
+    _offer("reconnect", MCP_RECONNECT_ID, MCP_RECONNECT_GOAL, MCP_RECONNECT_DONE_WHEN),
+    _offer("half_open_probe", HALF_OPEN_PROBE_ID, HALF_OPEN_PROBE_GOAL, HALF_OPEN_PROBE_DONE_WHEN),
+    _offer("sampling", MCP_SAMPLING_ID, MCP_SAMPLING_GOAL, MCP_SAMPLING_DONE_WHEN),
+    _offer("resources", MCP_RESOURCES_ID, MCP_RESOURCES_GOAL, MCP_RESOURCES_DONE_WHEN),
+    _offer("prompts", MCP_PROMPTS_ID, MCP_PROMPTS_GOAL, MCP_PROMPTS_DONE_WHEN),
+    _offer("completions", MCP_COMPLETIONS_ID, MCP_COMPLETIONS_GOAL, MCP_COMPLETIONS_DONE_WHEN),
+    _offer("logging", MCP_LOGGING_ID, MCP_LOGGING_GOAL, MCP_LOGGING_DONE_WHEN),
+    _offer("elicitation", MCP_ELICITATION_ID, MCP_ELICITATION_GOAL, MCP_ELICITATION_DONE_WHEN),
+    _offer("cancellation", MCP_CANCELLATION_ID, MCP_CANCELLATION_GOAL, MCP_CANCELLATION_DONE_WHEN),
+    _offer("resource_subscribe", MCP_SUBSCRIBE_ID, MCP_SUBSCRIBE_GOAL, MCP_SUBSCRIBE_DONE_WHEN),
+    _offer("roots_list_changed", MCP_ROOTS_CHANGED_ID, MCP_ROOTS_CHANGED_GOAL, MCP_ROOTS_CHANGED_DONE_WHEN),
+    _offer("browser_cdp", BROWSER_CDP_ID, BROWSER_CDP_GOAL, BROWSER_CDP_DONE_WHEN),
+    _offer("github", GITHUB_ACTUATION_ID, GITHUB_ACTUATION_GOAL, GITHUB_ACTUATION_DONE_WHEN),
+    _offer("sqlite", SQLITE_ACTUATION_ID, SQLITE_ACTUATION_GOAL, SQLITE_ACTUATION_DONE_WHEN),
+    _offer("webhook", WEBHOOK_ACTUATION_ID, WEBHOOK_ACTUATION_GOAL, WEBHOOK_ACTUATION_DONE_WHEN),
+    _offer("progress", MCP_PROGRESS_ID, MCP_PROGRESS_GOAL, MCP_PROGRESS_DONE_WHEN),
+    _offer("tools_list_changed", MCP_TOOLS_CHANGED_ID, MCP_TOOLS_CHANGED_GOAL, MCP_TOOLS_CHANGED_DONE_WHEN),
+    _offer("smtp", SMTP_ACTUATION_ID, SMTP_ACTUATION_GOAL, SMTP_ACTUATION_DONE_WHEN),
+    _offer("http_auth", MCP_HTTP_AUTH_ID, MCP_HTTP_AUTH_GOAL, MCP_HTTP_AUTH_DONE_WHEN),
+    _offer("imap", IMAP_ACTUATION_ID, IMAP_ACTUATION_GOAL, IMAP_ACTUATION_DONE_WHEN),
+    _offer("redis", REDIS_ACTUATION_ID, REDIS_ACTUATION_GOAL, REDIS_ACTUATION_DONE_WHEN),
+    _offer("mqtt", MQTT_ACTUATION_ID, MQTT_ACTUATION_GOAL, MQTT_ACTUATION_DONE_WHEN),
+    _offer("dns", DNS_ACTUATION_ID, DNS_ACTUATION_GOAL, DNS_ACTUATION_DONE_WHEN),
+    _offer("ldap", LDAP_ACTUATION_ID, LDAP_ACTUATION_GOAL, LDAP_ACTUATION_DONE_WHEN),
+    _offer("postgres", POSTGRES_ACTUATION_ID, POSTGRES_ACTUATION_GOAL, POSTGRES_ACTUATION_DONE_WHEN),
+    _offer("s3", S3_ACTUATION_ID, S3_ACTUATION_GOAL, S3_ACTUATION_DONE_WHEN),
+    _offer("watch", WATCH_ACTUATION_ID, WATCH_ACTUATION_GOAL, WATCH_ACTUATION_DONE_WHEN),
+    _offer("cursor_pagination", MCP_CURSOR_ID, MCP_CURSOR_GOAL, MCP_CURSOR_DONE_WHEN),
+    _offer("structured_output", MCP_STRUCTURED_ID, MCP_STRUCTURED_GOAL, MCP_STRUCTURED_DONE_WHEN),
+    _offer("websocket", WEBSOCKET_ACTUATION_ID, WEBSOCKET_ACTUATION_GOAL, WEBSOCKET_ACTUATION_DONE_WHEN),
+    _offer("ssh", SSH_ACTUATION_ID, SSH_ACTUATION_GOAL, SSH_ACTUATION_DONE_WHEN),
+    _offer("grpc", GRPC_ACTUATION_ID, GRPC_ACTUATION_GOAL, GRPC_ACTUATION_DONE_WHEN),
+    _offer("amqp", AMQP_ACTUATION_ID, AMQP_ACTUATION_GOAL, AMQP_ACTUATION_DONE_WHEN),
+    _offer("ftp", FTP_ACTUATION_ID, FTP_ACTUATION_GOAL, FTP_ACTUATION_DONE_WHEN),
+    _offer("tftp", TFTP_ACTUATION_ID, TFTP_ACTUATION_GOAL, TFTP_ACTUATION_DONE_WHEN),
+    _offer(
+        "leftover_handoff", LEFTOVER_HANDOFF_REBIND_ID, LEFTOVER_HANDOFF_REBIND_GOAL, LEFTOVER_HANDOFF_REBIND_DONE_WHEN,
+    ),
+    _offer("orphan_loop", ORPHAN_LOOP_REAP_ID, ORPHAN_LOOP_REAP_GOAL, ORPHAN_LOOP_REAP_DONE_WHEN),
+    _offer("loop_reboot", LOOP_REBOOT_RESTORE_ID, LOOP_REBOOT_RESTORE_GOAL, LOOP_REBOOT_RESTORE_DONE_WHEN),
+    _offer("loop_login", LOOP_LOGIN_TASK_ID, LOOP_LOGIN_TASK_GOAL, LOOP_LOGIN_TASK_DONE_WHEN),
+    _offer("loop_login_repair", LOOP_LOGIN_REPAIR_ID, LOOP_LOGIN_REPAIR_GOAL, LOOP_LOGIN_REPAIR_DONE_WHEN),
+    _offer("loop_login_drift", LOOP_LOGIN_DRIFT_ID, LOOP_LOGIN_DRIFT_GOAL, LOOP_LOGIN_DRIFT_DONE_WHEN),
+    _offer("loop_login_stale", LOOP_LOGIN_STALE_ID, LOOP_LOGIN_STALE_GOAL, LOOP_LOGIN_STALE_DONE_WHEN),
+    _offer("loop_login_retire", LOOP_LOGIN_RETIRE_ID, LOOP_LOGIN_RETIRE_GOAL, LOOP_LOGIN_RETIRE_DONE_WHEN),
+    _offer("loop_login_sweep", LOOP_LOGIN_SWEEP_ID, LOOP_LOGIN_SWEEP_GOAL, LOOP_LOGIN_SWEEP_DONE_WHEN),
+    _offer("loop_login_scrub", LOOP_LOGIN_SCRUB_ID, LOOP_LOGIN_SCRUB_GOAL, LOOP_LOGIN_SCRUB_DONE_WHEN),
+    _offer("loop_login_audit", LOOP_LOGIN_AUDIT_ID, LOOP_LOGIN_AUDIT_GOAL, LOOP_LOGIN_AUDIT_DONE_WHEN),
+    _offer("loop_login_prune", LOOP_LOGIN_PRUNE_ID, LOOP_LOGIN_PRUNE_GOAL, LOOP_LOGIN_PRUNE_DONE_WHEN),
+    _offer("loop_login_tombstone", LOOP_LOGIN_TOMBSTONE_ID, LOOP_LOGIN_TOMBSTONE_GOAL, LOOP_LOGIN_TOMBSTONE_DONE_WHEN),
+    _offer("loop_login_compact", LOOP_LOGIN_COMPACT_ID, LOOP_LOGIN_COMPACT_GOAL, LOOP_LOGIN_COMPACT_DONE_WHEN),
+    _offer("loop_login_rollup", LOOP_LOGIN_ROLLUP_ID, LOOP_LOGIN_ROLLUP_GOAL, LOOP_LOGIN_ROLLUP_DONE_WHEN),
+    _offer("loop_login_verify", LOOP_LOGIN_VERIFY_ID, LOOP_LOGIN_VERIFY_GOAL, LOOP_LOGIN_VERIFY_DONE_WHEN),
+    _offer(
+        "loop_login_rollup_repair", LOOP_LOGIN_ROLLUP_REPAIR_ID,
+        LOOP_LOGIN_ROLLUP_REPAIR_GOAL, LOOP_LOGIN_ROLLUP_REPAIR_DONE_WHEN,
+    ),
+    _offer(
+        "loop_login_rollup_journal", LOOP_LOGIN_ROLLUP_JOURNAL_ID,
+        LOOP_LOGIN_ROLLUP_JOURNAL_GOAL, LOOP_LOGIN_ROLLUP_JOURNAL_DONE_WHEN,
+    ),
+    _offer(
+        "loop_login_journal_prune", LOOP_LOGIN_JOURNAL_PRUNE_ID,
+        LOOP_LOGIN_JOURNAL_PRUNE_GOAL, LOOP_LOGIN_JOURNAL_PRUNE_DONE_WHEN,
+    ),
 )
 
 
