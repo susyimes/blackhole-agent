@@ -54,6 +54,11 @@ from the unfinished step before calling `POST /sessions/{id}/resume`. Resume
 skips saved steps and can repeat a step whose result had yet to be saved.
 Drain sessions on older servers before adding the first server with execution locks.
 
+To resume a session watch, use `Accept: text/event-stream`. Apply the ordered
+`transitions` in each snapshot, then save its SSE `id`. Send that value in
+`Last-Event-ID` when reconnecting to any server on the same root. After the
+terminal snapshot has been consumed, a reconnect returns HTTP 204.
+
 Webhook senders can recover a lost acknowledgment by resending the same signed
 bytes to the same hook. While the delivery is retained, HTTP 409 includes the
 original `run_id`. Poll `GET /hooks/{run_id}` through any server sharing the

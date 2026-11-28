@@ -73,13 +73,11 @@ module turns the ledger into a service:
   and ``/solve`` fetches carry an AbortController; cancelling them (or
   closing the tab) hangs up the HTTP socket so the plane can reap the
   tool tree.
-- ``GET /sessions/{id}/events`` with ``Accept: text/event-stream`` is
-  the session reverse channel: each persisted transition is written as
-  SSE (snapshot first) so a browser can watch ``awaiting_input`` through
-  ``solved`` or ``cancelled`` without polling. GET without a known
-  session is 404; GET that does not accept the event stream is 406. The
-  stream closes after a terminal status. JSON ``POST /invoke`` remains
-  the default; ``Accept: text/event-stream`` opts into live output.
+- ``GET /sessions/{id}/events`` serves a current snapshot and its ordered
+  ``transitions`` over SSE. Each event ID acknowledges a batch through its
+  last transition. Reconnect with ``Last-Event-ID`` to read the remaining
+  history from any server on the same root. The terminal snapshot ends the
+  stream. A client that already consumed it receives HTTP 204.
 - ``POST /sessions`` may include ``notify_url`` and ``notify_secret``.
   When the session reaches a terminal status the plane POSTs a
   GitHub-style HMAC-signed JSON body (``X-Hub-Signature-256``) to that
@@ -2377,21 +2375,10 @@ def _mcp_http_path(path: str) -> bool:
     return path.split("?", 1)[0].rstrip("/") == MCP_HTTP_PATH
 
 
-def _encode_mcp_sse(payload: Mapping[str, Any], *, event_id: int | None = None) -> bytes:
+def _encode_sse(event: str, payload: Mapping[str, Any], *, event_id: str | int | None = None) -> bytes:
     data = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True)
-    if event_id is None:
-        return f"event: message\ndata: {data}\n\n".encode("utf-8")
-    return f"id: {int(event_id)}\nevent: message\ndata: {data}\n\n".encode("utf-8")
-
-
-def _encode_session_sse(payload: Mapping[str, Any]) -> bytes:
-    data = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True)
-    return f"event: session\ndata: {data}\n\n".encode("utf-8")
-
-
-def _encode_invoke_sse(event: str, payload: Mapping[str, Any]) -> bytes:
-    data = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True)
-    return f"event: {event}\ndata: {data}\n\n".encode("utf-8")
+    cursor = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{cursor}event: {event}\ndata: {data}\n\n".encode("utf-8")
 
 
 def _wants_live_invoke_stream(handler: BaseHTTPRequestHandler) -> bool:
@@ -2422,7 +2409,7 @@ def _stream_live_invoke(
 
     def emit(event: str, payload: Mapping[str, Any]) -> bool:
         try:
-            handler.wfile.write(_encode_invoke_sse(event, payload))
+            handler.wfile.write(_encode_sse(event, payload))
             handler.wfile.flush()
             return True
         except OSError:
@@ -2463,7 +2450,7 @@ def _write_mcp_rpc(
     accept = (handler.headers.get("Accept") or "").lower()
     prefer_sse = "text/event-stream" in accept and "application/json" not in accept
     if prefer_sse:
-        body = _encode_mcp_sse(payload)
+        body = _encode_sse("message", payload)
         content_type = "text/event-stream"
     else:
         body = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
@@ -2585,7 +2572,9 @@ def build_server(
     configure_mcp_plugin_plane(None)
     if mcp_plugin_commands:
         start_mcp_plugin_plane(mcp_plugin_commands)
-    from blackhole_agent.capability_sessions import TERMINAL_STATUSES, SessionManager, session_event_payload
+    from blackhole_agent.capability_sessions import (
+        TERMINAL_STATUSES, SessionManager, session_event_offset, session_event_payload,
+    )
     from blackhole_agent.invocation_receipts import (
         InvocationReceipts,
         ReceiptError,
@@ -3185,7 +3174,7 @@ def build_server(
                         else:
                             event_id, payload = None, item
                         try:
-                            self.wfile.write(_encode_mcp_sse(payload, event_id=event_id))
+                            self.wfile.write(_encode_sse("message", payload, event_id=event_id))
                             self.wfile.flush()
                         except OSError:
                             break
@@ -3228,7 +3217,11 @@ def build_server(
             events_id = self._session_events_id()
             if events_id is not None:
                 try:
-                    sessions.get_session(events_id)
+                    record = sessions.get_session(events_id)["session"]
+                    cursors = self.headers.get_all("Last-Event-ID", [])
+                    if len(cursors) > 1:
+                        raise InvocationError(400, "invalid_session_event_id")
+                    after = session_event_offset(record, cursors[0] if cursors else "")
                 except InvocationError as exc:
                     _json_response(self, exc.status, {"ok": False, "error": exc.error, **exc.extra})
                     return
@@ -3240,42 +3233,31 @@ def build_server(
                         {"ok": False, "error": "session_get_events_requires_event_stream"},
                     )
                     return
-                listener = sessions.subscribe_events(events_id)
-                last_sequence = None
+                initial = after < 0
+                if not initial and record["status"] in TERMINAL_STATUSES and after == len(record["transitions"]) - 1:
+                    _response_headers(self, 204, None, None)
+                    return
+                listener = sessions.subscribe_events(events_id, coalesce=True)
                 try:
                     release_request_deadline(self)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "keep-alive")
-                    self.end_headers()
-                    try:
-                        self.wfile.flush()
-                    except OSError:
-                        return
-                    sock = getattr(self, "connection", None)
-                    while True:
-                        if http_client_disconnected(sock):
-                            break
-                        try:
-                            item = listener.get(timeout=0.5)
-                        except queue.Empty:
-                            # A peer process can own the worker or request cancellation.
-                            item = session_event_payload(sessions.get_session(events_id)["session"])
-                        if item is None:
-                            break
-                        sequence = (item.get("transition") or {}).get("seq", -1)
-                        if last_sequence is not None and sequence <= last_sequence:
-                            continue
-                        last_sequence = sequence
-                        try:
-                            self.wfile.write(_encode_session_sse(item))
+                    _response_headers(self, 200, "text/event-stream", None,
+                                      {"Cache-Control": "no-cache", "Connection": "close"})
+                    while not http_client_disconnected(self.connection):
+                        latest = len(record["transitions"]) - 1
+                        if initial or latest > after:
+                            event_id = f"{events_id}:{latest}" if latest >= 0 else None
+                            data = session_event_payload(record, after)
+                            self.wfile.write(_encode_sse("session", data, event_id=event_id))
                             self.wfile.flush()
-                        except OSError:
+                            after = latest
+                            initial = False
+                        if record["status"] in TERMINAL_STATUSES:
                             break
-                        if str(item.get("status") or "") in TERMINAL_STATUSES:
-                            break
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        try:
+                            record = listener.get(timeout=0.5)
+                        except queue.Empty:
+                            record = sessions.get_session(events_id)["session"]
+                except (OSError, InvocationError):
                     return
                 finally:
                     sessions.unsubscribe_events(events_id, listener)

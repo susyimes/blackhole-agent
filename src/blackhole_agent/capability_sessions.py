@@ -171,10 +171,24 @@ def _compute_session_digest(record: Mapping[str, Any]) -> str:
     )
 
 
-def session_event_payload(record: Mapping[str, Any]) -> dict[str, Any]:
-    """Compact session snapshot for the live event stream."""
+def session_event_offset(record: Mapping[str, Any], cursor: str) -> int:
+    """Locate the last acknowledged transition in this session's saved history."""
 
-    transitions = list(record.get("transitions") or [])
+    if not cursor:
+        return -1
+    owner, _, number = cursor.rpartition(":")
+    if not owner or not re.fullmatch(r"0|[1-9][0-9]{0,18}", number):
+        raise InvocationError(400, "invalid_session_event_id")
+    offset = int(number)
+    if owner != record["session_id"] or offset >= len(record["transitions"]):
+        raise InvocationError(409, "session_event_id_not_in_history")
+    return offset
+
+
+def session_event_payload(record: Mapping[str, Any], after: int = -1) -> dict[str, Any]:
+    """Current public snapshot and the consecutive transitions leading up to it."""
+
+    transitions = record.get("transitions") or []
     return {
         "session_id": record.get("session_id"),
         "status": record.get("status"),
@@ -187,6 +201,7 @@ def session_event_payload(record: Mapping[str, Any]) -> dict[str, Any]:
         "error": record.get("error"),
         "session_digest": record.get("session_digest"),
         "transition": transitions[-1] if transitions else None,
+        "transitions": transitions[after + 1:],
     }
 
 
@@ -210,7 +225,7 @@ class SessionManager:
 
     def __init__(self, root: Path):
         self.root = Path(root).resolve()
-        self._lock = threading.Lock()
+        self._listeners_lock = threading.Lock()
         self._event_listeners: dict[str, list[queue.Queue]] = {}
 
     # -- persistence ------------------------------------------------------
@@ -232,39 +247,34 @@ class SessionManager:
         record["updated_at"] = utc_now_iso()
         record["session_digest"] = _compute_session_digest(record)
         atomic_write_json(_session_path(self.root, record["session_id"]), record)
-        self._publish(record)
+        with self._listeners_lock:
+            listeners = tuple(self._event_listeners.get(record["session_id"], ()))
+        if listeners:
+            event = session_event_payload(record)
+            for listener in listeners:
+                try:
+                    listener.put_nowait(event)
+                except queue.Full:
+                    pass  # A durable reader already has a wakeup pending.
         if notify:
             self._maybe_notify(record)
         return record
 
-    def _publish(self, record: Mapping[str, Any]) -> None:
-        event = session_event_payload(record)
-        with self._lock:
-            listeners = list(self._event_listeners.get(str(record.get("session_id") or "")) or [])
-        for listener in listeners:
-            listener.put(event)
-
-    def subscribe_events(self, session_id: str) -> queue.Queue:
-        """Register a live listener and enqueue the current snapshot."""
-
-        record = self._current(session_id)
-        listener: queue.Queue = queue.Queue()
-        with self._lock:
+    def subscribe_events(self, session_id: str, *, coalesce: bool = False) -> queue.Queue:
+        """Enqueue the current snapshot, then publish local updates to this reader."""
+        listener: queue.Queue = queue.Queue(maxsize=1 if coalesce else 0)
+        with self._edit(session_id) as record, self._listeners_lock:
+            listener.put_nowait(session_event_payload(record))
             self._event_listeners.setdefault(session_id, []).append(listener)
-        listener.put(session_event_payload(record))
         return listener
 
     def unsubscribe_events(self, session_id: str, listener: queue.Queue) -> None:
-        with self._lock:
+        with self._listeners_lock:
             listeners = self._event_listeners.get(session_id)
-            if not listeners:
-                return
-            try:
+            if listeners and listener in listeners:
                 listeners.remove(listener)
-            except ValueError:
-                return
-            if not listeners:
-                self._event_listeners.pop(session_id, None)
+                if not listeners:
+                    del self._event_listeners[session_id]
 
     def _transition(self, record: dict[str, Any], kind: str, detail: Any = None) -> None:
         record["transitions"].append(
@@ -336,11 +346,9 @@ class SessionManager:
             yield record
 
     def _current(self, session_id: str, recovered: list[str] | None = None) -> dict[str, Any]:
-        record = self._load(session_id)
-        if record["status"] == "running":
-            with self._edit(session_id, recovered) as current:
-                return current
-        return record
+        # A Windows reader can collide with a checkpoint's atomic replacement.
+        with self._edit(session_id, recovered) as record:
+            return record
 
     def _records(self, recovered: list[str] | None = None) -> Iterator[dict[str, Any]]:
         directory = sessions_dir(self.root)
@@ -513,7 +521,7 @@ class SessionManager:
             for delay in (0.0, *RETRY_DELAYS_SECONDS):
                 if delay:
                     time.sleep(delay)
-                record = self._load(session_id)
+                record = self._current(session_id)
                 if str(record.get("status") or "") not in TERMINAL_STATUSES:
                     return
                 if (record.get("notify") or {}).get("delivered"):
@@ -523,15 +531,16 @@ class SessionManager:
                 if not url or not secret:
                     return
                 status, error = deliver_session_notify(url, secret, record)
-                notify = dict(record.get("notify") or {})
-                notify["attempts"] = int(notify.get("attempts") or 0) + 1
-                notify["last_status"] = status
-                notify["last_error"] = error or None
-                if 200 <= status < 300:
-                    notify["delivered"] = True
-                    notify["delivered_at"] = utc_now_iso()
-                record["notify"] = notify
-                self._persist(record, notify=False)
+                with self._edit(session_id) as current:
+                    notify = dict(current.get("notify") or {})
+                    notify["attempts"] = int(notify.get("attempts") or 0) + 1
+                    notify["last_status"] = status
+                    notify["last_error"] = error or None
+                    if 200 <= status < 300:
+                        notify["delivered"] = True
+                        notify["delivered_at"] = utc_now_iso()
+                    current["notify"] = notify
+                    self._persist(current, notify=False)
                 if not should_retry_notify(status, error):
                     return
         except Exception:
@@ -571,7 +580,7 @@ class SessionManager:
                 self._persist(record)
 
         try:
-            record = self._load(session_id)
+            record = self._current(session_id)
             invocable = load_invocable_capabilities(self.root)
             state = dict(record["state"])
             program = list(record["plan"] or [])

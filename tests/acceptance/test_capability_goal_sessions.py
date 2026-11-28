@@ -67,6 +67,10 @@ def server(root):
     env = {**os.environ, "PYTHONPATH": str(Path(blackhole_agent.__file__).resolve().parents[1])}
     command = [sys.executable, "-m", "blackhole_agent.capability_service", "serve",
                "--root", str(root), "--port", "0", "--token", TOKEN]
+    if os.name == "nt" and sys.prefix != sys.base_prefix:
+        # Killing the venv redirector alone would leave the session owner alive.
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+        command[0] = sys._base_executable
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as process:
         try:
             ready = Queue()
@@ -106,6 +110,8 @@ def until(read, ready, seconds=5):
 
 
 def observe(root, stack, observed):
+    from blackhole_agent.capability_service import INVOKE_TIMEOUT_SECONDS
+
     install_tools(root)
     effects = root / ".blackhole-agent" / "invocation-artifacts"
 
@@ -113,7 +119,8 @@ def observe(root, stack, observed):
         return list(effects.glob("*/" + name))
 
     def wait_started(ticket, count=1):
-        found = until(lambda: markers("started-" + ticket), lambda items: len(items) >= count)
+        # Cold process creation is part of the normal tool budget.
+        found = until(lambda: markers("started-" + ticket), lambda items: len(items) >= count, INVOKE_TIMEOUT_SECONDS)
         if len(found) < count:
             raise RuntimeError(f"Expected {count} tool starts for {ticket}, saw {len(found)}")
         return found
@@ -127,7 +134,7 @@ def observe(root, stack, observed):
     def get(port, path):
         return request(port, "GET", path)[1]
 
-    def settled(port, path, seconds=5):
+    def settled(port, path, seconds=INVOKE_TIMEOUT_SECONDS):
         return until(lambda: get(port, path), lambda row: row["status"] in {"solved", "failed", "cancelled"}, seconds)
 
     owner, process = stack.enter_context(server(root))

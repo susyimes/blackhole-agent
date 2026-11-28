@@ -224,7 +224,7 @@ async function loadSessions() {
   show("sessions", await response.json());
 }
 function escapeHtml(value) {
-  return String(value || "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[ch]));
+  return String(value || "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
 }
 async function refreshCatalog() {
   const response = await fetch("/capabilities", {headers: withAuth({"Accept": "application/json"})});
@@ -262,6 +262,37 @@ function cancelInvoke() {
 function cancelSolve() {
   if (solveAbort) solveAbort.abort();
 }
+async function* readEvents(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, {stream: true});
+      let boundary;
+      while ((boundary = /\\r?\\n\\r?\\n/.exec(buffer))) {
+        const lines = buffer.slice(0, boundary.index).split(/\\r?\\n/);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        let event = "message", id = "";
+        const data = [];
+        for (const line of lines) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          if (line.startsWith("id:")) id = line.slice(3).trim();
+          if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+        }
+        if (!data.length) continue;
+        let payload = data.join("\\n");
+        try { payload = JSON.parse(payload); } catch {}
+        yield {event, id, payload};
+      }
+    }
+  } finally {
+    try { await reader.cancel(); } catch {}
+    reader.releaseLock();
+  }
+}
 async function invokeCapability() {
   let input;
   try { input = JSON.parse(document.getElementById("invoke-input").value); }
@@ -288,36 +319,15 @@ async function invokeCapability() {
       renderInvokeArtifacts(payload);
       return;
     }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
     const live = {output: [], result: null};
-    while (true) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, {stream: true});
-      while (true) {
-        const idx = buf.indexOf("\\n\\n");
-        if (idx < 0) break;
-        const raw = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        let eventName = "message";
-        let payload = null;
-        for (const line of raw.split("\\n")) {
-          if (line.startsWith("event:")) eventName = line.slice(6).trim();
-          if (line.startsWith("data:")) {
-            try { payload = JSON.parse(line.slice(5).trim()); }
-            catch (error) { payload = line.slice(5).trim(); }
-          }
-        }
-        if (eventName === "output" && payload) {
-          live.output.push(payload);
-          node.textContent = JSON.stringify(live, null, 2);
-        } else if (eventName === "result" || eventName === "error") {
-          live.result = payload;
-          node.textContent = JSON.stringify(live, null, 2);
-          if (eventName === "result") renderInvokeArtifacts(payload);
-        }
+    for await (const {event, payload} of readEvents(response)) {
+      if (event === "output" && payload) {
+        live.output.push(payload);
+        node.textContent = JSON.stringify(live, null, 2);
+      } else if (event === "result" || event === "error") {
+        live.result = payload;
+        node.textContent = JSON.stringify(live, null, 2);
+        if (event === "result") renderInvokeArtifacts(payload);
       }
     }
   } catch (error) {
@@ -393,50 +403,51 @@ async function watchSessionEvents() {
   if (!id) return;
   if (sessionEventAbort) sessionEventAbort.abort();
   sessionEventAbort = new AbortController();
-  const node = document.getElementById("session-events");
-  node.textContent = "watching…";
-  try {
-    const response = await fetch(`/sessions/${id}/events`, {
-      headers: withAuth({"Accept": "text/event-stream"}),
-      signal: sessionEventAbort.signal
-    });
-    if (!response.ok) {
-      show("session-events", {status: response.status, body: await response.text()});
-      return;
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    const events = [];
-    while (true) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, {stream: true});
-      while (true) {
-        const idx = buf.indexOf("\\n\\n");
-        if (idx < 0) break;
-        const raw = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        let payload = null;
-        for (const line of raw.split("\\n")) {
-          if (line.startsWith("data:")) {
-            try { payload = JSON.parse(line.slice(5).trim()); }
-            catch (error) { payload = line.slice(5).trim(); }
-          }
+  const {signal} = sessionEventAbort;
+  const history = [];
+  let cursor = "", delay = 500;
+  document.getElementById("session-events").textContent = "watching…";
+  while (!signal.aborted) {
+    let detail = "stream closed";
+    try {
+      const headers = withAuth({"Accept": "text/event-stream"});
+      if (cursor) headers["Last-Event-ID"] = cursor;
+      const response = await fetch("/sessions/" + encodeURIComponent(id) + "/events", {headers, signal});
+      if (response.status === 204) return;
+      if (!response.ok) {
+        const detail = await response.text();
+        if (signal.aborted) return;
+        if (response.status < 500 && response.status !== 429) {
+          show("session-events", {status: response.status, error: detail, transitions: history});
+          return;
         }
-        if (payload) {
-          events.push(payload);
-          node.textContent = JSON.stringify(events, null, 2);
-          adoptSession(payload);
-          if (payload.status === "solved" || payload.status === "cancelled" || payload.status === "failed" || payload.status === "unsolvable") {
-            loadSessions();
-            return;
-          }
+        throw new Error("HTTP " + response.status);
+      }
+      for await (const frame of readEvents(response)) {
+        if (signal.aborted) return;
+        if (frame.event !== "session") continue;
+        const session = frame.payload;
+        const batch = session.transitions || (session.transition ? [session.transition] : []);
+        for (const row of batch) {
+          if (!history.length || row.seq > history[history.length - 1].seq) history.push(row);
+        }
+        show("session-events", {...session, transitions: history});
+        adoptSession(session);
+        cursor = frame.id;
+        delay = 500;
+        if (["solved", "cancelled", "failed", "unsolvable"].includes(session.status)) {
+          loadSessions();
+          return;
         }
       }
+    } catch (error) {
+      if (signal.aborted) return;
+      detail = String(error);
     }
-  } catch (error) {
-    show("session-events", {error: String(error), cancelled: error.name === "AbortError"});
+    if (signal.aborted) return;
+    show("session-events", {connection: "reconnecting", detail, transitions: history});
+    await new Promise(resolve => setTimeout(resolve, delay));
+    delay = Math.min(2 * delay, 8000);
   }
 }
 loadHealth();

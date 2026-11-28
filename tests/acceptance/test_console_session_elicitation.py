@@ -1,467 +1,237 @@
-"""Acceptance probe: a browser operator drives session elicitation live.
-
-Durable goal sessions already elicit missing keys over REST, but the
-operator console only listed them. An operator with a browser could not
-create a session, supply pending keys, watch status, or cancel a running
-tool without a custom HTTP client. This probe starts the invocation plane
-and requires:
-
-1. GET /console is self-contained HTML whose own JavaScript drives
-   POST /sessions, POST /sessions/{id}/input, DELETE /sessions/{id},
-   POST /sessions/{id}/resume, and GET /sessions/{id}/events with
-   Accept text/event-stream.
-2. Creating a session whose goal needs an external key answers
-   awaiting_input naming that key and does not spawn the tool.
-3. GET /sessions/{id}/events without Accept text/event-stream is HTTP
-   406; an unknown id is 404.
-4. Opening the event stream, then supplying the elicited key, delivers
-   session events that reach solved with the declared reverse output.
-5. DELETE on a running heartbeat session stops the tool and the stream
-   reports cancelled.
-6. A follow-up REST POST /invoke of the text-reverser still returns the
-   declared reverse output.
-
-On the pre-mission plane GET /sessions/{id}/events is not an event
-stream and the console cannot create or elicit sessions, so the probe
-reports passed=false. Both outcomes exit 0 with JSON ``passed`` and
-nonempty ``observed``.
-"""
+"""Follow a real two-step session live, reconnect to restarted peers, and cancel a running tool."""
 
 from __future__ import annotations
 
 import json
-import socket
+import os
+import subprocess
+import sys
 import tempfile
-import threading
 import time
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
-from urllib import request as urlrequest
-from urllib.error import HTTPError, URLError
+from queue import Queue
+from threading import Thread
 
 PROBE_TEXT = "console-elicit-018d65fd"
-EXPECTED = PROBE_TEXT[::-1]
-
-_FAST_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
-
-_SLOW_TOOL = r"""
-import json, sys, time
+EXPECTED = {"reversed_text": PROBE_TEXT[::-1], "loud_text": PROBE_TEXT[::-1].upper()}
+TOKEN = "session-stream-fixture"
+HEARTBEAT_TOOL = """
+import json, os, sys, time
 from pathlib import Path
-state = json.load(sys.stdin)
-path = Path(state["heartbeat_path"])
-deadline = time.monotonic() + 25
-n = 0
-while time.monotonic() < deadline:
-    n += 1
+path = Path(os.environ["BLACKHOLE_EFFECT_DIR"]) / json.load(sys.stdin)["heartbeat_path"]
+for n in range(1, 501):
     path.write_text(str(n), encoding="utf-8")
     time.sleep(0.05)
 print(json.dumps({"beats": n}))
 """
 
 
-def _ledger_entry(capability_id: str, name: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": name,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
+def install_tools(root: Path) -> None:
+    reverse = "print(json.dumps({'reversed_text': json.load(sys.stdin)['raw_text'][::-1]}))"
+    upper = "print(json.dumps({'loud_text': json.load(sys.stdin)['reversed_text'].upper()}))"
+    catalog = root / "capabilities"
+    entries = {}
+    for slug, source, needs, gives, examples in (
+        ("text-reverser", "import json, sys\n" + reverse, "raw_text", "reversed_text", [("ab", "ba"), ("cd", "dc")]),
+        ("upper", "import json, sys\n" + upper, "reversed_text", "loud_text", [("ab", "AB"), ("cd", "CD")]),
+        ("heartbeat-hold", HEARTBEAT_TOOL, "heartbeat_path", "beats", [("a.txt", 500), ("b.txt", 500)]),
+    ):
+        folder = catalog / "absorbed" / slug
+        folder.mkdir(parents=True)
+        (folder / "tool.py").write_text(source, encoding="utf-8")
+        manifest = {
+            "schema_version": 1, "slug": slug, "name": slug, "command": ["python", "tool.py"],
+            "requires": [needs], "provides": [gives],
+            "cases": [{"input": {needs: value}, "expect": {gives: expected}} for value, expected in examples],
+        }
+        (folder / "absorption.json").write_text(json.dumps(manifest), encoding="utf-8")
+        entries["capability.absorbed-" + slug] = {"last_proof_exit_code": 0}
+    (catalog / "ledger.json").write_text(json.dumps({"capabilities": entries}), encoding="utf-8")
 
 
-def _write_tool(root: Path, slug: str, source: str, requires: list[str], provides: list[str]) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / slug
-    tool_dir.mkdir(parents=True)
-    (tool_dir / "tool.py").write_text(source, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": slug,
-                "name": f"probe {slug}",
-                "command": ["python", "tool.py"],
-                "requires": requires,
-                "provides": provides,
-                "cases": [
-                    {
-                        "input": {key: "x" for key in requires},
-                        "expect": {key: 1 if key == "beats" else "x" for key in provides},
-                    }
-                    for _ in ("a", "b")
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+@contextmanager
+def server(root: Path, port: int = 0):
+    import blackhole_agent
 
-
-def _build_fixture_root(base: Path) -> Path:
-    root = base / "repo"
-    _write_tool(root, "text-reverser", _FAST_TOOL, ["raw_text"], ["reversed_text"])
-    _write_tool(root, "heartbeat-hold", _SLOW_TOOL, ["heartbeat_path"], ["beats"])
-    capabilities = {
-        "capability.absorbed-text-reverser": _ledger_entry(
-            "capability.absorbed-text-reverser", "probe text reverser"
-        ),
-        "capability.absorbed-heartbeat-hold": _ledger_entry(
-            "capability.absorbed-heartbeat-hold", "probe heartbeat hold"
-        ),
-    }
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps({"schema_version": 1, "updated_at": "", "capabilities": capabilities}),
-        encoding="utf-8",
-    )
-    return root
-
-
-def _request(
-    method: str,
-    url: str,
-    payload: dict | None = None,
-    *,
-    headers: dict[str, str] | None = None,
-    timeout: int = 30,
-) -> tuple[int, object, dict[str, str]]:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urlrequest.Request(url, data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    for key, value in (headers or {}).items():
-        req.add_header(key, value)
-    try:
-        with urlrequest.urlopen(req, timeout=timeout) as response:
-            captured = {key.lower(): value for key, value in response.headers.items()}
-            raw = response.read().decode("utf-8")
-            try:
-                parsed: object = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = raw
-            return response.status, parsed, captured
-    except HTTPError as exc:
-        captured = {key.lower(): value for key, value in (exc.headers.items() if exc.headers else [])}
+    env = {**os.environ, "PYTHONPATH": str(Path(blackhole_agent.__file__).resolve().parents[1])}
+    command = [sys.executable, "-m", "blackhole_agent.capability_service", "serve",
+               "--root", str(root), "--port", str(port), "--token", TOKEN]
+    if os.name == "nt" and sys.prefix != sys.base_prefix:
+        # Own the serving interpreter's PID, retaining its venv through the Windows launcher setting.
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+        command[0] = sys._base_executable
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as process:
         try:
-            return exc.code, json.loads(exc.read().decode("utf-8")), captured
-        except Exception:
-            return exc.code, None, captured
-    except (URLError, TimeoutError, OSError) as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}, {}
+            ready = Queue()
+            Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True).start()
+            yield json.loads(ready.get(timeout=15))["listening"]
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
 
 
-def _read_http_headers(sock: socket.socket) -> tuple[int, bytes]:
-    buf = b""
-    sock.settimeout(10)
-    while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        buf += chunk
-    header, rest = buf.split(b"\r\n\r\n", 1) if b"\r\n\r\n" in buf else (buf, b"")
-    status_line = header.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
-    parts = status_line.split(" ", 2)
-    status = int(parts[1]) if len(parts) >= 2 else 0
-    return status, rest
+@contextmanager
+def response(port, method, path, body=None, headers=None):
+    fields = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json", **(headers or {})}
+    with closing(HTTPConnection("127.0.0.1", port, timeout=30)) as client:
+        client.request(method, path, None if body is None else json.dumps(body), fields)
+        with client.getresponse() as reply:
+            yield reply
 
 
-def _parse_sse_frames(buf: bytes) -> tuple[list[dict], bytes]:
-    events: list[dict] = []
-    while b"\n\n" in buf:
-        raw, buf = buf.split(b"\n\n", 1)
-        payload = None
-        event_name = ""
-        for line in raw.decode("utf-8", errors="replace").replace("\r", "").split("\n"):
-            if line.startswith("event:"):
-                event_name = line[6:].strip()
-            elif line.startswith("data:"):
-                text = line[5:].strip()
-                try:
-                    payload = json.loads(text)
-                except json.JSONDecodeError:
-                    payload = text
-        if payload is not None:
-            events.append({"event": event_name or "message", "data": payload})
-    return events, buf
+def request(port, method, path, body=None):
+    with response(port, method, path, body) as reply:
+        return reply.status, json.load(reply)
 
 
-def _collect_sse(sock: socket.socket, pending: bytes, collected: list[dict], stop: threading.Event) -> None:
-    buf = pending
-    sock.settimeout(0.2)
-    while not stop.is_set():
-        try:
-            chunk = sock.recv(4096)
-        except socket.timeout:
-            continue
-        except OSError:
-            break
-        if not chunk:
-            break
-        buf += chunk
-        frames, buf = _parse_sse_frames(buf)
-        collected.extend(frames)
+def stream(port, path, cursor=""):
+    headers = {"Accept": "text/event-stream"}
+    if cursor:
+        headers["Last-Event-ID"] = cursor
+    return response(port, "GET", path + "/events", headers=headers)
 
 
-def _read_beats(path: Path) -> int:
+def read_to(reply, status):
+    """Read dispatched SSE frames, retaining the actual wire ID for reconnect."""
+    frames = []
+    fields = {}
+    for raw in reply:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line:
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key] = value.lstrip(" ")
+        elif "data" in fields:
+            payload = json.loads(fields["data"])
+            frames.append((fields.get("id", ""), fields.get("event"), payload))
+            if payload["status"] == status:
+                return frames
+            if payload["status"] in {"solved", "cancelled", "failed", "unsolvable"}:
+                raise ValueError(f"expected {status}, received {payload['status']}: {payload.get('error')}")
+            fields = {}
+    raise ValueError(f"stream ended before {status}")
+
+
+def transitions(frames):
+    # An older server exposed only the last transition of a snapshot.
+    return [row for _, _, data in frames for row in data.get("transitions", [data["transition"]])]
+
+
+def read_beats(path):
     try:
-        return int(path.read_text(encoding="utf-8").strip() or "0")
-    except (OSError, ValueError):
+        return int(path.read_text(encoding="utf-8") or "0")
+    except (FileNotFoundError, ValueError):
         return 0
 
 
-def _console_drives_sessions(page: str) -> bool:
-    return all(
-        marker in page
-        for marker in (
-            "function createSession()",
-            "function supplySessionInput()",
-            "function resumeSession()",
-            "function cancelSession()",
-            "function watchSessionEvents()",
-            'postJSON("/sessions"',
-            "/input",
-            "/resume",
-            'method: "DELETE"',
-            "/events",
-            "text/event-stream",
-        )
+def cancel_running_tool(port, artifacts):
+    code, created = request(port, "POST", "/sessions", {
+        "initial_state": {"heartbeat_path": "heartbeat.txt"}, "goal": ["beats"],
+    })
+    path = "/sessions/" + created["session"]["session_id"]
+    with stream(port, path) as reply:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            heartbeat = next(artifacts.glob("*/heartbeat.txt"), None)
+            if heartbeat and read_beats(heartbeat) > 0:
+                break
+            time.sleep(0.05)
+        else:
+            raise ValueError("the heartbeat tool never wrote its artifact")
+        first = read_beats(heartbeat)
+        deleted, _ = request(port, "DELETE", path)
+        last = read_to(reply, "cancelled")[-1][2]
+        after = read_beats(heartbeat)
+        time.sleep(0.8)
+        return (code == reply.status == deleted == 200 and first > 0 and last["status"] == "cancelled"
+                and after > 0 and read_beats(heartbeat) == after)
+
+
+def observe(root, observed):
+    install_tools(root)
+    artifacts = root / ".blackhole-agent" / "invocation-artifacts"
+    with server(root) as writer, server(root) as reader:
+        with response(writer, "GET", "/console") as reply:
+            page = reply.read().decode("utf-8")
+            controls = ("function createSession()", "function supplySessionInput()", "function resumeSession()",
+                        "function cancelSession()", "function watchSessionEvents()", 'postJSON("/sessions"',
+                        "/input", "/resume", 'method: "DELETE"', "/events", "text/event-stream",
+                        "capability.absorbed-text-reverser")
+            observed["console"] = reply.status == 200 and "text/html" in reply.getheader("Content-Type", "") and all(
+                control in page for control in controls
+            )
+
+        code, created = request(writer, "POST", "/sessions", {"initial_state": {}, "goal": list(EXPECTED)})
+        initial = created["session"]
+        path = "/sessions/" + initial["session_id"]
+        observed["elicited"] = (code == 200 and initial["status"] == "awaiting_input"
+                               and initial["pending_keys"] == ["raw_text"] and not initial["steps"]
+                               and not any(artifacts.glob("*")))
+        unknown, _ = request(writer, "GET", "/sessions/missing-session/events")
+        refused, error = request(writer, "GET", path + "/events")
+        observed["requires_stream"] = (unknown == 404 and refused == 406
+                                       and error.get("error") == "session_get_events_requires_event_stream")
+
+        with stream(writer, path) as first:
+            prefix = read_to(first, "awaiting_input")
+        cursor = prefix[-1][0]
+        with stream(reader, path, cursor) as live:
+            supplied, _ = request(writer, "POST", path + "/input", {"input": {"raw_text": PROBE_TEXT}})
+            live_frames = read_to(live, "solved")
+        observed["cancelled_heartbeat"] = cancel_running_tool(writer, artifacts)
+        code, follow = request(writer, "POST", "/invoke", {
+            "capability_id": "capability.absorbed-text-reverser", "input": {"raw_text": PROBE_TEXT},
+        })
+        observed["follow_up_invoke"] = code == 200 and follow.get("output") == {"reversed_text": EXPECTED["reversed_text"]}
+
+    with server(root, reader) as restarted_reader, server(root, writer) as restarted_writer:
+        observed["restarted_on_original_ports"] = (restarted_reader, restarted_writer) == (reader, writer)
+        code, result = request(restarted_writer, "GET", path)
+        final = result["session"]
+        with stream(restarted_reader, path, cursor) as resumed:
+            replay = read_to(resumed, "solved")
+        terminal = replay[-1][0]
+        with stream(restarted_writer, path, terminal) as consumed:
+            observed["terminal_reconnect_http"] = consumed.status
+            empty = consumed.status == 204 and consumed.read() == b""
+
+    prefix_rows = transitions(prefix)
+    live_rows = transitions(live_frames)
+    replay_rows = transitions(replay)
+    observed.update(
+        initial_sequences=[row["seq"] for row in prefix_rows],
+        live_sequences=[row["seq"] for row in live_rows],
+        reconnected_sequences=[row["seq"] for row in replay_rows],
+        saved_kinds=[row["kind"] for row in final["transitions"]],
+        final_output=replay[-1][2]["outcome"],
+    )
+    wanted = ["created", "elicited", "input_accepted", "planned", "step_completed", "step_completed", "solved"]
+    frames = prefix + live_frames
+    return (
+        all(observed[key] for key in ("console", "elicited", "requires_stream", "cancelled_heartbeat", "follow_up_invoke"))
+        and code == supplied == first.status == live.status == resumed.status == 200
+        and observed["saved_kinds"] == wanted and prefix_rows == initial["transitions"]
+        and prefix_rows + live_rows == final["transitions"] and replay_rows == live_rows
+        and all(ident and event == "session" for ident, event, _ in frames + replay)
+        and len({ident for ident, _, _ in frames}) == len(frames) and live_frames[-1][0] == terminal
+        and live_frames[-1][2]["outcome"] == final["outcome"] == observed["final_output"] == EXPECTED
+        and empty and observed["restarted_on_original_ports"]
     )
 
 
-def main() -> dict[str, object]:
-    observed: dict[str, object] = {"family": "console-session-elicitation"}
+def main():
+    observations = {}
     try:
-        from blackhole_agent.capability_service import build_server
-    except Exception as error:
-        observed["error"] = f"{type(error).__name__}: {error}"
-        return {"passed": False, "observed": observed}
-
-    with tempfile.TemporaryDirectory(prefix="console-session-probe-") as directory:
-        root = _build_fixture_root(Path(directory))
-        heartbeat = root / "capabilities" / "absorbed" / "heartbeat-hold" / "heartbeat.txt"
-        server = build_server(root, host="127.0.0.1", port=0)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        host = "127.0.0.1"
-        port = int(server.server_address[1])
-        base = f"http://{host}:{port}"
-        sse_sock: socket.socket | None = None
-        cancel_sock: socket.socket | None = None
-        stop_sse = threading.Event()
-        stop_cancel = threading.Event()
-        try:
-            status, page, headers = _request("GET", f"{base}/console")
-            observed["console_status"] = status
-            page_text = page if isinstance(page, str) else json.dumps(page)
-            observed["content_type"] = headers.get("content-type", "")
-            console_ok = (
-                status == 200
-                and "text/html" in str(headers.get("content-type") or "")
-                and _console_drives_sessions(page_text)
-                and "capability.absorbed-text-reverser" in page_text
-            )
-            observed["console_drives_sessions"] = console_ok
-
-            create_status, created, _ = _request(
-                "POST",
-                f"{base}/sessions",
-                {"initial_state": {}, "goal": ["reversed_text"]},
-            )
-            session = created.get("session") if isinstance(created, dict) else None
-            session_id = str((session or {}).get("session_id") or "")
-            observed["create_status"] = create_status
-            observed["create_status_name"] = (session or {}).get("status")
-            observed["pending_keys"] = (session or {}).get("pending_keys")
-            elicited_ok = (
-                create_status == 200
-                and bool(session_id)
-                and (session or {}).get("status") == "awaiting_input"
-                and (session or {}).get("pending_keys") == ["raw_text"]
-                and not heartbeat.exists()
-            )
-
-            missing_status, missing, _ = _request("GET", f"{base}/sessions/missing-session/events")
-            observed["unknown_events_status"] = missing_status
-            unknown_ok = missing_status == 404
-
-            accept_status, accept_body, _ = _request("GET", f"{base}/sessions/{session_id}/events")
-            observed["events_without_accept_status"] = accept_status
-            observed["events_without_accept_error"] = (
-                accept_body.get("error") if isinstance(accept_body, dict) else accept_body
-            )
-            accept_ok = accept_status == 406 and (
-                isinstance(accept_body, dict)
-                and accept_body.get("error") == "session_get_events_requires_event_stream"
-            )
-
-            sse_sock = socket.create_connection((host, port), timeout=10)
-            sse_sock.sendall(
-                (
-                    f"GET /sessions/{session_id}/events HTTP/1.1\r\n"
-                    f"Host: {host}:{port}\r\n"
-                    f"Accept: text/event-stream\r\n"
-                    f"Connection: keep-alive\r\n"
-                    f"\r\n"
-                ).encode("ascii")
-            )
-            sse_status, pending = _read_http_headers(sse_sock)
-            observed["sse_status"] = sse_status
-            events: list[dict] = []
-            collector = threading.Thread(
-                target=_collect_sse, args=(sse_sock, pending, events, stop_sse), daemon=True
-            )
-            collector.start()
-
-            input_status, supplied, _ = _request(
-                "POST",
-                f"{base}/sessions/{session_id}/input",
-                {"input": {"raw_text": PROBE_TEXT}},
-            )
-            observed["input_status"] = input_status
-            deadline = time.monotonic() + 20
-            solved_event = None
-            while time.monotonic() < deadline and solved_event is None:
-                for frame in list(events):
-                    data = frame.get("data") if isinstance(frame, dict) else None
-                    if isinstance(data, dict) and data.get("status") == "solved":
-                        solved_event = data
-                        break
-                if solved_event is None:
-                    time.sleep(0.05)
-            stop_sse.set()
-            observed["solved_event"] = solved_event
-            observed["event_count"] = len(events)
-            stream_ok = (
-                sse_status == 200
-                and input_status == 200
-                and isinstance(solved_event, dict)
-                and solved_event.get("outcome") == {"reversed_text": EXPECTED}
-                and any(frame.get("event") == "session" for frame in events)
-            )
-
-            cancel_status, cancel_created, _ = _request(
-                "POST",
-                f"{base}/sessions",
-                {"initial_state": {"heartbeat_path": str(heartbeat)}, "goal": ["beats"]},
-            )
-            cancel_session = cancel_created.get("session") if isinstance(cancel_created, dict) else None
-            cancel_id = str((cancel_session or {}).get("session_id") or "")
-            observed["cancel_create_status"] = cancel_status
-            observed["cancel_session_id"] = cancel_id
-
-            cancel_sock = socket.create_connection((host, port), timeout=10)
-            cancel_sock.sendall(
-                (
-                    f"GET /sessions/{cancel_id}/events HTTP/1.1\r\n"
-                    f"Host: {host}:{port}\r\n"
-                    f"Accept: text/event-stream\r\n"
-                    f"Connection: keep-alive\r\n"
-                    f"\r\n"
-                ).encode("ascii")
-            )
-            cancel_sse_status, cancel_pending = _read_http_headers(cancel_sock)
-            cancel_events: list[dict] = []
-            cancel_collector = threading.Thread(
-                target=_collect_sse,
-                args=(cancel_sock, cancel_pending, cancel_events, stop_cancel),
-                daemon=True,
-            )
-            cancel_collector.start()
-
-            first_beat = 0
-            beat_deadline = time.monotonic() + 10
-            while time.monotonic() < beat_deadline and first_beat < 1:
-                first_beat = _read_beats(heartbeat)
-                time.sleep(0.05)
-            observed["first_beat"] = first_beat
-            delete_status, deleted, _ = _request("DELETE", f"{base}/sessions/{cancel_id}")
-            observed["delete_status"] = delete_status
-            cancelled_event = None
-            cancel_deadline = time.monotonic() + 15
-            while time.monotonic() < cancel_deadline and cancelled_event is None:
-                for frame in list(cancel_events):
-                    data = frame.get("data") if isinstance(frame, dict) else None
-                    if isinstance(data, dict) and data.get("status") == "cancelled":
-                        cancelled_event = data
-                        break
-                if cancelled_event is None:
-                    time.sleep(0.05)
-            time.sleep(0.8)
-            sample_a = _read_beats(heartbeat)
-            time.sleep(0.8)
-            sample_b = _read_beats(heartbeat)
-            stop_cancel.set()
-            observed["cancel_sse_status"] = cancel_sse_status
-            observed["cancelled_event"] = cancelled_event
-            observed["sample_a"] = sample_a
-            observed["sample_b"] = sample_b
-            cancel_ok = (
-                cancel_sse_status == 200
-                and delete_status == 200
-                and first_beat >= 1
-                and isinstance(cancelled_event, dict)
-                and sample_b == sample_a
-            )
-
-            follow_status, follow, _ = _request(
-                "POST",
-                f"{base}/invoke",
-                {
-                    "capability_id": "capability.absorbed-text-reverser",
-                    "input": {"raw_text": PROBE_TEXT},
-                },
-            )
-            output = follow.get("output") if isinstance(follow, dict) else None
-            observed["follow_status"] = follow_status
-            observed["follow_output"] = output
-            follow_ok = (
-                follow_status == 200
-                and isinstance(output, dict)
-                and output.get("reversed_text") == EXPECTED
-            )
-
-            checks = {
-                "console_drives_sessions": console_ok,
-                "elicited_awaiting_input": elicited_ok,
-                "unknown_events_404": unknown_ok,
-                "events_require_accept_406": accept_ok,
-                "events_reach_solved": stream_ok,
-                "cancel_stops_heartbeat": cancel_ok,
-                "follow_up_invoke_ok": follow_ok,
-            }
-            observed["checks"] = checks
-            return {"passed": bool(all(checks.values())), "observed": observed}
-        finally:
-            stop_sse.set()
-            stop_cancel.set()
-            for sock in (sse_sock, cancel_sock):
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-            server.shutdown()
-            server.server_close()
+        with tempfile.TemporaryDirectory(prefix="session-event-replay-") as directory:
+            passed = observe(Path(directory), observations)
+    except Exception as exc:
+        observations["error"] = f"{type(exc).__name__}: {exc}"
+        passed = False
+    return {"passed": passed, "observed": observations}
 
 
 if __name__ == "__main__":
-    try:
-        verdict = main()
-    except Exception as error:  # never crash the sweep: unmet, not crashed
-        verdict = {
-            "passed": False,
-            "observed": {
-                "family": "console-session-elicitation",
-                "fatal": f"{type(error).__name__}: {error}",
-            },
-        }
-    print(json.dumps(verdict))
-    raise SystemExit(0)
+    print(json.dumps(main()))
