@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from threading import Barrier
 
 import pytest
 
 from blackhole_agent.invocation_admission import (
     DEFAULT_MAX_INFLIGHT,
     MAX_INFLIGHT_ENV,
+    AdmissionError,
     AdmissionLimited,
     AdmissionLimiter,
     parse_max_inflight,
@@ -79,6 +82,50 @@ def test_concurrent_acquire_never_exceeds_cap() -> None:
     assert len(refused) == 6
     limiter.release()
     limiter.release()
+
+
+def test_independent_limiters_race_for_two_slots(tmp_path) -> None:
+    barrier = Barrier(6, timeout=10)
+
+    def attempt(_):
+        limiter = AdmissionLimiter()
+        limiter.configure(2)
+        barrier.wait()
+        with ExitStack() as holder:
+            try:
+                holder.enter_context(limiter.slot(tmp_path))
+                admitted = True
+            except AdmissionLimited:
+                admitted = False
+            barrier.wait()  # Keep every admitted lease until all reservations finish.
+            return admitted
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert sum(pool.map(attempt, range(6))) == 2
+
+
+def test_stricter_owner_limits_peers_until_release(tmp_path) -> None:
+    small, large = AdmissionLimiter(), AdmissionLimiter()
+    small.configure(1)
+    large.configure(3)
+    with small.slot(tmp_path):
+        assert large.snapshot(tmp_path) == {"inflight": 1, "max_inflight": 1}
+        assert small.snapshot(tmp_path / "other")["inflight"] == 0
+        with pytest.raises(AdmissionLimited):
+            with large.slot(tmp_path):
+                pytest.fail("exceeded the active owner's limit")
+    with large.slot(tmp_path), large.slot(tmp_path):
+        assert small.snapshot(tmp_path) == {"inflight": 2, "max_inflight": 1}
+    assert large.snapshot(tmp_path) == {"inflight": 0, "max_inflight": 3}
+
+
+def test_unavailable_store_refuses_before_spending_a_slot(tmp_path) -> None:
+    limiter = AdmissionLimiter()
+    (tmp_path / ".blackhole-agent").write_text("not a directory")
+    with pytest.raises(AdmissionError, match="admission_store_unavailable"):
+        with limiter.slot(tmp_path):
+            pytest.fail("admitted without shared accounting")
+    assert limiter.snapshot()["inflight"] == 0
 
 
 def test_receipts_drop_429_reservation(tmp_path) -> None:

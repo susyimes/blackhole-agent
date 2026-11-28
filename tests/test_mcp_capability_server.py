@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from blackhole_agent.invocation_admission import AdmissionLimiter
 from blackhole_agent.invocation_receipts import InvocationReceipts, ReceiptError
 from blackhole_agent.mcp_capability_server import (
     CATALOG_URI,
@@ -63,7 +64,7 @@ _TOOL = (
 )
 
 
-def _fixture_root(base: Path, *, extra_slugs: int = 0) -> Path:
+def _fixture_root(base: Path, *, extra_slugs: int = 0, body: str = _TOOL) -> Path:
     root = base / "repo"
     capabilities: dict[str, dict] = {}
 
@@ -92,7 +93,7 @@ def _fixture_root(base: Path, *, extra_slugs: int = 0) -> Path:
             "last_proof_exit_code": 0 if proved else 1,
         }
 
-    add_tool("text-reverser", proved=True)
+    add_tool("text-reverser", proved=True, body=body)
     add_tool("unproved-tool", proved=False)
     for index in range(extra_slugs):
         add_tool(f"extra-tool-{index:03d}", proved=True)
@@ -706,79 +707,41 @@ def test_handle_http_rpc_rejects_disallowed_tool_name(tmp_path: Path) -> None:
 
 
 def test_handle_http_rpc_replays_idempotent_tools_call(tmp_path: Path) -> None:
-    root = _fixture_root(tmp_path)
-    tool_dir = root / "capabilities" / "absorbed" / "append-event"
-    tool_dir.mkdir(parents=True)
-    events = tool_dir / "effects.txt"
-    (tool_dir / "tool.py").write_text(
-        "import json, sys\n"
-        "s = json.load(sys.stdin)\n"
-        "open(s['events'], 'a', encoding='utf-8').write(s['label'] + '\\n')\n"
-        "print(json.dumps({'saved': s['label']}))\n",
-        encoding="utf-8",
-    )
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "append-event",
-                "name": "append event",
-                "command": ["python", "tool.py"],
-                "requires": ["events", "label"],
-                "provides": ["saved"],
-                "cases": [
-                    {
-                        "input": {"events": str(events), "label": label},
-                        "expect": {"saved": label},
-                    }
-                    for label in ("a", "b")
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    ledger = json.loads((root / "capabilities" / "ledger.json").read_text(encoding="utf-8"))
-    ledger["capabilities"]["capability.absorbed-append-event"] = {
-        "id": "capability.absorbed-append-event",
-        "name": "append event",
-        "kind": "python",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
-    (root / "capabilities" / "ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+    root = _fixture_root(tmp_path, body=(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "word = json.load(sys.stdin)['raw_text']\n"
+        "with (Path(os.environ['BLACKHOLE_EFFECT_DIR']) / 'event.txt').open('a') as f:\n"
+        "    print(word, file=f)\n"
+        "print(json.dumps({'reversed_text': word[::-1]}))\n"
+    ))
     catalog = CapabilityCatalog(root)
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 21,
-        "method": "tools/call",
-        "params": {
-            "name": "append-event",
-            "arguments": {"events": str(events), "label": "once"},
-            "_meta": {"idempotencyKey": "mcp-once"},
-        },
-    }
-    first = handle_http_rpc(catalog, payload)
-    second = handle_http_rpc(catalog, dict(payload, id=22))
-    assert first["result"]["structuredContent"] == {"saved": "once"}
-    assert second["result"]["structuredContent"] == {"saved": "once"}
-    assert second["result"]["_meta"]["idempotencyReplayed"] is True
-    assert events.read_text(encoding="utf-8").splitlines() == ["once"]
-    conflict = handle_http_rpc(
-        catalog,
-        {
-            "jsonrpc": "2.0",
-            "id": 23,
-            "method": "tools/call",
-            "params": {
-                "name": "append-event",
-                "arguments": {"events": str(events), "label": "other"},
-                "_meta": {"idempotencyKey": "mcp-once"},
-            },
-        },
-    )
+
+    def call(request_id, word):
+        return handle_http_rpc(catalog, {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "text-reverser", "arguments": {"raw_text": word},
+                       "_meta": {"idempotencyKey": "mcp-once"}},
+        })
+
+    def events():
+        files = root.glob(".blackhole-agent/invocation-artifacts/*/event.txt")
+        return [line for path in files for line in path.read_text().splitlines()]
+
+    peer = AdmissionLimiter()
+    peer.configure(1)
+    with peer.slot(root):
+        refused = call(20, "once")["result"]
+        assert refused["isError"] and "refused (429)" in refused["content"][0]["text"]
+        assert events() == []
+    first, replay = call(21, "once")["result"], call(22, "once")["result"]
+    assert first["structuredContent"] == replay["structuredContent"] == {"reversed_text": "ecno"}
+    assert replay["_meta"]["idempotencyReplayed"] is True
+    assert events() == ["once"]
+    conflict = call(23, "other")
     assert conflict["error"]["code"] == -32001
     assert conflict["error"]["data"]["code"] == "idempotency_conflict"
-    assert events.read_text(encoding="utf-8").splitlines() == ["once"]
+    assert events() == ["once"]
 
 
 def test_unknown_tool_with_idempotency_key_does_not_reserve(tmp_path: Path) -> None:

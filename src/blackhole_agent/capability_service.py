@@ -197,15 +197,10 @@ module turns the ledger into a service:
   in the ledger: later invocations are refused with a
   ``resource_quarantined`` verdict before any subprocess is spawned, while
   unaffected capabilities keep serving.
-- Concurrent trees are globally admitted, not just per-tree bounded:
-  ``POST /invoke``, ``POST /solve``, session steps, and MCP ``tools/call``
-  share one in-flight cap (``BLACKHOLE_MAX_INFLIGHT``, default 8). A request
-  that would start another untrusted tree while the cap is full is answered
-  ``429`` with ``violation: admission_limited`` and ``Retry-After`` and never
-  spawns. ``GET /health`` reports the live ``inflight`` / ``max_inflight``
-  snapshot so an operator can see the cap without a token. Idempotent
-  ``429`` responses are not stored as durable receipts: the key may be
-  reused once a slot is free.
+- Replicas serving one root share the tool budget (``BLACKHOLE_MAX_INFLIGHT``,
+  default 8). ``GET /health`` reports occupancy. A full budget returns
+  ``429 admission_limited`` and ``Retry-After`` before execution. Clients can
+  retry a refused invoke with its original idempotency key when a slot becomes available.
 - Captured tool stdout and stderr are size-capped, not just the child's
   job RAM: ``POST /invoke`` (and solve/session/MCP ``tools/call``) never
   loads more than ``BLACKHOLE_MAX_OUTPUT_BYTES`` (default 1 MiB) of either
@@ -403,9 +398,10 @@ import sys
 import threading
 import uuid
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 
 from blackhole_agent.capability_absorption import (
@@ -478,7 +474,7 @@ from blackhole_agent.oauth_protected_resource import (
 from blackhole_agent.invocation_admission import (
     ADMISSION,
     MAX_INFLIGHT_ENV,
-    AdmissionLimited,
+    AdmissionError,
 )
 from blackhole_agent.invocation_artifacts import (
     ArtifactError,
@@ -986,10 +982,8 @@ def import_bundle_http_request(root: Path, body: Mapping[str, Any], *, enabled: 
     from blackhole_agent.capability_bundle import BundleError, import_capability_bundle_document
 
     try:
-        with ADMISSION.slot():
+        with tool_execution_slot(root):
             outcome = import_capability_bundle_document(document, Path(root))
-    except AdmissionLimited as exc:
-        raise InvocationError(429, str(exc), extra=exc.payload()) from exc
     except BundleError as exc:
         status = 409 if exc.verdict == "duplicate" else 400
         raise InvocationError(status, exc.verdict, extra={"detail": exc.detail}) from exc
@@ -1212,6 +1206,21 @@ class InvocationError(Exception):
         self.extra = dict(extra or {})
 
 
+class ToolAdmissionError(InvocationError):
+    """A shared execution budget refused work before a tool could start."""
+
+
+@contextmanager
+def tool_execution_slot(root: Path | None, record: Callable[[bool, str], None] | None = None) -> Iterator[None]:
+    try:
+        with ADMISSION.slot(root):
+            yield
+    except AdmissionError as exc:
+        if record is not None:
+            record(False, exc.violation)
+        raise ToolAdmissionError(exc.status, str(exc), extra=exc.payload()) from exc
+
+
 def detect_resource_violation(
     completed: subprocess.CompletedProcess[str], limits: ResourceLimits
 ) -> dict[str, Any] | None:
@@ -1349,9 +1358,7 @@ def _run_governed_case(
             max_output_bytes=current_max_output_bytes(),
             max_scratch_bytes=current_max_scratch_bytes(),
         )
-    except OutputLimitExceeded as exc:
-        return {"ok": False, "error": str(exc), "violation": exc.payload()}
-    except ScratchLimitExceeded as exc:
+    except (OutputLimitExceeded, ScratchLimitExceeded) as exc:
         return {"ok": False, "error": str(exc), "violation": exc.payload()}
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -1416,16 +1423,7 @@ def reproof_capability(
     *,
     timeout: int = INVOKE_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Reinstate a quarantined capability only when its frozen cases pass governed.
-
-    Quarantine is lifted exclusively through supervised re-proof: the
-    capability's own frozen absorption cases re-execute for real under the
-    same enforced memory/process limits that govern live invocations. Every
-    case passing lifts the quarantine (recorded as ``resource_reproof`` on the
-    ledger entry); any failure or renewed resource violation keeps the
-    quarantine in force with a refreshed reason. Non-quarantined capabilities
-    are refused — re-proof is not a general proof shortcut.
-    """
+    """Reserve one slot for the frozen cases and lift quarantine when every case passes."""
 
     if not isinstance(capability_id, str) or not capability_id.strip():
         raise InvocationError(400, "capability_id must be a non-empty string")
@@ -1438,12 +1436,11 @@ def reproof_capability(
         raise InvocationError(409, f"capability is not quarantined: {capability_id}")
     manifest = load_manifest(Path(item["tool_root"]))
     limits = effective_resource_limits(item)
-    case_results = [
-        _run_governed_case(
-            Path(item["tool_root"]), manifest["command"], case, limits, timeout, root=root
-        )
-        for case in manifest["cases"]
-    ]
+    with tool_execution_slot(root):
+        case_results = [
+            _run_governed_case(Path(item["tool_root"]), manifest["command"], case, limits, timeout, root=root)
+            for case in manifest["cases"]
+        ]
     cases_pass = all(result["ok"] for result in case_results)
     reproof_summary = {"case_count": len(case_results), "cases_pass": cases_pass}
     if cases_pass:
@@ -1603,7 +1600,7 @@ def invoke_capability(
             )
 
         try:
-            with ADMISSION.slot():
+            with tool_execution_slot(root, record_plugin):
                 result = plane.invoke(
                     capability_id,
                     provided_input,
@@ -1616,9 +1613,6 @@ def invoke_capability(
             raise InvocationError(
                 404, f"unknown or non-invocable capability: {capability_id}"
             ) from exc
-        except AdmissionLimited as exc:
-            record_plugin(False, "admission_limited")
-            raise InvocationError(429, str(exc), extra=exc.payload()) from exc
         except ProcessCancelled:
             raise
         except McpProtocolError as exc:
@@ -1649,7 +1643,6 @@ def invoke_capability(
     limits = effective_resource_limits(item)
     started_ms = monotonic_ms()
     invocation_id = new_invocation_id()
-    artifact_dir = invocation_effect_directory(root, invocation_id)
 
     def record(ok: bool, error: str | None = None) -> None:
         record_invocation(
@@ -1657,7 +1650,8 @@ def invoke_capability(
         )
 
     try:
-        with ADMISSION.slot():
+        with tool_execution_slot(root, record):
+            artifact_dir = invocation_effect_directory(root, invocation_id)
             completed = run_captured_process(
                 command,
                 cwd=Path(item["tool_root"]),
@@ -1673,13 +1667,6 @@ def invoke_capability(
                 on_output=output_listener,
                 preserve_scratch_to=artifact_dir,
             )
-    except AdmissionLimited as exc:
-        record(False, "admission_limited")
-        raise InvocationError(
-            429,
-            str(exc),
-            extra=exc.payload(),
-        ) from exc
     except OutputLimitExceeded as exc:
         record(False, "output_limited")
         raise InvocationError(
@@ -1744,32 +1731,24 @@ def invoke_capability(
     }
 
 
-def governed_command_runner(limits: ResourceLimits):
-    """subprocess.run-compatible command runner that enforces resource bounds.
-
-    Accepts both shell-string and argv-list commands exactly as
-    ``capability_compounder`` calls ``subprocess.run``; the whole command tree
-    runs owned and bounded via :func:`run_captured_process`. A wall-clock
-    timeout surfaces as exit code 124 (a failed step) instead of an
-    exception escaping the contract evaluator.
-    """
+def governed_command_runner(limits: ResourceLimits, *, root: Path | None = None):
+    """Run a contract step within the tool budget. A wall-clock timeout returns exit code 124."""
 
     def run(command, *, cwd, timeout=None, env=None, shell=False, **kwargs):  # noqa: A002
         argv = command if isinstance(command, str) else [str(part) for part in command]
         try:
-            return run_captured_process(
-                argv,
-                cwd=Path(cwd),
-                timeout=float(timeout or 120),
-                env=({str(key): str(value) for key, value in env.items()} if env else None),
-                resource_limits=limits,
-                shell=isinstance(command, str) or shell,
-                max_output_bytes=current_max_output_bytes(),
-                max_scratch_bytes=current_max_scratch_bytes(),
-            )
-        except OutputLimitExceeded as exc:
-            return subprocess.CompletedProcess(argv, 125, "", str(exc))
-        except ScratchLimitExceeded as exc:
+            with tool_execution_slot(root):
+                return run_captured_process(
+                    argv,
+                    cwd=Path(cwd),
+                    timeout=float(timeout or 120),
+                    env=({str(key): str(value) for key, value in env.items()} if env else None),
+                    resource_limits=limits,
+                    shell=isinstance(command, str) or shell,
+                    max_output_bytes=current_max_output_bytes(),
+                    max_scratch_bytes=current_max_scratch_bytes(),
+                )
+        except (OutputLimitExceeded, ScratchLimitExceeded) as exc:
             return subprocess.CompletedProcess(argv, 125, "", str(exc))
         except subprocess.TimeoutExpired as exc:
             stderr = (exc.stderr or "") + "\nwall-clock timeout"
@@ -1806,7 +1785,7 @@ def evaluate_contract_request(
         text,
         run_programs=True,
         timeout=timeout,
-        command_runner=governed_command_runner(contract_limits),
+        command_runner=governed_command_runner(contract_limits, root=root),
     )
     if not result.get("machine_checkable"):
         raise InvocationError(422, "done_when has no machine-checkable predicates")
@@ -1959,6 +1938,8 @@ def heal_quarantined_blockers(
         tried.add(capability_id)
         try:
             verdict = reproof_capability(root, capability_id, timeout=timeout)
+        except ToolAdmissionError:
+            raise
         except InvocationError as exc:
             verdict = {"reinstated": False, "error": exc.error}
         entry: dict[str, Any] = {
@@ -2163,6 +2144,8 @@ def solve_goal_request(
             result = invoke_capability(
                 root, capability_id, step_input, timeout=timeout, cancel_event=cancel_event
             )
+        except ToolAdmissionError:
+            raise
         except InvocationError as exc:
             violation = (exc.extra or {}).get("violation")
             # Mid-execution quarantine (a concurrent request's violation, or a
@@ -2269,6 +2252,47 @@ def http_occupancy_health() -> dict[str, Any]:
         "http_request_timeout_seconds": current_http_request_timeout(),
         "http_connections": snapshot["http_connections"],
         "max_http_connections": snapshot["max_http_connections"],
+    }
+
+
+def _service_health(root: Path, server: BoundedThreadingHTTPServer) -> dict[str, Any]:
+    """Use the same live budget for the readiness line and subsequent health reads."""
+    from blackhole_agent.invocation_failure_circuit import failure_circuit_health
+
+    try:
+        budget = ADMISSION.snapshot(root)
+    except AdmissionError as exc:
+        return {"ok": False, "error": str(exc), **exc.payload()}
+    return {
+        "ok": True,
+        "schema_version": SCHEMA_VERSION,
+        **budget,
+        "max_output_bytes": current_max_output_bytes(),
+        "max_scratch_bytes": current_max_scratch_bytes(),
+        "live_invoke_stream": True,
+        "invocation_artifacts": True,
+        "invocation_effect_dir": True,
+        "mcp_tools_list_changed": True,
+        "mcp_completions": True,
+        "mcp_resource_subscribe": True,
+        "mcp_logging": True,
+        "mcp_sse_resume": True,
+        "solve_idempotency": True,
+        "mcp_call_idempotency": True,
+        "solve_plan_preview": True,
+        "solve_forage": server.solve_forage,
+        "bundle_import": server.bundle_import,
+        "vendored_tree_readonly": True,
+        "non_loopback_requires_token": True,
+        "loopback_host_origin": True,
+        "tls": server.tls_enabled,
+        **server.token_scopes.health(),
+        **server.webhook_plane.health(),
+        **server.schedule_plane.health(),
+        **failure_circuit_health(root),
+        **server.oauth_issuer.health(),
+        **http_occupancy_health(),
+        **mcp_plugin_health(),
     }
 
 
@@ -3081,45 +3105,8 @@ def build_server(
                 _html_response(self, 200, document)
                 return
             if path == "/health":
-                from blackhole_agent.invocation_failure_circuit import failure_circuit_health
-
-                snapshot = ADMISSION.snapshot()
-                _json_response(
-                    self,
-                    200,
-                    {
-                        "ok": True,
-                        "schema_version": SCHEMA_VERSION,
-                        "inflight": snapshot["inflight"],
-                        "max_inflight": snapshot["max_inflight"],
-                        "max_output_bytes": current_max_output_bytes(),
-                        "max_scratch_bytes": current_max_scratch_bytes(),
-                        "live_invoke_stream": True,
-                        "invocation_artifacts": True,
-                        "invocation_effect_dir": True,
-                        "mcp_tools_list_changed": True,
-                        "mcp_completions": True,
-                        "mcp_resource_subscribe": True,
-                        "mcp_logging": True,
-                        "mcp_sse_resume": True,
-                        "solve_idempotency": True,
-                        "mcp_call_idempotency": True,
-                        "solve_plan_preview": True,
-                        "solve_forage": bool(getattr(self.server, "solve_forage", False)),
-                        "bundle_import": bool(getattr(self.server, "bundle_import", False)),
-                        **getattr(self.server, "token_scopes", EMPTY_SCOPES).health(),
-                        **getattr(self.server, "webhook_plane").health(),
-                        **getattr(self.server, "schedule_plane").health(),
-                        **failure_circuit_health(service_root),
-                        **self._oauth_issuer().health(),
-                        "vendored_tree_readonly": True,
-                        "non_loopback_requires_token": True,
-                        "loopback_host_origin": True,
-                        "tls": bool(getattr(self.server, "tls_enabled", False)),
-                        **http_occupancy_health(),
-                        **mcp_plugin_health(),
-                    },
-                )
+                health = _service_health(service_root, self.server)
+                _json_response(self, 200 if health["ok"] else 503, health)
                 return
             if self._handle_oauth_get(path):
                 return
@@ -3638,8 +3625,6 @@ def serve(
         print(json.dumps(exc.payload, sort_keys=True), flush=True)
         return 2
     bound_host, bound_port = server.server_address[0], server.server_address[1]
-    from blackhole_agent.invocation_failure_circuit import failure_circuit_health
-
     listing = capability_listing(Path(root).resolve())
     print(
         json.dumps(
@@ -3650,27 +3635,7 @@ def serve(
                 "listing_digest": listing["listing_digest"],
                 "auth_required": auth_is_required(invocation_token, getattr(server, "token_scopes", EMPTY_SCOPES)),
                 "mcp_path": MCP_HTTP_PATH,
-                "max_inflight": ADMISSION.max_inflight(),
-                "max_output_bytes": current_max_output_bytes(),
-                "max_scratch_bytes": current_max_scratch_bytes(),
-                "mcp_tools_list_changed": True,
-                "mcp_completions": True,
-                "mcp_resource_subscribe": True,
-                "mcp_logging": True,
-                "mcp_sse_resume": True,
-                "invocation_artifacts": True,
-                "non_loopback_requires_token": True,
-                "loopback_host_origin": True,
-                "tls": bool(getattr(server, "tls_enabled", False)),
-                "solve_forage": bool(getattr(server, "solve_forage", False)),
-                "bundle_import": bool(getattr(server, "bundle_import", False)),
-                **getattr(server, "token_scopes", EMPTY_SCOPES).health(),
-                **getattr(server, "webhook_plane").health(),
-                **getattr(server, "schedule_plane").health(),
-                **failure_circuit_health(root),
-                **getattr(server, "oauth_issuer", OAuthIssuer("")).health(),
-                **http_occupancy_health(),
-                **mcp_plugin_health(),
+                **_service_health(root, server),
             }
         ),
         flush=True,

@@ -1,36 +1,10 @@
-"""Goal-driven foraging: unsolvable goals autonomously acquire what they need.
+"""Solve goals using proved capabilities, trying operator-named packages on a miss.
 
-The foraging plane turns a bare package source into proved ledger
-capabilities, but only when an operator runs it by hand; the goal solver
-honestly reports ``solved: false`` when no proved capability program covers
-the goal and stops. This module closes the two into one loop:
-
-1. **plan first** — the declarative goal is attempted over the live proved
-   ledger exactly as the solver does; an already-solvable goal is answered
-   without acquiring anything;
-2. **forage on miss** — when no program exists, each operator-named forage
-   candidate (a bare local source, or a registry name) is foraged zero-spec:
-   the spec is inferred, the tool is absorbed, proved, and registered in the
-   workspace ledger. After every successful acquisition the goal is
-   re-planned and re-executed for real;
-3. **honest bounds** — the first candidate whose acquisition makes the goal
-   solvable wins; candidates that fail to forage or fail to cover the goal
-   are recorded as attempts and the loop moves on. When no candidate closes
-   the gap the verdict stays ``solved: false`` with the still-uncovered goal
-   keys named, and malformed requests are refused before anything is
-   acquired. Acquisitions are real and durable: a capability foraged during
-   an unsuccessful loop remains proved in the ledger.
-
-The CLI (``python -m blackhole_agent.goal_foraging solve ...``) is the
-operator surface: one command goes from an unsolvable goal to an executed,
-digest-bound outcome.
-
-The live invocation plane exposes the same loop on ``POST /solve`` when the
-operator opts in with ``--forage-root`` (or ``BLACKHOLE_FORAGE_ROOT``).
-HTTP forage names are resolved as subpaths of that root: registry fetches
-and paths that escape the root are refused. A plane without a forage root
-stays fail-closed (``solve_forage: false``); extra ``forage`` on the body
-is ``400 forage_disabled``.
+Each acquisition occupies a tool slot while the package is inspected and proved.
+Successful acquisitions persist even if the final goal still has uncovered keys.
+The CLI accepts local sources and registry names. HTTP ``POST /solve`` accepts names
+relative to ``--forage-root`` or ``BLACKHOLE_FORAGE_ROOT``. Without a configured root,
+an HTTP forage request returns ``400 forage_disabled``.
 """
 
 from __future__ import annotations
@@ -49,6 +23,7 @@ from blackhole_agent.capability_service import (
     InvocationError,
     load_invocable_capabilities,
     solve_goal_request,
+    tool_execution_slot,
 )
 
 SCHEMA_VERSION = 1
@@ -316,7 +291,8 @@ def solve_with_forage(
                 from blackhole_agent.process_capture import ProcessCancelled
 
                 raise ProcessCancelled("forage cancelled")
-            result = forage_package(candidate, repo_root=root, scenario=False)
+            with tool_execution_slot(root):
+                result = forage_package(candidate, repo_root=root, scenario=False)
             attempts.append(_attempt_record(candidate, result))
             if not result.get("ok"):
                 continue

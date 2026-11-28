@@ -1,22 +1,15 @@
-"""Global in-flight cap for untrusted tool trees on the invocation plane.
-
-Per-tree resource limits (memory, process count, CPU seconds) still leave
-the host exposed: every concurrent ``POST /invoke`` / ``POST /solve`` /
-session step / MCP ``tools/call`` starts another 256 MiB job. Parallel
-clients can exhaust RAM without any single tree tripping its own bound.
-
-This limiter admits a small number of owned tool trees at a time. Excess
-attempts fail closed with HTTP 429 and never spawn. The cap is read from
-``BLACKHOLE_MAX_INFLIGHT`` (default 8, clamped to 1..1024) so an operator
-can size it to the host without restarting from source.
-"""
+"""Limit in-flight tool execution within each process and across replicas serving one root."""
 
 from __future__ import annotations
 
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Iterator
+from uuid import uuid4
+
+from blackhole_agent.file_guard import file_guard, try_file_guard
 
 MAX_INFLIGHT_ENV = "BLACKHOLE_MAX_INFLIGHT"
 DEFAULT_MAX_INFLIGHT = 8
@@ -26,8 +19,19 @@ RETRY_AFTER_SECONDS = 1
 ADMISSION_VIOLATION = "admission_limited"
 
 
-class AdmissionLimited(Exception):
+class AdmissionError(Exception):
+    status = 503
+    violation = "admission_store_unavailable"
+
+    def payload(self) -> dict[str, object]:
+        return {"violation": self.violation}
+
+
+class AdmissionLimited(AdmissionError):
     """The plane already owns the maximum number of untrusted tool trees."""
+
+    status = 429
+    violation = ADMISSION_VIOLATION
 
     def __init__(self, max_inflight: int, inflight: int) -> None:
         self.max_inflight = int(max_inflight)
@@ -38,7 +42,7 @@ class AdmissionLimited(Exception):
 
     def payload(self) -> dict[str, object]:
         return {
-            "violation": ADMISSION_VIOLATION,
+            "violation": self.violation,
             "inflight": self.inflight,
             "max_inflight": self.max_inflight,
             "retry_after": RETRY_AFTER_SECONDS,
@@ -55,6 +59,43 @@ def parse_max_inflight(raw: str | None) -> int:
     if value < MIN_MAX_INFLIGHT or value > MAX_MAX_INFLIGHT:
         return DEFAULT_MAX_INFLIGHT
     return value
+
+
+def _shared_slots(root: Path, requested: int, owner: ExitStack | None = None) -> tuple[int, int]:
+    """Count live leases and optionally take one under the same short index lock.
+
+    Each lease name carries its owner's ceiling. A rolling configuration
+    change must respect every active owner's limit until that work finishes.
+    Only index holders open lease files, so a vacant one can be unlinked here.
+    """
+    directory = Path(root) / ".blackhole-agent" / "invocation-slots"
+    try:
+        if owner is None:
+            try:
+                directory.stat()
+            except FileNotFoundError:
+                return 0, requested
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+        with file_guard(directory / "index", timeout=5):
+            used, ceiling = 0, requested
+            for path in list(directory.iterdir()):
+                if not path.name.endswith(".slot.guard"):
+                    continue
+                vacant = try_file_guard(path.with_suffix(""))
+                if vacant is None:
+                    used += 1
+                    ceiling = min(ceiling, int(path.name.partition(".")[0]))
+                else:
+                    vacant.close()
+                    path.unlink()
+            if owner is not None:
+                if used >= ceiling:
+                    raise AdmissionLimited(ceiling, used)
+                owner.enter_context(file_guard(directory / f"{requested}.{uuid4().hex}.slot", timeout=0))
+            return used, ceiling
+    except (OSError, ValueError) as exc:
+        raise AdmissionError("admission_store_unavailable") from exc
 
 
 class AdmissionLimiter:
@@ -80,18 +121,23 @@ class AdmissionLimiter:
             return configured
         return parse_max_inflight(os.environ.get(MAX_INFLIGHT_ENV))
 
-    def snapshot(self) -> dict[str, int]:
+    def snapshot(self, root: Path | None = None) -> dict[str, int]:
         with self._lock:
-            return {
-                "inflight": self._inflight,
-                "max_inflight": self.max_inflight(),
-            }
+            count, cap = self._inflight, self.max_inflight()
+        if root is not None:
+            count, cap = _shared_slots(root, cap)
+        return {"inflight": count, "max_inflight": cap}
 
     def acquire(self) -> None:
+        self._reserve(None, None)
+
+    def _reserve(self, root: Path | None, owner: ExitStack | None) -> None:
         with self._lock:
             cap = self.max_inflight()
             if self._inflight >= cap:
                 raise AdmissionLimited(cap, self._inflight)
+            if root is not None:
+                _shared_slots(root, cap, owner)
             self._inflight += 1
 
     def release(self) -> None:
@@ -107,12 +153,13 @@ class AdmissionLimiter:
             self._configured = None
 
     @contextmanager
-    def slot(self) -> Iterator[None]:
-        self.acquire()
-        try:
-            yield
-        finally:
-            self.release()
+    def slot(self, root: Path | None = None) -> Iterator[None]:
+        with ExitStack() as owner:
+            self._reserve(root, owner)
+            try:
+                yield
+            finally:
+                self.release()
 
 
 ADMISSION = AdmissionLimiter()

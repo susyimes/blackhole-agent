@@ -522,9 +522,19 @@ class ResourceLimits:
 
 
 def _posix_limit_preexec(limits: ResourceLimits):
+    import ctypes
     import resource
 
+    parent_pid = os.getpid()
+    libc = ctypes.CDLL(None, use_errno=True) if sys.platform.startswith("linux") else None
+
     def apply() -> None:
+        if libc is not None:
+            # End this foreground command with the thread that owns its admission.
+            if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+                raise OSError(ctypes.get_errno(), "could not bind command to its parent")
+            if os.getppid() != parent_pid:  # Parent died before prctl was armed.
+                os._exit(1)
         if limits.memory_bytes:
             resource.setrlimit(resource.RLIMIT_AS, (limits.memory_bytes, limits.memory_bytes))
         if limits.max_processes:
@@ -696,7 +706,7 @@ def _posix_sandbox_preexec(rw_paths: Sequence[str], rx_paths: Sequence[str]):
                 rule = PathBeneath(access, fd)
                 added = libc.syscall(
                     SYS_ADD, int(ruleset), LANDLOCK_RULE_PATH_BENEATH,
-                    ctypes.byref(rule), ctypes.c_size_t(ctypes.sizeof(rule)),
+                    ctypes.byref(rule), 0,  # landlock_add_rule flags
                 )
                 if added < 0:
                     raise OSError(ctypes.get_errno(), f"landlock_add_rule failed for {path}")
