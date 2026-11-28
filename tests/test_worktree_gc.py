@@ -6,6 +6,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from blackhole_agent.unbound import (
     PublicationResult,
     UnboundMission,
@@ -165,6 +167,42 @@ def test_unique_uncommitted_file_is_kept(tmp_path: Path) -> None:
     assert (workspace / "stray.txt").read_text(encoding="utf-8") == "leftover\n"
     kept_reasons = {item["mission_id"]: item["reason"] for item in report["kept"]}
     assert kept_reasons["m1"] == "unique_or_uncommitted_work"
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_resume_between_directory_move_and_git_registration_update(tmp_path: Path, relative: bool) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "config", "worktree.useRelativePaths", str(relative).lower())
+    (repo / ".gitignore").write_bytes(b".blackhole-agent/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore mission evidence")
+    tree = _make_mission(repo, "torn", status="complete", created_at="2026-01-01")
+    if relative and Path((tree / ".git").read_text().strip().removeprefix("gitdir: ")).is_absolute():
+        pytest.skip("installed Git creates absolute worktree links")
+    unrelated = tmp_path / "other-checkout"
+    _git(repo, "worktree", "add", "--detach", str(unrelated), "main")
+    (unrelated / ".git").rename(unrelated / "original-marker")
+    (unrelated / ".git").write_bytes(b"gitdir: unrelated-missing-registration\n")
+    record = mission_root(repo) / "missions" / tree.name
+    name = Path(".blackhole-agent/rollback.bin")
+    (tree / name).parent.mkdir()
+    (tree / name).write_bytes(b"latest\0")
+    earlier = record / "worktree-evidence" / "earlier" / name
+    earlier.parent.mkdir(parents=True)
+    earlier.write_bytes(b"earlier\0")
+    parked = tmp_path / ".repo-retiring-worktrees" / tree.name
+    parked.parent.mkdir()
+    tree.rename(parked)  # The filesystem move survived, the gitdir backlink still names tree.
+    before = _git(repo, "worktree", "list", "--porcelain")
+    preview = reclaim_mission_worktrees(repo, keep_recent=3, dry_run=True)
+    assert _git(repo, "worktree", "list", "--porcelain") == before
+    assert [item["mission_id"] for item in preview["reclaimed"]] == ["torn"]
+    report = reclaim_mission_worktrees(repo, keep_recent=3)
+    assert [item["mission_id"] for item in report["reclaimed"]] == ["torn"], report
+    assert sorted(p.read_bytes() for p in earlier.parents[2].rglob("rollback.bin")) == [b"earlier\0", b"latest\0"]
+    assert not parked.exists() and not tree.exists()
+    assert "branch refs/heads/unbound/test-torn" not in _git(repo, "worktree", "list", "--porcelain")
+    assert (unrelated / ".git").read_bytes() == b"gitdir: unrelated-missing-registration\n"
 
 
 def test_delete_branches_removes_merged_branch_only(tmp_path: Path) -> None:

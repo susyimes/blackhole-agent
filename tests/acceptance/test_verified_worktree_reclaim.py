@@ -14,36 +14,16 @@ outcomes exit 0.
 from __future__ import annotations
 
 import json
-import subprocess
 import tempfile
 from pathlib import Path
 
-from blackhole_agent.unbound import UnboundMission, mission_root, reclaim_mission_worktrees, save_mission
+from blackhole_agent.worktree_gc_resilience import _git, _init_repo, _make_complete_mission
+
+from blackhole_agent.unbound import reclaim_mission_worktrees
 
 
-def _git(repo: Path, *arguments: str) -> str:
-    completed = subprocess.run(
-        ["git", *arguments],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
-    return (completed.stdout or "").strip()
-
-
-def _init_repo(root: Path) -> Path:
-    repo = root / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.email", "gc@test.local")
-    _git(repo, "config", "user.name", "GC Test")
-    _git(repo, "config", "core.autocrlf", "false")
-    (repo / "README.md").write_text("seed\n", encoding="utf-8")
-    _git(repo, "add", "README.md")
-    _git(repo, "commit", "-m", "seed")
+def _repo_with_remote(root: Path) -> Path:
+    repo = _init_repo(root)
     bare = root / "origin.git"
     _git(repo, "init", "--bare", str(bare))
     _git(repo, "remote", "add", "origin", str(bare))
@@ -51,52 +31,17 @@ def _init_repo(root: Path) -> Path:
     return repo
 
 
-def _make_mission(repo: Path, mission_id: str, created_at: str) -> Path:
-    parent = repo.parent / f".{repo.name}-unbound-worktrees"
-    parent.mkdir(exist_ok=True)
-    workspace = parent / mission_id
-    branch = f"unbound/probe-{mission_id}"
-    _git(repo, "worktree", "add", "-b", branch, str(workspace), "main")
-    base_head = _git(workspace, "rev-parse", "HEAD")
-    (workspace / f"{mission_id}.txt").write_text("milestone\n", encoding="utf-8")
-    _git(workspace, "add", ".")
-    _git(workspace, "commit", "-m", f"milestone {mission_id}")
-    head = _git(workspace, "rev-parse", "HEAD")
-    _git(repo, "merge", "--ff-only", head)
-    mission_dir = mission_root(repo, Path(".blackhole-agent/unbound")) / "missions" / mission_id
-    save_mission(
-        mission_dir / "state.json",
-        UnboundMission(
-            schema_version=1,
-            mission_id=mission_id,
-            created_at=created_at,
-            updated_at=created_at,
-            repo_path=str(repo),
-            workspace_path=str(workspace),
-            branch=branch,
-            target_branch="main",
-            goal="probe",
-            done_when="probe",
-            status="complete",
-            stage="execution",
-            base_head=base_head,
-            last_milestone_head=head,
-        ),
-    )
-    return workspace
-
-
 def main() -> dict[str, object]:
     scratch = tempfile.TemporaryDirectory(prefix="verified-worktree-reclaim-")
     observed: dict[str, object] = {"family": "verified-worktree-reclaim"}
     try:
-        repo = _init_repo(Path(scratch.name))
-        clean = _make_mission(repo, "clean", "2026-01-01T00:00:00Z")
+        repo = _repo_with_remote(Path(scratch.name))
+        clean = _make_complete_mission(repo, "clean", created_at="2026-01-01T00:00:00Z")
         _git(repo, "push", "origin", "HEAD:main")
-        dirty = _make_mission(repo, "dirty", "2026-01-02T00:00:00Z")
+        dirty = _make_complete_mission(repo, "dirty", created_at="2026-01-02T00:00:00Z")
         _git(repo, "push", "origin", "HEAD:main")
         (dirty / "stray.txt").write_text("unique leftover\n", encoding="utf-8")
-        local_only = _make_mission(repo, "local-only", "2026-01-03T00:00:00Z")
+        local_only = _make_complete_mission(repo, "local-only", created_at="2026-01-03T00:00:00Z")
         report = reclaim_mission_worktrees(
             repo,
             ancestor_refs=("main", "origin/main"),

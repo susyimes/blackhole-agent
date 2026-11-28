@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -2595,54 +2595,11 @@ def reclaim_mission_worktrees(
     delete_branches: bool = False,
     command_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
-    """Reclaim mission worktrees whose proven work already lives in the lineage.
-
-    A mission worktree is reclaimable only when ALL of the following hold:
-
-    - its durable state parses and reports ``status == "complete"``;
-    - the workspace resolves inside the managed worktree parent and contains
-      no reparse point;
-    - the milestone commit, the mission branch tip, and the checkout HEAD are
-      reachable from a verified remote-tracking ancestor when one was
-      supplied, otherwise from the caller-supplied lineage;
-    - tracked, untracked, and ignored contents have no unique or uncommitted
-      work (reproducible caches such as ``__pycache__`` and ``.venv`` do not
-      count); and
-    - it is not among the ``keep_recent`` newest reclaimable missions.
-
-    Removal is ``git worktree remove`` without ``--force``. Immediately
-    before that command, a process using the directory (or a git index lock)
-    keeps the worktree. A detached directory is deleted only when its files
-    still match the published tree. A remove that raises
-    ``subprocess.TimeoutExpired`` is recorded and left on disk; later
-    published checkouts in the same pass are still reclaimed. The harvested
-    2026-08-26 failure escaped that exception after 600 seconds and skipped
-    every remaining checkout. That same checkout is remembered, and a later
-    reclaim does not start another ``git worktree remove`` on it. Active
-    and blocked missions are never touched.
-    Mission branches are kept by default; ``delete_branches`` uses
-    ``git branch -d`` only, which refuses unmerged branches. Unparsable
-    state files are skipped and reported, never deleted. Worktree directories
-    that already vanished are cleaned from git's registry via
-    ``git worktree prune``.
-    """
-
-    from blackhole_agent.worktree_remove_deferral import (
-        deferred_mission_ids,
-        forget_timed_out_remove,
-        remember_timed_out_remove,
-    )
-    from blackhole_agent.worktree_reclaim_verify import (
-        assess_worktree_removal,
-        bounded_remove_published_tree,
-        directory_in_use,
-        git_worktree_remove_command,
-    )
-
+    """Reclaim completed, published worktrees and retain ignored mission evidence beside their state."""
     repo_path = repo_path.resolve()
+    missions_dir = mission_root(repo_path, output_dir) / "missions"
     if keep_recent < 0:
         raise ValueError("keep_recent cannot be negative")
-    missions_dir = mission_root(repo_path, output_dir) / "missions"
     report: dict[str, Any] = {
         "ok": True,
         "action": "worktree_gc",
@@ -2657,11 +2614,35 @@ def reclaim_mission_worktrees(
         "pruned_missing": [],
         "deferred_timeouts": [],
     }
-    deferred = deferred_mission_ids(repo_path, output_dir)
     if not missions_dir.is_dir():
         return report
 
-    reclaimable: list[tuple[str, UnboundMission, Path]] = []
+    guard = nullcontext() if dry_run else file_guard(missions_dir.parent / "worktrees-gc")
+    with guard:
+        return _collect_worktrees(repo_path, missions_dir, report, ancestor_refs, delete_branches, command_runner)
+
+
+def _collect_worktrees(
+    repo_path: Path, missions_dir: Path, report: dict[str, Any], ancestor_refs: Sequence[str],
+    delete_branches: bool, command_runner: Callable[..., Any],
+) -> dict[str, Any]:
+    from blackhole_agent.worktree_remove_deferral import (
+        deferred_mission_ids,
+        forget_timed_out_remove,
+        remember_timed_out_remove,
+    )
+    from blackhole_agent.worktree_reclaim_verify import (
+        WorktreeRetirement,
+        assess_worktree_removal,
+        bounded_remove_published_tree,
+        directory_in_use,
+        git_worktree_remove_command,
+    )
+
+    output_dir = missions_dir.parent
+    dry_run = report["dry_run"]
+    deferred = deferred_mission_ids(repo_path, output_dir)
+    reclaimable: list[tuple[str, UnboundMission, Path, WorktreeRetirement]] = []
     for state_path in sorted(missions_dir.glob("*/state.json")):
         report["scanned"] += 1
         try:
@@ -2674,13 +2655,18 @@ def reclaim_mission_worktrees(
         if state.status != "complete":
             report["kept"].append({"mission_id": state.mission_id, "reason": f"status_{state.status}"})
             continue
-        workspace = Path(state.workspace_path)
+        retirement = WorktreeRetirement(repo_path, state_path.parent, Path(state.workspace_path),
+                                        state.mission_id, state.branch, command_runner)
+        workspace = retirement.parked if os.path.lexists(retirement.parked) else retirement.original
         if workspace.resolve() == repo_path:
             report["kept"].append({"mission_id": state.mission_id, "reason": "workspace_is_repo_root"})
             continue
         if not workspace.exists():
+            if workspace == retirement.parked:
+                report["kept"].append({"mission_id": state.mission_id, "reason": "unreadable_retiring_worktree"})
+                continue
             report["pruned_missing"].append({"mission_id": state.mission_id, "workspace": str(workspace)})
-            if state.mission_id in deferred:
+            if not dry_run and state.mission_id in deferred:
                 forget_timed_out_remove(repo_path, output_dir, state.mission_id)
                 deferred.discard(state.mission_id)
             continue
@@ -2695,20 +2681,29 @@ def reclaim_mission_worktrees(
             milestone_head=head,
             ancestor_refs=ancestor_refs,
             command_runner=command_runner,
+            managed_parent=retirement.parked.parent if workspace == retirement.parked else None,
         )
-        if not assessment.removable:
+        if not assessment.removable and not assessment.evidence:
             report["kept"].append({"mission_id": state.mission_id, "reason": assessment.reason})
             continue
-        reclaimable.append((state.created_at, state, workspace))
+        if assessment.evidence or workspace == retirement.parked:
+            try:
+                retirement.check_destination(workspace)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                report["kept"].append({"mission_id": state.mission_id, "reason": f"evidence_retirement_refused: {error}"})
+                continue
+        reclaimable.append((state.created_at, state, workspace, retirement))
 
     reclaimable.sort(key=lambda item: item[0], reverse=True)
-    for index, (_, state, workspace) in enumerate(reclaimable):
-        if index < keep_recent:
+    remaining_to_keep = report["keep_recent"]
+    for _, state, workspace, retirement in reclaimable:
+        if workspace != retirement.parked and remaining_to_keep:
+            remaining_to_keep -= 1
             report["kept"].append({"mission_id": state.mission_id, "reason": "keep_recent"})
             continue
         entry: dict[str, Any] = {
             "mission_id": state.mission_id,
-            "workspace": str(workspace),
+            "workspace": state.workspace_path,
             "branch": state.branch,
             "head": state.last_milestone_head or state.base_head,
         }
@@ -2716,21 +2711,21 @@ def reclaim_mission_worktrees(
             entry["removed"] = False
             report["reclaimed"].append(entry)
             continue
+        location = {"mission_id": state.mission_id, "workspace": str(workspace)}
         in_use = directory_in_use(workspace)
         if in_use:
-            report["kept"].append(
-                {"mission_id": state.mission_id, "reason": in_use, "workspace": str(workspace)}
-            )
+            report["kept"].append({**location, "reason": in_use})
             continue
-        confirmed = assess_worktree_removal(
-            repo_path,
-            workspace,
-            branch=state.branch,
-            milestone_head=str(entry["head"]),
-            ancestor_refs=ancestor_refs,
-            command_runner=command_runner,
-        )
-        if not confirmed.removable:
+        try:
+            if load_mission(retirement.record / "state.json") != state:
+                raise ValueError("mission state changed during collection")
+        except (ValueError, OSError) as error:
+            report["kept"].append({"mission_id": state.mission_id, "reason": str(error)})
+            continue
+        assess = partial(assess_worktree_removal, repo_path, branch=state.branch, milestone_head=str(entry["head"]),
+                         ancestor_refs=ancestor_refs, command_runner=command_runner)
+        confirmed = assess(workspace, managed_parent=retirement.parked.parent if workspace == retirement.parked else None)
+        if not confirmed.removable and not confirmed.evidence:
             report["kept"].append({"mission_id": state.mission_id, "reason": confirmed.reason})
             continue
         if confirmed.stale_published_tree:
@@ -2748,22 +2743,23 @@ def reclaim_mission_worktrees(
                     deferred.discard(state.mission_id)
                 report["reclaimed"].append(entry)
             else:
-                report["kept"].append(
-                    {
-                        "mission_id": state.mission_id,
-                        "reason": "stale_directory_has_unique_work",
-                        "workspace": str(workspace),
-                    }
-                )
+                report["kept"].append({**location, "reason": "stale_directory_has_unique_work"})
             continue
         if state.mission_id in deferred:
             entry["removed"] = False
             entry["reason"] = "remove_previously_timed_out"
             report["kept"].append(entry)
-            report["deferred_timeouts"].append(
-                {"mission_id": state.mission_id, "workspace": str(workspace)}
-            )
+            report["deferred_timeouts"].append(location)
             continue
+        if confirmed.evidence or workspace == retirement.parked:
+            try:
+                retirement.prepare_removal(workspace, assess)
+                workspace = retirement.parked
+                entry["evidence_path"] = str(retirement.archive)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                report["kept"].append({**entry, "reason": f"evidence_retirement_pending: {exc}",
+                                       "workspace": str(retirement.parked if retirement.parked.exists() else workspace)})
+                continue
         command = git_worktree_remove_command(workspace)
         entry["remove_command"] = command
         try:
@@ -2775,34 +2771,14 @@ def reclaim_mission_worktrees(
                 timeout=600,
             )
         except subprocess.TimeoutExpired as error:
-            # One hung remove must not escape into the loop handler. That
-            # handler returns immediately, so every later checkout in this
-            # pass would stay registered. Remember the checkout so the next
-            # pass does not spend another 600 seconds on the same remove.
+            # Defer this checkout so later collections can keep serving its peers.
             detail = str(error).strip() or error.__class__.__name__
-            remember_timed_out_remove(
-                repo_path,
-                output_dir,
-                state.mission_id,
-                workspace,
-                detail,
-            )
+            remember_timed_out_remove(repo_path, output_dir, state.mission_id, workspace, detail)
             deferred.add(state.mission_id)
-            report["errors"].append(
-                {
-                    "mission_id": state.mission_id,
-                    "workspace": str(workspace),
-                    "error": detail,
-                    "timed_out": True,
-                }
-            )
-            report["kept"].append(
-                {
-                    "mission_id": state.mission_id,
-                    "reason": "remove_timed_out",
-                    "workspace": str(workspace),
-                }
-            )
+            if "evidence_path" in entry:
+                location.update(workspace=str(workspace), evidence_path=entry["evidence_path"])
+            report["errors"].append({**location, "error": detail, "timed_out": True})
+            report["kept"].append({**location, "reason": "remove_timed_out"})
             continue
         if removed.returncode != 0:
             from blackhole_agent.worktree_gc_resilience import finish_failed_worktree_remove
@@ -3851,10 +3827,7 @@ def loop_login_journal_prune(
 
 @app.command(
     "worktrees-gc",
-    help=(
-        "Reclaim completed mission worktrees whose commits are in the verified "
-        "lineage, with no unique work and no --force removal."
-    ),
+    help="Reclaim published mission worktrees and retain their ignored Blackhole evidence beside the mission state.",
 )
 def worktrees_gc(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository owning the mission worktrees."),

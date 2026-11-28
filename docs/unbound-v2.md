@@ -422,6 +422,16 @@ cleaned from git's registry with `git worktree prune`. Reclamation failures
 are recorded in loop state (`last_worktree_gc_error`) and never interrupt the
 loop. Disable with `--no-worktree-gc`.
 
+When the only local work is ignored evidence under `.blackhole-agent/`, the
+collector parks the registered checkout under `.<repo>-retiring-worktrees/`
+beside the managed worktrees on the same volume. It transfers the original evidence to
+`missions/<id>/worktree-evidence/batch-*/.blackhole-agent/`, preserving relative
+paths and file contents. The collection report and storage receipt give the
+archive location in `evidence_path`. After an interruption, rerunning the
+collector resumes the parked checkout. Removing it leaves later writes at
+the old checkout address alone. A draft, an unrelated ignored file,
+or evidence on another volume keeps the original worktree in place.
+
 The same policy is invocable directly, including for backlogs that predate the
 loop integration:
 

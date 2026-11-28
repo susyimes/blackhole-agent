@@ -387,14 +387,10 @@ def _compact_worktree_reclaim(report: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(item, dict):
             continue
         command = [str(part) for part in item.get("remove_command") or []]
-        reclaimed.append(
-            {
-                "mission_id": item.get("mission_id"),
-                "workspace": item.get("workspace"),
-                "removed": item.get("removed"),
-                "remove_command": command,
-            }
-        )
+        row = {key: item.get(key) for key in ("mission_id", "workspace", "removed")}
+        if item.get("evidence_path"):
+            row["evidence_path"] = item["evidence_path"]
+        reclaimed.append({**row, "remove_command": command})
         if command:
             commands.append(command)
     kept = [
@@ -429,6 +425,18 @@ def reclaim_completed_for_budget(repo_path: Path) -> dict[str, Any]:
         keep_recent=BUDGET_RECLAIM_KEEP_RECENT,
         delete_branches=False,
     )
+
+
+def _checkout_cleanup_targets(compact: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    for item in compact["reclaimed"]:
+        if item["removed"] is True:
+            target = {
+                "path": item["workspace"], "action": "git_worktree_remove", "outcome": "removed",
+                "mission_id": item["mission_id"], "command": item["remove_command"], "force": False,
+            }
+            if "evidence_path" in item:
+                target["evidence_path"] = item["evidence_path"]
+            yield target
 
 
 def _read_storage_receipt(path: Path) -> dict[str, Any]:
@@ -572,19 +580,7 @@ def reclaim_published_checkouts_on_turn(repo_path: Path) -> dict[str, Any]:
     receipt = _read_storage_receipt(receipt_path)
     receipt["worktree_reclaim"] = compact
     targets = [item for item in receipt.get("cleanup_targets") or [] if isinstance(item, dict)]
-    for item in compact["reclaimed"]:
-        if item.get("removed") is not True:
-            continue
-        targets.append(
-            {
-                "path": item.get("workspace"),
-                "action": "git_worktree_remove",
-                "outcome": "removed",
-                "mission_id": item.get("mission_id"),
-                "command": item.get("remove_command"),
-                "force": False,
-            }
-        )
+    targets.extend(_checkout_cleanup_targets(compact))
     receipt["cleanup_targets"] = targets
     supervisor = reclaim_supervisor_evolution_checkouts(repo, record_receipt=False)
     _merge_supervisor_reclaim(receipt, supervisor)
@@ -1071,19 +1067,7 @@ def authorize_mission_worktree(repo_path: Path) -> dict[str, Any]:
         receipt["measurement_before"] = _compact_measurement(before)
         receipt["worktree_reclaim"] = compact
         targets = list(receipt.get("cleanup_targets") or [])
-        for item in compact["reclaimed"]:
-            if item.get("removed") is not True:
-                continue
-            targets.append(
-                {
-                    "path": item.get("workspace"),
-                    "action": "git_worktree_remove",
-                    "outcome": "removed",
-                    "mission_id": item.get("mission_id"),
-                    "command": item.get("remove_command"),
-                    "force": False,
-                }
-            )
+        targets.extend(_checkout_cleanup_targets(compact))
         receipt["cleanup_targets"] = targets
     if supervisor_report is not None:
         _merge_supervisor_reclaim(receipt, supervisor_report)

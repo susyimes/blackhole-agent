@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Sequence
 
@@ -26,6 +27,8 @@ class WorktreeRemovalAssessment:
     removable: bool
     reason: str = ""
     stale_published_tree: bool = False
+    # Only reported when these ignored paths are the sole obstacle to Git removal.
+    evidence: tuple[Path, ...] = ()
 
 
 class _FileState(NamedTuple):
@@ -98,18 +101,147 @@ def assess_worktree_removal(
     except OSError:
         return WorktreeRemovalAssessment(False, "reparse_point_present")
 
-    status = _run(
-        ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "-z"],
-        target,
-        command_runner,
-    )
-    if status.returncode != 0:
+    run = partial(command_runner, cwd=target, capture_output=True, timeout=None if command_runner is subprocess.run else 120)
+    status = run(["git", "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "-z"])
+    if status.returncode != 0 or status.stdout is None:
         return WorktreeRemovalAssessment(False, "worktree_status_unreadable")
 
-    for record in (status.stdout or "").split("\0"):
-        if record and not (record.startswith("!! ") and _is_reproducible_ignored(record[3:])):
+    evidence = []
+    for record in os.fsdecode(status.stdout).split("\0"):
+        if not record:
+            continue
+        if not record.startswith("!! "):
             return WorktreeRemovalAssessment(False, "unique_or_uncommitted_work")
+        relative = Path(record[3:])
+        if _is_reproducible_ignored(record[3:]):
+            continue
+        if relative.parts[:1] == (".blackhole-agent",):
+            evidence.append(relative)
+        else:
+            return WorktreeRemovalAssessment(False, "unique_or_uncommitted_work")
+    flags = run(["git", "ls-files", "-v", "-z"])
+    if flags.returncode or flags.stdout is None:
+        return WorktreeRemovalAssessment(False, "worktree_index_unreadable")
+    if any(row.startswith("S ") or row[:1].islower() for row in os.fsdecode(flags.stdout).split("\0")):
+        return WorktreeRemovalAssessment(False, "index_flags_hide_working_changes")
+    if evidence:
+        return WorktreeRemovalAssessment(False, "unique_or_uncommitted_work", evidence=tuple(evidence))
     return WorktreeRemovalAssessment(True, "")
+
+
+@dataclass(frozen=True)
+class WorktreeRetirement:
+    """Git's linked-checkout registration identifies an interrupted same-volume handoff."""
+
+    repo: Path
+    record: Path
+    original: Path
+    mission_id: str
+    branch: str
+    runner: Callable
+
+    @property
+    def parked(self) -> Path:
+        # A sibling worktree root keeps relative .git pointers valid even halfway through a move.
+        return self.repo.parent / f".{self.repo.name}-retiring-worktrees" / self.record.name
+
+    @property
+    def archive(self) -> Path:
+        return self.record / "worktree-evidence"
+
+    def _git(self, cwd: Path, *args: str) -> str:
+        result = self.runner(["git", *args], cwd=cwd, capture_output=True, timeout=120)
+        if result.returncode:
+            raise ValueError(os.fsdecode(result.stderr).strip() or f"git {args[0]} failed")
+        return os.fsdecode(result.stdout).rstrip("\r\n")
+
+    def _registered_at(self, tree: Path) -> Path:
+        marker = tree / ".git"
+        if (self.record.name != self.mission_id or self.record.resolve() != self.record
+                or self.original != managed_worktree_parent(self.repo) / self.record.name
+                or self.parked.parent.resolve() != self.parked.parent
+                or any(self.record.is_relative_to(p) for p in (self.original, self.parked))
+                or not marker.is_file() or marker.resolve() != marker):
+            raise ValueError("unverified mission worktree")
+        admin = Path(self._git(tree, "rev-parse", "--absolute-git-dir"))
+        common = Path(self._git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        if (admin.parent != common / "worktrees" or admin.resolve() != admin or os.path.lexists(admin / "locked")
+                or self._git(tree, "symbolic-ref", "HEAD") != "refs/heads/" + self.branch):
+            raise ValueError("unverified or locked mission registration")
+        pointer = admin / "gitdir"
+        if pointer.resolve() != pointer:
+            raise ValueError("invalid Git administration path")
+        backlink = os.fsdecode(pointer.read_bytes()).rstrip("\r\n")
+        gitfile = (admin / backlink).resolve()
+        if gitfile.name != ".git":
+            raise ValueError("invalid Git worktree backlink")
+        return gitfile.parent
+
+    def check_destination(self, tree: Path) -> Path:
+        address = self._registered_at(tree)
+        if self.archive.resolve() != self.archive or (self.archive.exists() and not self.archive.is_dir()):
+            raise ValueError("invalid evidence destination")
+        destination = self.archive if self.archive.exists() else self.record
+        if tree.stat().st_dev != destination.stat().st_dev:
+            raise ValueError("worktree and mission evidence are on different volumes")
+        if tree == self.original and (address != tree or os.path.lexists(self.parked)):
+            raise ValueError("occupied retirement path or conflicting Git registration")
+        if tree == self.parked and address != tree:
+            if address != self.original or os.path.lexists(self.original / ".git"):
+                raise ValueError("conflicting retired checkout registration")
+        return address
+
+    def prepare_removal(self, tree: Path, assess: Callable[..., WorktreeRemovalAssessment]) -> None:
+        address = self.check_destination(tree)
+        if tree == self.original:
+            # Late writers at the original address cannot be swept up by Git's recursive remove.
+            self.parked.parent.mkdir(mode=0o700, exist_ok=True)
+            self._git(self.repo, "worktree", "move", str(tree), str(self.parked))
+        elif address == self.original:
+            # Git died between rename and updating this registration. Repair only its backlink.
+            admin = Path(self._git(tree, "rev-parse", "--absolute-git-dir"))
+            pointer = admin / "gitdir"
+            old = Path(os.fsdecode(pointer.read_bytes()).rstrip("\r\n"))
+            if (admin / old).resolve() != self.original / ".git":
+                raise ValueError("Git registration changed during recovery")
+            target = tree / ".git"
+            if not old.is_absolute():
+                target = Path(os.path.relpath(target, admin))
+            temp = tempfile.NamedTemporaryFile(dir=admin, prefix="gitdir-", delete=False)
+            try:
+                with temp:
+                    temp.write(os.fsencode(target.as_posix()) + b"\n")
+                if self._registered_at(tree) != self.original or os.path.lexists(self.original / ".git"):
+                    raise ValueError("Git registration changed during recovery")
+                os.replace(temp.name, pointer)
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+        if self._registered_at(self.parked) != self.parked:
+            raise ValueError("Git has not registered the retired checkout")
+        checked = assess(self.parked, managed_parent=self.parked.parent)
+        if checked.evidence:
+            self._transfer(checked.evidence)
+            checked = assess(self.parked, managed_parent=self.parked.parent)
+        if not checked.removable or checked.stale_published_tree or directory_in_use(self.parked):
+            raise ValueError(checked.reason or "retiring worktree in use or unregistered")
+
+    def _transfer(self, paths: tuple[Path, ...]) -> None:
+        """Transfer original directory entries. Each private batch survives partial collection."""
+        names = self._git(self.parked, "ls-files", "--cached", "-z", "--", ".blackhole-agent")
+        indexed = {Path(name) for name in names.split("\0") if name}
+        for relative in paths:
+            source = self.parked / relative
+            if (relative.parts[:1] != (".blackhole-agent",) or source.resolve(strict=True) != source
+                    or any(name.is_relative_to(relative) for name in indexed)):
+                raise ValueError(f"invalid ignored evidence path {relative}")
+        if self.archive.resolve() != self.archive:
+            raise ValueError("evidence destination changed")
+        self.archive.mkdir(exist_ok=True)
+        batch = Path(tempfile.mkdtemp(prefix="batch-", dir=self.archive))
+        for relative in paths:
+            dest = batch / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            (self.parked / relative).rename(dest)
 
 
 def directory_in_use(workspace: Path) -> str | None:
