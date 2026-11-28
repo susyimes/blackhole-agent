@@ -3,10 +3,12 @@ import json
 import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -98,6 +100,7 @@ class FakeResponse:
     payload: object
     links: dict | None = None
     status_code: int = 200
+    headers: dict = field(default_factory=dict)
 
     def json(self) -> object:
         return self.payload
@@ -289,6 +292,40 @@ def test_github_events_client_follows_paginated_event_links():
     assert session.requests[0]["params"] == {"per_page": 50}
     assert session.requests[1]["url"] == "https://api.example.test/page/2"
     assert session.requests[1]["params"] is None
+
+
+def test_interval_poll_recovers_both_pages_after_quota_denial(tmp_path, monkeypatch):
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    delays = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return now.astimezone(tz)
+
+    def wait(seconds):
+        nonlocal now
+        assert not (tmp_path / "state.json").exists()
+        assert not list(tmp_path.glob("github-growth-digest-*"))
+        assert not delays, "the retry must finish the scan"
+        delays.append(seconds)
+        now += timedelta(seconds=seconds)
+
+    first, second = [event_payload(name, "PushEvent", "workflow release", created_at=now.isoformat())
+                     for name in ("first", "second")]
+    page = FakeResponse([first], links={"next": {"url": "https://api.github.com/page2"}})
+    wait_until = format_datetime(now + timedelta(seconds=90), usegmt=True)
+    session = FakeSession(page, FakeResponse([], status_code=429, headers={"Retry-After": wait_until}),
+                          page, FakeResponse([second]))
+    monkeypatch.setattr(github_growth, "datetime", Clock)
+    monkeypatch.setattr(github_growth, "time", SimpleNamespace(sleep=wait))
+    poll = github_growth._scheduled_intakes(
+        5, repos=["sample/repo"], client=GitHubEventsClient(session=session),
+        output_dir=tmp_path, repo_path=tmp_path, proposal_mode="heuristic",
+    )
+    assert [item["item_id"] for item in next(poll).digest["items"]] == ["first", "second"]
+    assert delays == [90]
+    assert [request["url"].split("/")[-1] for request in session.requests] == ["events", "page2", "events", "page2"]
 
 
 def test_build_trending_repository_query_adds_recent_stars_and_fork_filters():
@@ -3351,21 +3388,7 @@ def test_prepare_branch_and_run_codex_invoke_expected_commands(tmp_path):
     assert manifest["capability_theme_window"]["theme_id"] == plan.capability_theme_window["theme_id"]
     assert manifest["proposal_ids"] == ["p1"]
     assert manifest["replayable_validation_report"]["provenance"]["capability_theme_id"] == plan.capability_theme_window["theme_id"]
-    assert manifest["replayable_validation_report"]["required_fields"] == [
-        "evidence_urls",
-        "pre_adoption_risk_review",
-        "local_commands",
-        "startup_health_checks",
-        "outcomes",
-        "rollback_ref",
-        "provenance",
-        "skipped_capabilities",
-        "runtime_capability_changes",
-        "completion_requirements",
-        "completion_status",
-        "adoption_decision",
-        "uncertainty",
-    ]
+    assert manifest["replayable_validation_report"]["required_fields"] == EXPECTED_REPORT_FIELDS
     assert manifest["proposal_controls"] == [
         {
             "proposal_id": "p1",
@@ -3502,21 +3525,7 @@ def test_replayable_validation_report_records_harness_evidence_without_new_capab
     assert report["schema_version"] == 1
     assert report["source_digest_id"] == "github-growth-harness-validation"
     assert report["template_version"] == 4
-    assert report["required_fields"] == [
-        "evidence_urls",
-        "pre_adoption_risk_review",
-        "local_commands",
-        "startup_health_checks",
-        "outcomes",
-        "rollback_ref",
-        "provenance",
-        "skipped_capabilities",
-        "runtime_capability_changes",
-        "completion_requirements",
-        "completion_status",
-        "adoption_decision",
-        "uncertainty",
-    ]
+    assert report["required_fields"] == EXPECTED_REPORT_FIELDS
     assert report["evidence_urls"] == ["https://github.com/samarailly51-pixel/opencode-harness"]
     assert report["reviewer_routes"] == ["validation-maintainer-review"]
     assert report["coverage_drop_signals"] == [
@@ -3618,67 +3627,51 @@ def test_replayable_validation_report_records_harness_evidence_without_new_capab
     assert "extract one reusable pattern" in plan.task
 
 
-def test_validation_report_completion_status_separates_completed_adoption_evidence() -> None:
-    report = {
-        "required_fields": [
-            "evidence_urls",
-            "pre_adoption_risk_review",
-            "local_commands",
-            "startup_health_checks",
-            "outcomes",
-            "rollback_ref",
-            "provenance",
-            "skipped_capabilities",
-            "runtime_capability_changes",
-            "completion_requirements",
-            "completion_status",
-            "adoption_decision",
-            "uncertainty",
-        ],
-        "evidence_urls": ["https://github.com/samarailly51-pixel/opencode-harness"],
+EXPECTED_REPORT_FIELDS = [
+    "evidence_urls", "pre_adoption_risk_review", "local_commands", "startup_health_checks",
+    "outcomes", "rollback_ref", "provenance", "skipped_capabilities", "runtime_capability_changes",
+    "completion_requirements", "completion_status", "adoption_decision", "uncertainty",
+]
+
+
+def completed_validation_report(
+    *,
+    evidence_url="https://github.com/samarailly51-pixel/opencode-harness",
+    rollback_ref="refs/blackhole-agent/rollback/20260615T154146Z/20260615T154600Z",
+    decided_at="2026-06-15T15:46:00Z",
+):
+    return {
+        "required_fields": list(EXPECTED_REPORT_FIELDS),
+        "evidence_urls": [evidence_url],
         "pre_adoption_risk_review": {
             "hypothesis": "Harness evidence supports stricter validation reporting.",
             "expected_local_benefit": "Draft reports cannot be mistaken for adoption proof.",
             "decision": "accept validation-only improvement",
         },
-        "local_commands": [
-            {
-                "command": "uv run pytest tests/test_github_growth.py -q",
-                "purpose": "verify report contract",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "startup_health_checks": [
-            {
-                "command": "uv run python -c \"import blackhole_agent.github_growth\"",
-                "purpose": "prove imports",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "outcomes": [
-            {
-                "check": "validation report completion gate",
-                "result": "passed",
-                "evidence_artifact": "artifacts/self-evolution/run-notes.md",
-            }
-        ],
-        "rollback_ref": "refs/blackhole-agent/rollback/20260615T154146Z/20260615T154600Z",
-        "provenance": {
-            "evidence_urls": ["https://github.com/samarailly51-pixel/opencode-harness"],
-            "rollback_ref": "refs/blackhole-agent/rollback/20260615T154146Z/20260615T154600Z",
-        },
+        "local_commands": [{
+            "command": "uv run pytest tests/test_github_growth.py -q", "purpose": "verify report contract",
+            "cwd": "C:/repo", "exit_code": 0,
+        }],
+        "startup_health_checks": [{
+            "command": 'uv run python -c "import blackhole_agent.github_growth"', "purpose": "prove imports",
+            "cwd": "C:/repo", "exit_code": 0,
+        }],
+        "outcomes": [{
+            "check": "validation report completion gate", "result": "passed",
+            "evidence_artifact": "artifacts/self-evolution/run-notes.md",
+        }],
+        "rollback_ref": rollback_ref,
+        "provenance": {"evidence_urls": [evidence_url], "rollback_ref": rollback_ref},
         "skipped_capabilities": ["remote execution"],
         "runtime_capability_changes": [],
         "completion_requirements": ["rollback_ref names the concrete rollback ref for the run."],
-        "adoption_decision": {
-            "status": "adopted",
-            "rationale": "Only report metadata changed.",
-            "decided_at": "2026-06-15T15:46:00Z",
-        },
+        "adoption_decision": {"status": "adopted", "rationale": "Only report metadata changed.", "decided_at": decided_at},
         "uncertainty": [],
     }
+
+
+def test_validation_report_completion_status_separates_completed_adoption_evidence() -> None:
+    report = completed_validation_report()
 
     status = validation_report_completion_status(report)
 
@@ -3695,48 +3688,12 @@ def test_validation_report_completion_status_separates_completed_adoption_eviden
 
 
 def test_validation_report_completion_status_rejects_incomplete_contract_metadata() -> None:
-    report = {
-        "required_fields": [],
-        "evidence_urls": [""],
-        "pre_adoption_risk_review": {
-            "hypothesis": "Harness evidence supports stricter validation reporting.",
-            "expected_local_benefit": "Draft reports cannot be mistaken for adoption proof.",
-            "decision": "accept validation-only improvement",
-        },
-        "local_commands": [
-            {
-                "command": "uv run pytest tests/test_github_growth.py -q",
-                "purpose": "verify report contract",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "startup_health_checks": [
-            {
-                "command": "uv run python -c \"import blackhole_agent.github_growth\"",
-                "purpose": "prove imports",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "outcomes": [
-            {
-                "check": "validation report completion gate",
-                "result": "passed",
-                "evidence_artifact": "artifacts/self-evolution/run-notes.md",
-            }
-        ],
-        "rollback_ref": "refs/blackhole-agent/rollback/20260615T154146Z/20260615T154600Z",
-        "skipped_capabilities": [""],
-        "runtime_capability_changes": [],
-        "completion_requirements": [""],
-        "adoption_decision": {
-            "status": "adopted",
-            "rationale": "Only report metadata changed.",
-            "decided_at": "2026-06-15T15:46:00Z",
-        },
-        "uncertainty": [],
-    }
+    report = completed_validation_report()
+    report["required_fields"] = []
+    report["evidence_urls"] = [""]
+    del report["provenance"]
+    report["skipped_capabilities"] = [""]
+    report["completion_requirements"] = [""]
 
     status = validation_report_completion_status(report)
 
@@ -3751,66 +3708,14 @@ def test_validation_report_completion_status_rejects_incomplete_contract_metadat
 
 
 def test_validation_report_completion_status_requires_explicit_passing_outcome() -> None:
-    report = {
-        "required_fields": [
-            "evidence_urls",
-            "pre_adoption_risk_review",
-            "local_commands",
-            "startup_health_checks",
-            "outcomes",
-            "rollback_ref",
-            "provenance",
-            "skipped_capabilities",
-            "runtime_capability_changes",
-            "completion_requirements",
-            "completion_status",
-            "adoption_decision",
-            "uncertainty",
-        ],
-        "evidence_urls": ["https://github.com/samarailly51-pixel/opencode-harness"],
-        "pre_adoption_risk_review": {
-            "hypothesis": "Harness evidence supports stricter validation reporting.",
-            "expected_local_benefit": "Ambiguous outcomes cannot be mistaken for completed evidence.",
-            "decision": "accept validation-only improvement",
-        },
-        "local_commands": [
-            {
-                "command": "uv run pytest tests/test_github_growth.py -q",
-                "purpose": "verify report contract",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "startup_health_checks": [
-            {
-                "command": "uv run python -c \"import blackhole_agent.github_growth\"",
-                "purpose": "prove imports",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "outcomes": [
-            {
-                "check": "validation report completion gate",
-                "result": "investigated",
-                "evidence_artifact": "artifacts/self-evolution/run-notes.md",
-            }
-        ],
-        "rollback_ref": "refs/blackhole-agent/rollback/20260615T162146Z/20260615T162600Z",
-        "provenance": {
-            "evidence_urls": ["https://github.com/samarailly51-pixel/opencode-harness"],
-            "rollback_ref": "refs/blackhole-agent/rollback/20260615T162146Z/20260615T162600Z",
-        },
-        "skipped_capabilities": ["remote execution"],
-        "runtime_capability_changes": [],
-        "completion_requirements": ["rollback_ref names the concrete rollback ref for the run."],
-        "adoption_decision": {
-            "status": "adopted",
-            "rationale": "Only report metadata changed.",
-            "decided_at": "2026-06-15T16:26:00Z",
-        },
-        "uncertainty": [],
-    }
+    report = completed_validation_report(
+        rollback_ref="refs/blackhole-agent/rollback/20260615T162146Z/20260615T162600Z",
+        decided_at="2026-06-15T16:26:00Z",
+    )
+    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
+        "Ambiguous outcomes cannot be mistaken for completed evidence."
+    )
+    report["outcomes"][0]["result"] = "investigated"
 
     status = validation_report_completion_status(report)
 
@@ -3822,66 +3727,17 @@ def test_validation_report_completion_status_requires_explicit_passing_outcome()
 
 
 def test_validation_report_completion_status_requires_matching_provenance_rollback_ref() -> None:
-    report = {
-        "required_fields": [
-            "evidence_urls",
-            "pre_adoption_risk_review",
-            "local_commands",
-            "startup_health_checks",
-            "outcomes",
-            "rollback_ref",
-            "provenance",
-            "skipped_capabilities",
-            "runtime_capability_changes",
-            "completion_requirements",
-            "completion_status",
-            "adoption_decision",
-            "uncertainty",
-        ],
-        "evidence_urls": ["https://github.com/samarailly51-pixel/opencode-harness"],
-        "pre_adoption_risk_review": {
-            "hypothesis": "Harness evidence supports stricter validation reporting.",
-            "expected_local_benefit": "Replay metadata must point at the concrete rollback anchor.",
-            "decision": "accept validation-only improvement",
-        },
-        "local_commands": [
-            {
-                "command": "uv run pytest tests/test_github_growth.py -q",
-                "purpose": "verify report contract",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "startup_health_checks": [
-            {
-                "command": "uv run python -c \"import blackhole_agent.github_growth\"",
-                "purpose": "prove imports",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "outcomes": [
-            {
-                "check": "validation report completion gate",
-                "result": "passed",
-                "evidence_artifact": "artifacts/self-evolution/run-notes.md",
-            }
-        ],
-        "rollback_ref": "refs/blackhole-agent/rollback/20260615T163717Z/20260615T163900Z",
-        "provenance": {
-            "evidence_urls": ["https://github.com/samarailly51-pixel/opencode-harness"],
-            "rollback_ref": "recorded in latest-rollback-point.json when codex mode prepares the branch",
-        },
-        "skipped_capabilities": ["remote execution"],
-        "runtime_capability_changes": [],
-        "completion_requirements": ["provenance.rollback_ref matches rollback_ref."],
-        "adoption_decision": {
-            "status": "adopted",
-            "rationale": "Only report metadata changed.",
-            "decided_at": "2026-06-15T16:39:00Z",
-        },
-        "uncertainty": [],
-    }
+    report = completed_validation_report(
+        rollback_ref="refs/blackhole-agent/rollback/20260615T163717Z/20260615T163900Z",
+        decided_at="2026-06-15T16:39:00Z",
+    )
+    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
+        "Replay metadata must point at the concrete rollback anchor."
+    )
+    report["provenance"]["rollback_ref"] = (
+        "recorded in latest-rollback-point.json when codex mode prepares the branch"
+    )
+    report["completion_requirements"] = ["provenance.rollback_ref matches rollback_ref."]
 
     status = validation_report_completion_status(report)
 
@@ -3893,69 +3749,19 @@ def test_validation_report_completion_status_requires_matching_provenance_rollba
 
 
 def test_validation_report_completion_status_requires_matching_provenance_evidence_urls() -> None:
-    report = {
-        "required_fields": [
-            "evidence_urls",
-            "pre_adoption_risk_review",
-            "local_commands",
-            "startup_health_checks",
-            "outcomes",
-            "rollback_ref",
-            "provenance",
-            "skipped_capabilities",
-            "runtime_capability_changes",
-            "completion_requirements",
-            "completion_status",
-            "adoption_decision",
-            "uncertainty",
-        ],
-        "evidence_urls": [
-            "https://github.com/omnigent-ai/omnigent/issues/241",
-            "https://github.com/samarailly51-pixel/opencode-harness",
-        ],
-        "pre_adoption_risk_review": {
-            "hypothesis": "Harness evidence supports replayable validation reporting.",
-            "expected_local_benefit": "Completed reports can be replayed from provenance metadata.",
-            "decision": "accept validation-only improvement",
-        },
-        "local_commands": [
-            {
-                "command": "uv run pytest tests/test_github_growth.py -q",
-                "purpose": "verify report contract",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "startup_health_checks": [
-            {
-                "command": "uv run python -c \"import blackhole_agent.github_growth\"",
-                "purpose": "prove imports",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "outcomes": [
-            {
-                "check": "validation report provenance evidence gate",
-                "result": "passed",
-                "evidence_artifact": "artifacts/self-evolution/run-notes.md",
-            }
-        ],
-        "rollback_ref": "refs/blackhole-agent/rollback/20260616T034147Z/d93f771ac5c3",
-        "provenance": {
-            "evidence_urls": ["https://github.com/samarailly51-pixel/opencode-harness"],
-            "rollback_ref": "refs/blackhole-agent/rollback/20260616T034147Z/d93f771ac5c3",
-        },
-        "skipped_capabilities": ["new agent harnesses", "remote execution"],
-        "runtime_capability_changes": [],
-        "completion_requirements": ["provenance.evidence_urls matches evidence_urls."],
-        "adoption_decision": {
-            "status": "adopted",
-            "rationale": "Only report metadata changed.",
-            "decided_at": "2026-06-16T03:41:47Z",
-        },
-        "uncertainty": ["External harness behavior was reviewed as evidence only."],
-    }
+    report = completed_validation_report(
+        rollback_ref="refs/blackhole-agent/rollback/20260616T034147Z/d93f771ac5c3",
+        decided_at="2026-06-16T03:41:47Z",
+    )
+    report["evidence_urls"].insert(0, "https://github.com/omnigent-ai/omnigent/issues/241")
+    report["pre_adoption_risk_review"]["hypothesis"] = "Harness evidence supports replayable validation reporting."
+    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
+        "Completed reports can be replayed from provenance metadata."
+    )
+    report["outcomes"][0]["check"] = "validation report provenance evidence gate"
+    report["skipped_capabilities"] = ["new agent harnesses", "remote execution"]
+    report["completion_requirements"] = ["provenance.evidence_urls matches evidence_urls."]
+    report["uncertainty"] = ["External harness behavior was reviewed as evidence only."]
 
     status = validation_report_completion_status(report)
 
@@ -3967,66 +3773,25 @@ def test_validation_report_completion_status_requires_matching_provenance_eviden
 
 
 def test_validation_report_completion_status_classifies_rejected_review_evidence() -> None:
-    report = {
-        "required_fields": [
-            "evidence_urls",
-            "pre_adoption_risk_review",
-            "local_commands",
-            "startup_health_checks",
-            "outcomes",
-            "rollback_ref",
-            "provenance",
-            "skipped_capabilities",
-            "runtime_capability_changes",
-            "completion_requirements",
-            "completion_status",
-            "adoption_decision",
-            "uncertainty",
-        ],
-        "evidence_urls": ["https://github.com/visa/visa-vulnerability-agentic-harness"],
-        "pre_adoption_risk_review": {
-            "hypothesis": "Security harness evidence is useful only as review metadata here.",
-            "expected_local_benefit": "Unsafe adoption can be recorded without enabling scanner behavior.",
-            "decision": "reject direct behavior adoption",
-        },
-        "local_commands": [
-            {
-                "command": "uv run pytest tests/test_github_growth.py -q",
-                "purpose": "verify report contract",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "startup_health_checks": [
-            {
-                "command": "uv run python -c \"import blackhole_agent.github_growth\"",
-                "purpose": "prove imports",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "outcomes": [
-            {
-                "check": "security harness lesson recorded as rejected local adoption",
-                "result": "reviewed",
-                "evidence_artifact": "artifacts/self-evolution/run-notes.md",
-            }
-        ],
-        "rollback_ref": "refs/blackhole-agent/rollback/20260616T030148Z/64a05c39cf2e",
-        "provenance": {
-            "evidence_urls": ["https://github.com/visa/visa-vulnerability-agentic-harness"],
-            "rollback_ref": "refs/blackhole-agent/rollback/20260616T030148Z/64a05c39cf2e",
-        },
-        "skipped_capabilities": ["remote execution", "security scanning"],
-        "runtime_capability_changes": [],
-        "completion_requirements": ["runtime_capability_changes stays empty."],
-        "adoption_decision": {
-            "status": "rejected",
-            "rationale": "The lesson is restricted to validation metadata.",
-            "decided_at": "2026-06-16T03:01:48Z",
-        },
-        "uncertainty": ["External findings remain human-reviewed triage candidates."],
-    }
+    report = completed_validation_report(
+        evidence_url="https://github.com/visa/visa-vulnerability-agentic-harness",
+        rollback_ref="refs/blackhole-agent/rollback/20260616T030148Z/64a05c39cf2e",
+        decided_at="2026-06-16T03:01:48Z",
+    )
+    report["pre_adoption_risk_review"]["hypothesis"] = (
+        "Security harness evidence is useful only as review metadata here."
+    )
+    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
+        "Unsafe adoption can be recorded without enabling scanner behavior."
+    )
+    report["pre_adoption_risk_review"]["decision"] = "reject direct behavior adoption"
+    report["outcomes"][0]["check"] = "security harness lesson recorded as rejected local adoption"
+    report["outcomes"][0]["result"] = "reviewed"
+    report["skipped_capabilities"] = ["remote execution", "security scanning"]
+    report["completion_requirements"] = ["runtime_capability_changes stays empty."]
+    report["adoption_decision"]["status"] = "rejected"
+    report["adoption_decision"]["rationale"] = "The lesson is restricted to validation metadata."
+    report["uncertainty"] = ["External findings remain human-reviewed triage candidates."]
 
     status = validation_report_completion_status(report)
 
@@ -4040,66 +3805,21 @@ def test_validation_report_completion_status_classifies_rejected_review_evidence
 
 
 def test_validation_report_completion_status_rejects_conflicting_decisions() -> None:
-    report = {
-        "required_fields": [
-            "evidence_urls",
-            "pre_adoption_risk_review",
-            "local_commands",
-            "startup_health_checks",
-            "outcomes",
-            "rollback_ref",
-            "provenance",
-            "skipped_capabilities",
-            "runtime_capability_changes",
-            "completion_requirements",
-            "completion_status",
-            "adoption_decision",
-            "uncertainty",
-        ],
-        "evidence_urls": ["https://github.com/omnigent-ai/omnigent"],
-        "pre_adoption_risk_review": {
-            "hypothesis": "Harness evidence supports stricter validation reporting.",
-            "expected_local_benefit": "Contradictory decisions cannot be mistaken for completed evidence.",
-            "decision": "defer behavior adoption until controller validation is explicit",
-        },
-        "local_commands": [
-            {
-                "command": "uv run pytest tests/test_github_growth.py -q",
-                "purpose": "verify report contract",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "startup_health_checks": [
-            {
-                "command": "uv run python -c \"import blackhole_agent.github_growth\"",
-                "purpose": "prove imports",
-                "cwd": "C:/repo",
-                "exit_code": 0,
-            }
-        ],
-        "outcomes": [
-            {
-                "check": "validation report decision consistency",
-                "result": "passed",
-                "evidence_artifact": "artifacts/self-evolution/run-notes.md",
-            }
-        ],
-        "rollback_ref": "refs/blackhole-agent/rollback/20260616T032148Z/8bb216ec66cf",
-        "provenance": {
-            "evidence_urls": ["https://github.com/omnigent-ai/omnigent"],
-            "rollback_ref": "refs/blackhole-agent/rollback/20260616T032148Z/8bb216ec66cf",
-        },
-        "skipped_capabilities": ["model selection", "remote execution"],
-        "runtime_capability_changes": [],
-        "completion_requirements": ["pre_adoption_risk_review.decision aligns with adoption_decision.status."],
-        "adoption_decision": {
-            "status": "adopted",
-            "rationale": "Only report metadata changed.",
-            "decided_at": "2026-06-16T03:21:48Z",
-        },
-        "uncertainty": ["External harness capabilities remain review evidence only."],
-    }
+    report = completed_validation_report(
+        evidence_url="https://github.com/omnigent-ai/omnigent",
+        rollback_ref="refs/blackhole-agent/rollback/20260616T032148Z/8bb216ec66cf",
+        decided_at="2026-06-16T03:21:48Z",
+    )
+    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
+        "Contradictory decisions cannot be mistaken for completed evidence."
+    )
+    report["pre_adoption_risk_review"]["decision"] = (
+        "defer behavior adoption until controller validation is explicit"
+    )
+    report["outcomes"][0]["check"] = "validation report decision consistency"
+    report["skipped_capabilities"] = ["model selection", "remote execution"]
+    report["completion_requirements"] = ["pre_adoption_risk_review.decision aligns with adoption_decision.status."]
+    report["uncertainty"] = ["External harness capabilities remain review evidence only."]
 
     status = validation_report_completion_status(report)
 

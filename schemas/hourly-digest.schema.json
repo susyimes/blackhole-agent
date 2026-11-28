@@ -22,7 +22,7 @@
       "properties": {
         "kind": {
           "type": "string",
-          "enum": ["github_trending_repositories", "github_cached_watchlist"]
+          "enum": ["github_trending_repositories", "github_cached_watchlist", "github_deferred_search"]
         },
         "discovered_at": { "type": "string", "format": "date-time" },
         "search_error": { "type": "string" },

@@ -48,6 +48,8 @@ Trend discovery uses GitHub repository search with bounded query parameters:
 
 The digest records star counts, first-seen status, and changes since the previous live search. A complete search also saves its repository names and discovery time in the intake state file. During a temporary search outage or rate limit, the next poll can use that list for up to the configured search window, with matching search settings, API endpoint, and request credentials. The digest marks the list as cached, dates it, and reports only newly fetched events as items. A successful empty search clears the list.
 
+Polls sharing a cursor and API base keep quota deadlines in a sibling file. A response with zero remaining requests pauses its resource until reset. A quota denial with `Retry-After` pauses both search and event reads. The poll saves the deadline as soon as it receives the headers, including on a later page of a feed. After reset it rereads any unfinished feed from its last completed poll. During a search pause it can still read explicitly configured repositories or a matching watchlist when event quota is available. [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit)
+
 Each poll stages its dated and latest JSON and Markdown digests, cursor, and learning memory beside their destinations. If the writer exits during publication, the next poll sharing that cursor finishes the prepared batch at its original paths before contacting GitHub. Interrupted staging leaves the previous batch in place. Polls with the same timestamp receive distinct archive names and digest IDs. Each file replacement is atomic. Readers that need all six files to agree can read them under the intake cursor lock after recovery.
 
 Initial event types:
@@ -324,7 +326,7 @@ Store only references to runtime capabilities in repo state, never credential va
 ## Failure Handling
 
 - Empty update: write a small no-op digest or heartbeat.
-- API rate limit: preserve cursor and retry later.
+- If a quota denial interrupts an interval poll, the next attempt waits for both the polling interval and the retry deadline.
 - Partial failure: persist the successful normalized events and mark digest incomplete.
 - Verification failure: do not publish; include failure evidence.
 - Post-merge health failure: reset the target branch to the pre-merge HEAD and record rollback status.

@@ -13,10 +13,11 @@ import re
 import shlex
 import subprocess
 import time
+from copy import copy
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlsplit
 
 import requests
@@ -25,6 +26,7 @@ from rich.console import Console
 
 from blackhole_agent.experience_fuel import harvest_experience, merge_experience_into_proposals
 from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, file_guard, json_text
+from blackhole_agent.github_quota import GitHubQuota
 from blackhole_agent.intake_publication import next_digest_archive, publish_intake_batch, recover_intake_batch
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel
@@ -644,6 +646,13 @@ class GitHubUnavailable(RuntimeError):
         self.request = request
 
 
+class GitHubRateLimited(GitHubUnavailable):
+    def __init__(self, message: str, request: requests.PreparedRequest | None, retry_at: float) -> None:
+        self.retry_at = retry_at
+        until = datetime.fromtimestamp(retry_at, timezone.utc).isoformat()
+        super().__init__(f"{message}. Retry at {until}.", request)
+
+
 class GitHubEventsClient:
     """Small GitHub REST client for repository trend search and event feeds."""
 
@@ -658,6 +667,7 @@ class GitHubEventsClient:
         self._session = session or requests.Session()
         self._api_base_url = api_base_url.rstrip("/")
         self._timeout = timeout
+        self._quota = GitHubQuota()
         self._headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "blackhole-agent-github-growth",
@@ -665,6 +675,16 @@ class GitHubEventsClient:
         }
         if token:
             self._headers["Authorization"] = f"Bearer {token}"
+
+    def _for_intake(self, cursor: Path, memory: Path, output: Path) -> "GitHubEventsClient":
+        """Bind quota storage for one poll under its cursor lock."""
+        scope = stable_hash({"cursor": os.path.normcase(cursor.name), "endpoint": self._api_base_url})
+        path = cursor.parent / f".github-quota-{scope[:24]}.json"
+        if any(destination.resolve().is_relative_to(path.resolve()) for destination in (memory, output)):
+            raise ValueError(f"Intake output overlaps the GitHub quota file at {path}")
+        client = copy(self)
+        client._quota = GitHubQuota(path)
+        return client
 
     def _search_scope(self, request: requests.PreparedRequest | None, config: GitHubTrendConfig, query: str) -> str:
         if request is None or not request.url or getattr(self._session, "cert", None):
@@ -680,18 +700,29 @@ class GitHubEventsClient:
             "headers": {k.lower(): str(v) for k, v in request.headers.items()},
         })
 
-    def _get_json(self, url: str, params: dict[str, Any] | None, failure: str) -> tuple[requests.Response, Any]:
+    def _get_json(
+        self, url: str, params: dict[str, Any] | None, failure: str, *, resource: str,
+    ) -> tuple[requests.Response, Any]:
+        retry_at = self._quota.retry_at(resource)
+        if retry_at > datetime.now(timezone.utc).timestamp():
+            # Watchlist fallback must check the same authenticated request scope, even on a skipped GET.
+            request = None
+            if resource == "search" and (prepare := getattr(self._session, "prepare_request", None)):
+                request = prepare(requests.Request("GET", url, headers=self._headers, params=params))
+            raise GitHubRateLimited(f"{failure}: deferred", request, retry_at)
         response = self._session.get(url, headers=self._headers, params=params, timeout=self._timeout, stream=True)
         try:
             status = response.status_code
+            headers = getattr(response, "headers", {})
+            now = datetime.now(timezone.utc)
+            limited = self._quota.observe(resource, status, headers, now)
             if status >= 400:
-                headers = getattr(response, "headers", {})
-                rate_limited = status == 403 and (
-                    "Retry-After" in headers or headers.get("X-RateLimit-Remaining") == "0"
-                )
                 message = f"{failure}: HTTP {status}"
-                if rate_limited or status in {408, 429} or 500 <= status < 600:
-                    raise GitHubUnavailable(message, getattr(response, "request", None))
+                request = getattr(response, "request", None)
+                if limited:
+                    raise GitHubRateLimited(message, request, max(self._quota.retry_at(resource), now.timestamp()))
+                if status == 408 or 500 <= status < 600:
+                    raise GitHubUnavailable(message, request)
                 raise RuntimeError(message)
             return response, response.json()
         except _TRANSPORT_ERRORS as error:
@@ -711,7 +742,7 @@ class GitHubEventsClient:
         params: dict[str, int] | None = {"per_page": per_page}
         events: list[dict[str, Any]] = []
         while url:
-            response, payload = self._get_json(url, params, f"GitHub events request failed for {repo}")
+            response, payload = self._get_json(url, params, f"GitHub events request failed for {repo}", resource="core")
             if not isinstance(payload, list):
                 raise RuntimeError(f"GitHub events request failed for {repo}: expected a JSON list")
             events.extend(payload)
@@ -740,7 +771,7 @@ class GitHubEventsClient:
         response, payload = self._get_json(
             f"{self._api_base_url}/search/repositories",
             {"q": query, "sort": config.sort, "order": config.order, "per_page": config.limit},
-            "GitHub trend search failed",
+            "GitHub trend search failed", resource="search",
         )
         if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
             raise RuntimeError("GitHub trend search failed: expected a JSON object with an items list")
@@ -810,7 +841,7 @@ def update_memory_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, l
     generated_at = str(digest.get("generated_at") or "")
     source = digest.get("source") or {}
     failed = set()
-    if source.get("kind") == "github_cached_watchlist":
+    if source.get("kind") in {"github_cached_watchlist", "github_deferred_search"}:
         failed = {row["repo"] for row in source.get("event_fetch_errors", [])}
     for repo in digest.get("repositories", []):
         if repo not in failed:
@@ -2769,8 +2800,12 @@ def stable_push_message_hash(text: str) -> str:
     return hashlib.sha256(" ".join(text.split()).encode("utf-8")).hexdigest()[:16]
 
 
-def _watchlist_notice(source: dict[str, Any]) -> str:
-    return f"GitHub search unavailable ({source['search_error']}). Using the list discovered at {source['discovered_at']}."
+def _search_notice(source: dict[str, Any]) -> str:
+    if source.get("kind") == "github_cached_watchlist":
+        return f"GitHub search unavailable ({source['search_error']}). Using the list discovered at {source['discovered_at']}."
+    if source.get("kind") == "github_deferred_search":
+        return f"{source['search_error']} Polling the explicitly configured repositories."
+    return ""
 
 
 def render_markdown_digest(digest: dict[str, Any]) -> str:
@@ -2792,8 +2827,8 @@ def render_markdown_digest(digest: dict[str, Any]) -> str:
                 f"- Sort: `{source.get('sort', '')} {source.get('order', '')}`",
             ]
         )
-        if source.get("kind") == "github_cached_watchlist":
-            lines.append(f"- {_watchlist_notice(source)}")
+        if notice := _search_notice(source):
+            lines.append(f"- {notice}")
         else:
             lines.extend([f"- Total matches: {source.get('total_count', 0)}",
                           f"- Incomplete results: {source.get('incomplete_results', False)}"])
@@ -3614,6 +3649,8 @@ def run_intake_once(
     state_file.parent.mkdir(parents=True, exist_ok=True)
     with file_guard(state_file):
         recover_intake_batch(state_file)
+        if getattr(type(github), "_for_intake", None) is not None:
+            github = github._for_intake(state_file, memory_file, output_dir)
         state = load_state(state_file)
         memory = load_memory(memory_file)
         poll_started_at = datetime.now(timezone.utc)
@@ -3621,8 +3658,18 @@ def run_intake_once(
         trend_events: list[GitHubEvent] = []
         trend_source: dict[str, Any] | None = None
         if trend_config is not None:
-            names, trend_events, trend_source = discover_event_sources(github, trend_config, state, poll_started_at)
-            normalized_repos.extend(names)
+            try:
+                names, trend_events, trend_source = discover_event_sources(github, trend_config, state, poll_started_at)
+            except GitHubRateLimited as error:
+                if not normalized_repos:
+                    raise
+                trend_source = {
+                    "kind": "github_deferred_search", "search_error": str(error), "repositories": [],
+                    "query": build_trending_repository_query(trend_config, now=poll_started_at),
+                    "sort": trend_config.sort, "order": trend_config.order,
+                }
+            else:
+                normalized_repos.extend(names)
             trend_source["event_fetch_errors"] = []
         normalized_repos = list(dict.fromkeys(normalized_repos))
 
@@ -3751,6 +3798,23 @@ def _repo_url(repo: str) -> str:
     return f"https://github.com/{repo}"
 
 
+def _scheduled_intakes(interval_seconds: int, **options: Any) -> Iterator[DigestWriteResult]:
+    while True:
+        delay = interval_seconds
+        try:
+            result = run_intake_once(**options)
+        except GitHubRateLimited as error:
+            if not interval_seconds:
+                raise
+            console.print(str(error))
+            delay = max(delay, error.retry_at - datetime.now(timezone.utc).timestamp())
+        else:
+            yield result
+        if not interval_seconds:
+            return
+        time.sleep(delay)
+
+
 # fmt: off
 @app.command(help=_HELP_TEXT)
 def main(
@@ -3820,29 +3884,16 @@ def main(
             include_forks=include_forks,
         )
 
-    while True:
-        result = run_intake_once(
-            repos=repo_list,
-            output_dir=output_dir,
-            state_path=state_path,
-            memory_path=memory_path,
-            token=token,
-            topics=topic_list,
-            lookback_hours=lookback_hours,
-            max_events_per_repo=max_events_per_repo,
-            trend_config=trend_config,
-            repo_path=repo_path.resolve(),
-            self_model_path=self_model_path,
-            proposal_mode=proposal_mode,
-            proposal_model=proposal_model or model,
-            proposal_profile=profile,
-            kernel=kernel,
-            proposal_timeout_seconds=proposal_timeout_seconds,
-            ignore_user_config=ignore_user_config,
-        )
+    for result in _scheduled_intakes(
+        interval_seconds, repos=repo_list, output_dir=output_dir, state_path=state_path, memory_path=memory_path,
+        token=token, topics=topic_list, lookback_hours=lookback_hours, max_events_per_repo=max_events_per_repo,
+        trend_config=trend_config, repo_path=repo_path.resolve(), self_model_path=self_model_path,
+        proposal_mode=proposal_mode, proposal_model=proposal_model or model, proposal_profile=profile,
+        kernel=kernel, proposal_timeout_seconds=proposal_timeout_seconds, ignore_user_config=ignore_user_config,
+    ):
         source = result.digest.get("source") or {}
-        if source.get("kind") == "github_cached_watchlist":
-            console.print(_watchlist_notice(source))
+        if notice := _search_notice(source):
+            console.print(notice)
         elif source:
             console.print(
                 f"Trend search tracked {len(source.get('repositories') or [])} repo(s) "
@@ -3914,9 +3965,6 @@ def main(
                         f"{kernel.title()} kernel exited with {run_result.returncode}; last message: "
                         f"[bold green]{run_result.last_message_path}[/bold green]"
                     )
-        if interval_seconds <= 0:
-            break
-        time.sleep(interval_seconds)
 
 
 if __name__ == "__main__":
