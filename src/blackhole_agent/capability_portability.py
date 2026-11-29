@@ -1,36 +1,14 @@
-"""Portability proof: the goal stack must work on a pristine checkout.
+"""Run the goal stack on independent copies of one committed Git snapshot.
 
-Every plane in this repository proves itself in *this* checkout. That leaves
-a quiet assumption untested: the goal-directed stack (application plane,
-watchdog, oracles, fixtures, ledger) works anywhere, not just here — no
-hidden dependency on this worktree's absolute paths, accumulated artifacts,
-or environment. This module proves it directly:
-
-- ``checkout_pristine_source`` materializes a pristine checkout of the
-  tracked source (``git archive HEAD`` — src, tests, capabilities,
-  schemas, pyproject) into a temp directory; nothing from this worktree's
-  filesystem leaks in except tracked content;
-- the goal watchdog, the application plane, and the synthesis plane run
-  **in that checkout** (``PYTHONPATH=<checkout>/src``), so imports, the
-  ledger, fixtures, persisted synthesized steps, and report artifacts all
-  resolve against the pristine tree;
-- determinism is proven *across checkouts*: two independent pristine
-  checkouts must produce identical watchdog, application, and synthesis
-  digests — the full synthesize-plan cycle reproduces from tracked content
-  alone;
-- falsification: a pristine checkout whose ledger stamps
-  ``domain.tool-routing`` red must flag ``routed-triage-record`` as drift —
-  portability failures are reported, never rounded up;
-- a digest-sealed report under ``artifacts/capability-portability/`` whose
-  verification recomputes the grade and digest chain from the recorded
-  checkout summaries.
+Two copies exercise the watchdog, application and synthesis modules to check
+determinism. A third copy has its routing capability marked red to exercise
+drift detection. The portable report can be regraded from the recorded results.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
 import os
 import shutil
@@ -38,16 +16,15 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from pathlib import Path, PurePosixPath, PureWindowsPath
-
-from blackhole_agent.durable_state import durable_read_path
-from typing import Any, Mapping, Sequence
+from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO, Mapping, Sequence
 
 from blackhole_agent.capability_compounder import (
     atomic_write_json,
     legacy_pipeline_was_used,
     utc_now_iso,
 )
+from blackhole_agent.durable_state import durable_read_path
 
 SCHEMA_VERSION = 1
 
@@ -83,7 +60,6 @@ def _safe_member_parts(name: str) -> tuple[str, ...] | None:
     if (
         not parts
         or path.is_absolute()
-        or PureWindowsPath(name).drive
         or "\\" in name
         or any(part == ".." or ":" in part for part in parts)
     ):
@@ -91,22 +67,17 @@ def _safe_member_parts(name: str) -> tuple[str, ...] | None:
     return parts
 
 
-def _extract_archive(data: bytes, dest: Path) -> None:
-    """Extract a git-archive tarball without depending on the host tar.
-
-    bsdtar on Windows refuses valid UTF-8 pathnames (e.g. the absorbed
-    django tree's ⊗.txt fixture), and deep vendored trees (absorbed
-    ``.forage-deps``) exceed MAX_PATH when ``dest`` sits in a deep
-    temporary directory — so members are written through the stdlib with
-    the extended-length path prefix on Windows.
-    """
-
+def _extract_archive(stream: BinaryIO, dest: Path) -> int:
+    """Stream Git's tar output with Unicode and long path support on Windows."""
     root = _native_path(dest)
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
         raise FileExistsError("pristine checkout destination must be empty")
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as bundle:
-        for member in bundle:
+    file_count = 0
+    with tarfile.open(fileobj=stream, mode="r|") as bundle:
+        while member := bundle.next():
+            # Forward-only readers on older Python versions still cache member headers.
+            bundle.members.clear()
             parts = _safe_member_parts(member.name)
             if parts is None or member.islnk() or member.issym():
                 raise ValueError(f"unsupported archive path or link: {member.name!r}")
@@ -119,28 +90,46 @@ def _extract_archive(data: bytes, dest: Path) -> None:
             if member.isdir():
                 os.makedirs(target, exist_ok=True)
                 continue
-            os.makedirs(str(Path(target).parent), exist_ok=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
             source = bundle.extractfile(member)
             if source is None:
                 raise ValueError(f"archive member has no data: {member.name!r}")
-            with source, open(target, "wb") as out:
+            with source, target.open("xb") as out:
                 shutil.copyfileobj(source, out)
             if os.name != "nt":
                 os.chmod(target, member.mode & 0o777)
+            file_count += 1
+    return file_count
 
 
 def checkout_pristine_source(dest: Path) -> dict[str, Any]:
-    """Materialize the tracked source of HEAD into ``dest`` via git archive."""
-
-    archive = subprocess.run(
-        ["git", "archive", "HEAD", *ARCHIVE_PATHS],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        check=True,
-    )
-    dest.mkdir(parents=True, exist_ok=True)
-    _extract_archive(archive.stdout, dest)
-    file_count = sum(1 for path in _native_path(dest).rglob("*") if path.is_file())
+    """Materialize tracked HEAD and install the checkout after Git succeeds."""
+    root = _native_path(dest)
+    if root.exists() and (not root.is_dir() or any(root.iterdir())):
+        raise FileExistsError("pristine checkout destination must be empty")
+    root.parent.mkdir(parents=True, exist_ok=True)
+    command = ["git", "archive", "HEAD", *ARCHIVE_PATHS]
+    with tempfile.TemporaryDirectory(prefix=".pristine-", dir=root.parent) as work, tempfile.TemporaryFile() as errors:
+        stage = Path(work) / "tree"
+        with subprocess.Popen(command, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=errors) as archive:
+            assert archive.stdout is not None
+            try:
+                file_count = _extract_archive(archive.stdout, stage)
+                while archive.stdout.read(65536):  # Drain padding left after the end of the tar.
+                    pass
+            except tarfile.ReadError:
+                archive.stdout.close()
+                if archive.wait() == 0:
+                    raise
+            except BaseException:
+                archive.kill()
+                raise
+            if returncode := archive.wait():
+                errors.seek(0)
+                raise subprocess.CalledProcessError(returncode, command, stderr=errors.read())
+        if root.exists():
+            root.rmdir()
+        stage.rename(root)
     return {"dest": str(dest), "file_count": file_count}
 
 
@@ -229,16 +218,16 @@ def run_portability_plane() -> dict[str, Any]:
         checkout_c = base / "checkout-c"
 
         archive_a = checkout_pristine_source(checkout_a)
+        shutil.copytree(checkout_a, checkout_b)
+        shutil.copytree(checkout_a, checkout_c)
         watchdog_a = _watchdog_summary(checkout_a)
         application_a = _application_summary(checkout_a)
         synthesis_a = _synthesis_summary(checkout_a)
 
-        checkout_pristine_source(checkout_b)
         watchdog_b = _watchdog_summary(checkout_b)
         application_b = _application_summary(checkout_b)
         synthesis_b = _synthesis_summary(checkout_b)
 
-        checkout_pristine_source(checkout_c)
         _stamp_capability_red(checkout_c, "domain.tool-routing")
         watchdog_c = _watchdog_summary(checkout_c)
 

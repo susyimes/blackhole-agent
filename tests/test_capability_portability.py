@@ -29,8 +29,9 @@ def test_checkout_rejects_escaping_archive_members(tmp_path: Path, name: str) ->
         info = tarfile.TarInfo(name)
         info.size = 4
         archive.addfile(info, io.BytesIO(b"data"))
+    buffer.seek(0)
     with pytest.raises(ValueError, match="unsupported archive path"):
-        _extract_archive(buffer.getvalue(), tmp_path / "checkout")
+        _extract_archive(buffer, tmp_path / "checkout")
     assert not (tmp_path / "outside").exists()
 
 
@@ -41,12 +42,13 @@ def test_checkout_refuses_existing_content_and_archive_links(tmp_path: Path) -> 
         info.type = tarfile.SYMTYPE
         info.linkname = "../outside"
         archive.addfile(info)
+    buffer.seek(0)
     with pytest.raises(ValueError, match="unsupported archive path or link"):
-        _extract_archive(buffer.getvalue(), tmp_path / "checkout")
+        _extract_archive(buffer, tmp_path / "checkout")
     marker = tmp_path / "checkout" / "keep.txt"
     marker.write_text("keep", encoding="utf-8")
     with pytest.raises(FileExistsError, match="must be empty"):
-        _extract_archive(buffer.getvalue(), marker.parent)
+        _extract_archive(buffer, marker.parent)
     assert marker.read_text(encoding="utf-8") == "keep"
 
 
@@ -58,7 +60,8 @@ def test_checkout_preserves_executable_files(tmp_path: Path) -> None:
         info.mode = 0o755
         info.size = 7
         archive.addfile(info, io.BytesIO(b"exit 0\n"))
-    _extract_archive(buffer.getvalue(), tmp_path / "checkout")
+    buffer.seek(0)
+    _extract_archive(buffer, tmp_path / "checkout")
     assert (tmp_path / "checkout" / "run.sh").stat().st_mode & 0o777 == 0o755
 
 
