@@ -11,7 +11,6 @@ they are. This module never resets, force-pushes, or deletes a worktree.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import subprocess
@@ -355,12 +354,6 @@ def reimport_published_storage_budget(
     return storage_budget
 
 
-# The 2026-11-01 22:39 receipt still has no worktree_reclaim key. Publication
-# reloads the storage gate only from inside create_mission, and the live loop
-# still calls the create_mission object captured when the process imported
-# this checkout. A later edit of that function never runs.
-CREATOR_SOURCE_DIGEST = "_creator_source_digest"
-
 _PUBLISHED_CREATOR_SCRIPT = """
 import json
 import sys
@@ -399,48 +392,6 @@ result_path.write_text(str(state), encoding="utf-8")
 """
 
 
-def checkout_unbound_path(repo_path: Path) -> Path:
-    """Path of the checkout's mission creator, relative to the controller repo."""
-
-    return Path(repo_path) / "src" / "blackhole_agent" / "unbound.py"
-
-
-def file_sha256(path: Path) -> str:
-    """Hash one file. A missing or unreadable file is an empty digest."""
-
-    try:
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(65536), b""):
-                digest.update(chunk)
-    except OSError:
-        return ""
-    return digest.hexdigest()
-
-
-def bind_creator_source(fn: Callable[..., Any], path: Path | None = None) -> Callable[..., Any]:
-    """Remember the checkout file this creator was imported from.
-
-    The digest is the file bytes at bind time. A later fast-forward changes
-    those bytes, which is how the loop notices the captured function is stale.
-    """
-
-    source = Path(path) if path is not None else Path(getattr(fn.__code__, "co_filename", "") or "")
-    digest = file_sha256(source) if str(source) else ""
-    setattr(fn, CREATOR_SOURCE_DIGEST, digest)
-    return fn
-
-
-def published_creator_is_stale(repo_path: Path, captured: Callable[..., Any]) -> bool:
-    """True when the checkout's unbound.py no longer matches the captured creator."""
-
-    bound = str(getattr(captured, CREATOR_SOURCE_DIGEST, "") or "")
-    if not bound:
-        return False
-    current = file_sha256(checkout_unbound_path(repo_path))
-    return bool(current) and current != bound
-
-
 def _json_ready(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
@@ -454,6 +405,7 @@ def _spawn_published_creator(repo_path: Path, call: Mapping[str, Any]) -> Path:
     loads the published creator and the published storage gate together.
     """
 
+    repo_path = repo_path.resolve()
     payload = {
         "repo_path": str(call.get("repo_path") or repo_path),
         "goal": call.get("goal") or "",
@@ -477,8 +429,10 @@ def _spawn_published_creator(repo_path: Path, call: Mapping[str, Any]) -> Path:
         payload_path = directory / "payload.json"
         result_path = directory / "result.txt"
         payload_path.write_text(json.dumps(payload), encoding="utf-8")
+        # A fast-forward can replace a module with same-size source in the same timestamp tick.
         completed = subprocess.run(
-            [sys.executable, "-I", "-c", _PUBLISHED_CREATOR_SCRIPT, str(repo_path), str(payload_path), str(result_path)],
+            [sys.executable, "-I", "-B", "-X", f"pycache_prefix={directory / 'cache'}", "-c",
+             _PUBLISHED_CREATOR_SCRIPT, str(repo_path), str(payload_path), str(result_path)],
             cwd=repo_path,
             capture_output=True,
             text=True,
@@ -503,13 +457,7 @@ def invoke_published_mission_creator(
     *,
     reload_default: bool = False,
 ) -> Any:
-    """Call the published creator when the captured one predates the checkout file.
-
-    Injected creators, custom command runners, and an unchanged file stay on
-    the captured callable. The default loop creator is replaced only when
-    ``src/blackhole_agent/unbound.py`` changed after it was imported.
-    """
-
+    """Load the current controller and its imports for each default creation."""
     runner = call.get("command_runner", subprocess.run)
     resolver = call.get("kernel_resolver")
     custom_resolver = resolver is not None and getattr(resolver, "__name__", "") != "resolve_unbound_kernel"
@@ -517,7 +465,7 @@ def invoke_published_mission_creator(
         not reload_default
         or runner is not subprocess.run
         or custom_resolver
-        or not published_creator_is_stale(repo_path, captured)
+        or not (repo_path / "src" / "blackhole_agent" / "unbound.py").is_file()
     ):
         return captured(**dict(call))
     return _spawn_published_creator(repo_path, call)

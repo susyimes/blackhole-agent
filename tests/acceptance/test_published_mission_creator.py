@@ -1,169 +1,102 @@
-"""Outcome probe: mission creation uses the creator now on disk.
-
-The 2026-11-01 22:39 storage receipt has no worktree_reclaim key. The loop
-process imported create_mission at startup, and the reimport that writes that
-key lives inside the published function, so it never ran.
-
-This probe captures a startup creator whose source digest does not match the
-checkout file. The checkout file's creator writes a receipt that contains
-worktree_reclaim. A matching digest keeps the startup creator, and that
-receipt omits the key. A custom command runner also keeps the startup creator.
-Both outcomes exit 0.
-"""
-
-from __future__ import annotations
+"""Observe mission admission before and after a helper-only controller release."""
 
 import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
-
-def _startup_creator(receipt_path: Path, state_path: Path):
-    def create_mission(**_kwargs):
-        receipt_path.write_text(json.dumps({"creator": "startup"}), encoding="utf-8")
-        state_path.write_text("startup", encoding="utf-8")
-        return state_path
-
-    return create_mission
+PROBE = Path(__file__).resolve()
+HELPER = Path("src/blackhole_agent/kernel_resume.py")
+GOALS = ["Scan the north queue", "Scan the south queue"]
+CONTRACTS = ["North queue is empty", "South queue is empty"]
 
 
-def _write_published(repo: Path, receipt_path: Path, state_path: Path) -> None:
-    package = repo / "src" / "blackhole_agent"
-    package.mkdir(parents=True, exist_ok=True)
-    (package / "__init__.py").write_text("", encoding="utf-8")
-    receipt = json.dumps(str(receipt_path))
-    state = json.dumps(str(state_path))
-    (package / "unbound.py").write_text(
-        "import json\n"
-        "from pathlib import Path\n"
-        "\n"
-        "def create_mission(**_kwargs):\n"
-        f"    receipt = Path({receipt})\n"
-        f"    state = Path({state})\n"
-        "    receipt.parent.mkdir(parents=True, exist_ok=True)\n"
-        "    state.parent.mkdir(parents=True, exist_ok=True)\n"
-        "    receipt.write_text(json.dumps({\n"
-        "        'creator': 'published',\n"
-        "        'worktree_reclaim': {'ok': True, 'keep_recent': 1},\n"
-        "    }), encoding='utf-8')\n"
-        "    state.write_text('published', encoding='utf-8')\n"
-        "    return state\n",
-        encoding="utf-8",
-    )
+def git(repo, *args):
+    return subprocess.check_output(["git", *args], cwd=repo, text=True, stderr=subprocess.STDOUT).strip()
 
 
-def _read_receipt(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+def create_release(repo, source):
+    shutil.copytree(source, repo / "src" / "blackhole_agent", ignore=shutil.ignore_patterns("__pycache__"))
+    git(repo, "init", "-qb", "main")
+    for key, value in (("user.name", "Acceptance Probe"), ("user.email", "probe@example.invalid"),
+                       ("core.autocrlf", "false")):
+        git(repo, "config", key, value)
+    (repo / ".gitignore").write_text(".blackhole-agent/\n__pycache__/\n", encoding="utf-8")
+    helper = repo / HELPER
+    original = helper.read_bytes()
+    for index, branch in enumerate(("main", "release")):
+        if index:
+            git(repo, "switch", "-qc", branch)
+        helper.write_bytes(original + (
+            "\ndef bind_create_fields(*args, **kwargs):\n"
+            f"    return {GOALS[index]!r}, {CONTRACTS[index]!r}, 'fixture'\n"
+        ).encode())
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", f"Update queue policy for {branch}")
+    git(repo, "switch", "-q", "main")
+    return git(repo, "diff", "--name-only", "main", "release").splitlines()
 
 
-def _exercise() -> dict:
-    from blackhole_agent.controller_adoption import (
-        CREATOR_SOURCE_DIGEST,
-        file_sha256,
-        invoke_published_mission_creator,
-    )
+def controller(repo, scratch):
+    from blackhole_agent.controller_adoption import adopt_published_controller
+    from blackhole_agent.unbound import load_mission, run_continuous_loop, save_mission
 
-    with tempfile.TemporaryDirectory(prefix="bh-creator-probe-") as tmp:
-        root = Path(tmp)
-        repo = root / "repo"
-        receipt_path = root / "receipt.json"
-        state_path = root / "state.txt"
-        _write_published(repo, receipt_path, state_path)
-        captured = _startup_creator(receipt_path, state_path)
-        setattr(captured, CREATOR_SOURCE_DIGEST, "0" * 64)
-        call = {
-            "repo_path": repo,
-            "kernel": "grok",
-            "model": None,
-            "profile": None,
-            "target_branch": "main",
-            "branch_prefix": "unbound",
-            "output_dir": Path(".blackhole-agent/unbound"),
-            "worktree_parent": None,
-            "timeout_seconds": 30,
-        }
-        published_state = invoke_published_mission_creator(
-            repo,
-            captured,
-            call,
-            reload_default=True,
-        )
-        published = _read_receipt(receipt_path)
-        published_body = state_path.read_text(encoding="utf-8")
-        current = file_sha256(repo / "src" / "blackhole_agent" / "unbound.py")
-        setattr(captured, CREATOR_SOURCE_DIGEST, current)
-        matched_state = invoke_published_mission_creator(
-            repo,
-            captured,
-            call,
-            reload_default=True,
-        )
-        matched = _read_receipt(receipt_path)
-        runner_state = invoke_published_mission_creator(
-            repo,
-            captured,
-            {**call, "command_runner": lambda *_args, **_kwargs: None},
-            reload_default=True,
-        )
-        # The matching digest was replaced by the custom-runner call, which
-        # must also stay on the startup creator. Restore the stale digest and
-        # confirm a custom runner still does not publish.
-        receipt_path.write_text("{}", encoding="utf-8")
-        setattr(captured, CREATOR_SOURCE_DIGEST, "0" * 64)
-        custom_state = invoke_published_mission_creator(
-            repo,
-            captured,
-            {**call, "command_runner": lambda *_args, **_kwargs: None},
-            reload_default=True,
-        )
-        custom = _read_receipt(receipt_path)
+    helper = repo / HELPER
+    original_times = helper.stat()
+    revisions = [git(repo, "rev-parse", branch) for branch in ("main", "release")]
+    runs = []
 
-    published_ok = (
-        published.get("creator") == "published"
-        and isinstance(published.get("worktree_reclaim"), dict)
-        and published["worktree_reclaim"].get("ok") is True
-        and published_body == "published"
-        and Path(published_state).name == state_path.name
-    )
-    matched_ok = (
-        matched.get("creator") == "startup"
-        and "worktree_reclaim" not in matched
-        and Path(matched_state) == state_path
-        and runner_state == state_path
-    )
-    custom_ok = custom.get("creator") == "startup" and "worktree_reclaim" not in custom and custom_state == state_path
-    return {
-        "passed": published_ok and matched_ok and custom_ok,
-        "published_creator": published.get("creator"),
-        "published_reclaim": published.get("worktree_reclaim"),
-        "matched_creator": matched.get("creator"),
-        "matched_reclaim_omitted": "worktree_reclaim" not in matched,
-        "custom_runner_creator": custom.get("creator"),
-    }
-
-
-def main() -> int:
-    try:
-        from blackhole_agent.controller_adoption import invoke_published_mission_creator
-    except ImportError:
-        print(
-            json.dumps(
-                {
-                    "passed": False,
-                    "observed": "the loop still calls the creator captured at startup",
-                }
-            )
-        )
+    def run_mission(path, **_):
+        mission = load_mission(path)
+        checkout = Path(mission.workspace_path)
+        runs.append({"goal": mission.goal, "done_when": mission.done_when, "stage": mission.stage,
+                     "pinned": mission.base_head == git(checkout, "rev-parse", "HEAD") == revisions[len(runs)],
+                     "creation_events": [json.loads(line)["event"]
+                                         for line in (path.parent / "events.jsonl").read_text().splitlines()]})
+        mission.status = "complete"
+        save_mission(path, mission)
         return 0
-    del invoke_published_mission_creator
-    try:
-        observed = _exercise()
-    except Exception as error:  # noqa: BLE001 - unmet outcome must exit 0
-        print(json.dumps({"passed": False, "observed": str(error)}))
-        return 0
-    print(json.dumps({"passed": bool(observed["passed"]), "observed": observed}))
-    return 0
+
+    def next_wake(*_):
+        if runs and git(repo, "rev-parse", "HEAD") == revisions[0]:
+            if not adopt_published_controller(repo, revisions[1])["adopted"]:
+                raise RuntimeError("fixture release did not fast-forward")
+            os.utime(helper, ns=(original_times.st_atime_ns, original_times.st_mtime_ns))
+            return False
+        return True
+
+    code = run_continuous_loop(repo_path=repo, worktree_parent=scratch / "worktrees", kernel="local",
+                               max_missions=2, worktree_gc=False, mission_runner=run_mission, interval_waiter=next_wake)
+    return {"runs": runs, "exit": code}
+
+
+def observe(scratch):
+    import blackhole_agent
+
+    repo = scratch / "controller"
+    changed = create_release(repo, Path(blackhole_agent.__file__).parent)
+    temp = scratch / "tmp"
+    temp.mkdir()
+    env = dict(os.environ, PYTHONPATH=str(repo / "src"), TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp), UV_OFFLINE="1")
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    process = subprocess.run([sys.executable, str(PROBE), str(repo), str(scratch)],
+                             cwd=repo, env=env, capture_output=True, timeout=45)
+    if process.returncode:
+        raise RuntimeError(process.stderr.decode(errors="replace")[-1500:])
+    return {"changed": changed, **json.loads(process.stdout.splitlines()[-1])}
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if len(sys.argv) == 3:
+        print(json.dumps(controller(*map(Path, sys.argv[1:]))))
+    else:
+        with tempfile.TemporaryDirectory(prefix="bh-admission-release-") as directory:
+            observed = observe(Path(directory).resolve())
+        expected = [{"goal": goal, "done_when": contract, "stage": "execution", "pinned": True,
+                     "creation_events": ["mission.created"]} for goal, contract in zip(GOALS, CONTRACTS)]
+        passed = observed == {"changed": [HELPER.as_posix()], "runs": expected, "exit": 0}
+        print(json.dumps({"passed": passed, "observed": observed}))

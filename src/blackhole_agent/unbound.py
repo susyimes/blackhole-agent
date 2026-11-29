@@ -1016,15 +1016,6 @@ def _prepare_mission_creation(
     return state, resolution, False
 
 
-def _bind_imported_creator() -> None:
-    from blackhole_agent.controller_adoption import bind_creator_source
-
-    bind_creator_source(create_mission)
-
-
-_bind_imported_creator()
-
-
 def repository_snapshot(
     state: UnboundMission,
     *,
