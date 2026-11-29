@@ -1433,34 +1433,28 @@ def _powershell_script(text: str) -> bool:
     return bool(_POWERSHELL_STATEMENT.search(syntax) or _POWERSHELL_COMMAND_NAME.search(syntax))
 
 
-def _agent_shell_argv(text: str) -> list[str] | None:
-    """pwsh argv that keeps a native exit code and fails a command that never started.
-
-    PowerShell 7 turns a native exit 3 into process exit 1. ``exit $LASTEXITCODE``
-    alone turns a missing executable into exit 0. The wrapper does neither.
-    """
-
-    if os.name != "nt":
-        return None
-    executable = shutil.which("pwsh") or shutil.which("powershell")
-    if not executable:
-        return None
-    script = (
-        "$global:LASTEXITCODE = 0\n"
-        f"{text}\n"
-        "if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }\n"
-        "exit $LASTEXITCODE\n"
-    )
-    return [executable, "-NoProfile", "-NonInteractive", "-Command", script]
+def _agent_shell_argv() -> list[str] | None:
+    executable = (shutil.which("pwsh") or shutil.which("powershell")) if os.name == "nt" else None
+    if executable:
+        # Parse the whole source before executing any of it, outside Windows' argv limit.
+        bootstrap = (
+            "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); "
+            ". ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"
+        )
+        return [executable, "-NoProfile", "-NonInteractive", "-Command", bootstrap]
 
 
 def powershell_replay_argv(command: str) -> list[str] | None:
-    """Return a pwsh argv when the command is classified as PowerShell."""
+    """Select the PowerShell launcher for a command that uses PowerShell syntax."""
+    return _agent_shell_argv() if _powershell_script(str(command or "")) else None
 
-    text = str(command or "")
-    if not _powershell_script(text):
-        return None
-    return _agent_shell_argv(text)
+
+def _powershell_source(command: str) -> bytes:
+    # Preserve native exits and turn failed cmdlets or launch errors into nonzero exits.
+    return (
+        f"$global:LASTEXITCODE = 0\n{command}\n"
+        "if (-not $? -and -not $LASTEXITCODE) { exit 1 }; exit $LASTEXITCODE\n"
+    ).encode("utf-8")
 
 
 def _decode_native_tail(stream: BinaryIO, encoding: str, errors: str) -> str:
@@ -1570,17 +1564,17 @@ def _use_cmd_for_unclassified(command: str, workspace: Path, environment: dict[s
         # A missing first program can still take a cmd recovery branch. Use the agent
         # shell for such a chain only if it actually supplies the head (e.g. an alias).
         # The lookup receives only the name and never evaluates the validation text.
-        lookup = _agent_shell_argv(
-            "$PSModuleAutoLoadingPreference = 'None'\n"
-            "if ($ExecutionContext.InvokeCommand.GetCommand($env:BH_REPLAY_HEAD, "
-            "'Alias,Function,Filter,Cmdlet,ExternalScript')) { exit 0 }\nexit 1"
-        )
-        if lookup is not None:
+        if lookup := _agent_shell_argv():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(command, 0)
             discovery = run_captured_process(
                 lookup, cwd=workspace, env={**environment, "BH_REPLAY_HEAD": head},
+                input=_powershell_source(
+                    "$PSModuleAutoLoadingPreference = 'None'\n"
+                    "if ($ExecutionContext.InvokeCommand.GetCommand($env:BH_REPLAY_HEAD, "
+                    "'Alias,Function,Filter,Cmdlet,ExternalScript')) { exit 0 }\nexit 1"
+                ),
                 timeout=remaining,
             )
             return discovery.returncode != 0
@@ -1649,7 +1643,7 @@ def replay_validation_command(
                 run_command, workspace, environment, deadline
             ):
                 # Once any statement runs, retrying the text may repeat effects or hide its first failure.
-                argv = _agent_shell_argv(run_command)
+                argv = _agent_shell_argv()
                 shell_fallback = argv is not None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1658,6 +1652,7 @@ def replay_validation_command(
             invocation = argv or normalize_cmd_single_quoted_args(normalize_cmd_program_slashes(run_command))
             completed = run_captured_process(
                 invocation, cwd=workspace, timeout=remaining, shell=native_shell, env=environment,
+                input=None if native_shell else _powershell_source(run_command),
                 read_output=partial(_read_validation_tail, native_shell=native_shell),
             )
         else:
