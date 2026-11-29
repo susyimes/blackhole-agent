@@ -3,6 +3,8 @@
 Each snapshot includes src and any files or directories declared by leading
 ``# replay-input: relative/path`` comments. The candidate reads tracked and
 nonignored new files from the working tree. Each run gets private durable state.
+``# replay-environment: uv-locked`` opts into the revision's own locked default
+dependencies. Declare local dependency sources with ``# replay-input:``.
 """
 
 from __future__ import annotations
@@ -14,11 +16,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from blackhole_agent.process_capture import run_captured_process
 from blackhole_agent.revision_checkout import RevisionCheckout
+from blackhole_agent.validation_env import venv_python
+
+_LOCKED_ENVIRONMENT = b"# replay-environment: uv-locked"
+_LOCKED_INPUTS = ("pyproject.toml", "uv.lock")
 
 _PROBE_BOOTSTRAP = """\
 import os
@@ -47,6 +56,24 @@ def _read_probe_output(stream: BinaryIO) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _sync_probe_environment(project: Path, scratch: Path, env: dict[str, str], timeout: float) -> Path:
+    for name in _LOCKED_INPUTS:
+        if not (project / name).is_file():
+            raise RuntimeError(f"locked probe setup missing {name}")
+    for key in ("PYTHONHOME", "PYTHONPATH", "UV_PROJECT", "UV_WORKING_DIR"):
+        env.pop(key, None)
+    python = venv_python(scratch)
+    env["UV_PROJECT_ENVIRONMENT"] = env["VIRTUAL_ENV"] = str(scratch / ".venv")
+    setup = run_captured_process(["uv", "sync", "--locked", "--no-install-project"], cwd=project,
+                                 env=env, timeout=timeout, read_output=_read_probe_output)
+    if setup.returncode or not python.is_file():
+        detail = (setup.stderr or setup.stdout).strip()[-1800:]
+        raise RuntimeError(f"locked probe setup failed: {detail or 'Python was not installed'}")
+    path = env.get("PATH", os.defpath)
+    env["PATH"] = os.pathsep.join((str(python.parent), path))
+    return python
+
+
 def execute_outcome_probe(
     implementation: Path | None,
     script: Path,
@@ -56,12 +83,22 @@ def execute_outcome_probe(
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Capture the foreground exit and release its process tree before returning."""
+    script = Path(script)
     command = [sys.executable, str(script)] if implementation is None else outcome_probe_command(implementation, script)
     if timeout <= 0:
         raise subprocess.TimeoutExpired(command, timeout)
-    completed = run_captured_process(
-        command, cwd=cwd or Path(script).parent, env=env, timeout=timeout, read_output=_read_probe_output,
-    )
+    with ExitStack() as resources:
+        if implementation is not None and _LOCKED_ENVIRONMENT in _probe_headers(script.read_bytes()):
+            deadline = time.monotonic() + timeout
+            scratch = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="blackhole-probe-env-")))
+            env = dict(os.environ if env is None else env)
+            command[0] = str(_sync_probe_environment(Path(implementation).parent, scratch, env, timeout))
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+        completed = run_captured_process(
+            command, cwd=cwd or script.parent, env=env, timeout=timeout, read_output=_read_probe_output,
+        )
     return {"exit_code": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
 
 
@@ -111,14 +148,21 @@ def _relative_input(name: str) -> str:
     return name
 
 
-def _input_paths(source: bytes) -> list[str]:
-    paths = ["src"]
+def _probe_headers(source: bytes) -> Iterator[bytes]:
     for raw in source.removeprefix(b"\xef\xbb\xbf").splitlines():
         line = raw.strip()
+        if line and not line.startswith(b"#"):
+            break
+        yield line
+
+
+def _input_paths(source: bytes) -> list[str]:
+    paths = ["src"]
+    for line in _probe_headers(source):
         if line.startswith(b"# replay-input:"):
             paths.append(_relative_input(line.partition(b":")[2].strip().decode("utf-8")))
-        elif line and not line.startswith(b"#"):
-            break
+        elif line == _LOCKED_ENVIRONMENT:
+            paths.extend(_LOCKED_INPUTS)
     return list(dict.fromkeys(paths))
 
 
