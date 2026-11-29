@@ -28,8 +28,8 @@ input. A missing key returns 404.
 | State or error | Meaning and client action |
 | --- | --- |
 | `completed` | The saved response is available. A repeat POST replays it. |
-| `in_progress` | This server is still executing the request. A repeat POST returns 409; poll the receipt. |
-| `outcome_unknown` | A reservation exists, but this server cannot confirm completion. This includes interrupted work and work owned by another server. A repeat POST returns 409. Reconcile the external effect; polling may still reveal completion by the original server. |
+| `in_progress` | An HTTP or MCP worker serving this root still owns the invocation. A repeat POST returns 409. Poll the receipt from any replica. |
+| `outcome_unknown` | The receipt has a reservation and lacks both a saved response and a live owner. A repeat POST returns 409. Reconcile the external effect before submitting new work. Workers from older releases may still be running without an ownership lock. |
 | `idempotency_conflict` | The key belongs to a different capability ID or input. POST returns 409 and performs no work. |
 | `receipt_store_unavailable` | Persistence failed. HTTP 503 may occur before execution or while recording its result. Keep the same key when checking recovery. |
 

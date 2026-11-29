@@ -1,9 +1,4 @@
-"""Real HTTP side-effect acceptance, replayable against isolated baseline src.
-
-No repository fixtures, proof flags, receipt-file inspection or mocks are
-used to judge the outcome. The fixture is an append tool; its externally
-observable writes and HTTP replies decide acceptance. Exit 0 either way.
-"""
+"""Compare HTTP and MCP retries using the replies and actual writes of an append tool."""
 
 from __future__ import annotations
 
@@ -59,8 +54,8 @@ def fixture(root: Path) -> None:
     }), encoding="utf-8")
 
 
-def request(base: str, method: str, path: str, payload=None, key=None) -> tuple[int, dict, dict]:
-    headers = {"Content-Type": "application/json"}
+def request(base: str, method: str, path: str, payload=None, key=None, headers=None) -> tuple[int, dict, dict]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **(headers or {})}
     if key is not None:
         headers["Idempotency-Key"] = key
     data = json.dumps(payload).encode() if payload is not None else None
@@ -112,6 +107,20 @@ def wait_for(predicate, seconds=5) -> bool:
     return False
 
 
+def mcp_client(base):
+    def rpc(method, params, headers=None):
+        return request(base, "POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }, headers=headers)
+
+    _, _, headers = rpc("initialize", {
+        "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "receipt-probe", "version": "1"},
+    })
+    return lambda body, key: rpc("tools/call", {
+        "name": "append-event", "arguments": body["input"], "_meta": {"idempotencyKey": key},
+    }, {"Mcp-Session-Id": headers["Mcp-Session-Id"]})
+
+
 def main() -> dict:
     observed = {"family": "durable-idempotent-side-effects"}
     servers = []
@@ -148,21 +157,24 @@ def main() -> dict:
                 ) for i in range(6)]
                 independent = request(peer.base, "POST", "/invoke", payload("independent"), "independent-key")
                 early = wait_for(lambda: all(f.done() for f in duplicates), seconds=3)
-                active = request(server.base, "GET", "/invocations/shared-key")
+                active = [request(s.base, "GET", "/invocations/shared-key") for s in (server, peer)]
                 (tool_dir / "concurrent.release").touch()
                 original = first.result(15)
                 duplicates = [f.result(15) for f in duplicates]
                 replay = request(peer.base, "POST", "/invoke", held, "shared-key")
+                completed = request(peer.base, "GET", "/invocations/shared-key")
+                observed["http_pending"] = [[r[0], r[1].get("state")] for r in active]
+                observed["duplicate_codes"] = [[r[0], r[1].get("code")] for r in duplicates]
                 checks["concurrent_admission"] = (
                     started and early and original[0] == 200 and counts("concurrent") == 1
-                    and all(r[0] == 409 and r[1].get("code") in {"in_progress", "outcome_unknown"}
-                            for r in duplicates)
-                    and active[1].get("state") == "in_progress"
+                    and observed["duplicate_codes"] == [[409, "in_progress"]] * 6
+                    and observed["http_pending"] == [[200, "in_progress"]] * 2
                 )
                 checks["independent_key_progress"] = independent[0] == 200 and counts("independent") == 1
-                checks["cross_process_replay"] = replay[:2] == original[:2]
+                checks["cross_process_replay"] = (replay[:2] == original[:2] and completed[0] == 200
+                                                  and completed[1].get("state") == "completed"
+                                                  and completed[1].get("response") == original[1])
                 observed["concurrent_append_count"] = counts("concurrent")
-                observed["duplicate_statuses"] = [r[0] for r in duplicates]
 
                 conflict = request(server.base, "POST", "/invoke", payload("conflict"), "shared-key")
                 checks["payload_conflict"] = (
@@ -194,8 +206,13 @@ def main() -> dict:
                 )
 
                 crashing = payload("crash", "hold")
-                pending = clients.submit(request, server.base, "POST", "/invoke", crashing, "crash-key")
+                submit, retry = (mcp_client(s.base) for s in (server, peer))
+                pending = clients.submit(submit, crashing, "crash-key")
                 crash_started = wait_for(lambda: counts("crash") >= 1)
+                mcp_pending = [request(s.base, "GET", "/invocations/crash-key") for s in (server, peer)]
+                active_retry = retry(crashing, "crash-key")
+                observed["mcp_pending"] = [[r[0], r[1].get("state")] for r in mcp_pending]
+                observed["mcp_retry_while_active"] = active_retry[1].get("error", {}).get("data", {}).get("code")
                 server.stop()
                 peer.stop()
                 (tool_dir / "crash.release").touch()
@@ -203,30 +220,30 @@ def main() -> dict:
                 server = Server(src, root)
                 servers.append(server)
                 unknown = request(server.base, "GET", "/invocations/crash-key")
-                refused = request(server.base, "POST", "/invoke", crashing, "crash-key")
+                refused = mcp_client(server.base)(crashing, "crash-key")
                 restarted = request(server.base, "POST", "/invoke", held, "shared-key")
                 checks["restart_response_replay"] = restarted[:2] == original[:2] and counts("concurrent") == 1
                 restarted_failure = request(server.base, "POST", "/invoke", payload("failed", "fail"), "failed-key")
                 checks["restart_error_replay"] = restarted_failure[:2] == failure[:2] and counts("failed") == 1
                 checks["crash_outcome_reconciliation"] = (
-                    crash_started and unknown[1].get("state") == "outcome_unknown"
-                    and refused[0] == 409 and refused[1].get("code") == "outcome_unknown"
+                    crash_started and observed["mcp_pending"] == [[200, "in_progress"]] * 2
+                    and observed["mcp_retry_while_active"] == "in_progress"
+                    and unknown[0] == 200 and unknown[1].get("state") == "outcome_unknown"
+                    and refused[1].get("error", {}).get("data", {}).get("code") == "outcome_unknown"
                     and counts("crash") == 1
                 )
                 observed["crash_append_count"] = counts("crash")
-                observed["crash_retry"] = {"status": refused[0], "code": refused[1].get("code")}
+                observed["crash_state"] = unknown[1].get("state")
+                observed["crash_retry"] = refused[1].get("error")
                 # Distinct new work still executes after the interrupted call.
                 healthy = request(server.base, "POST", "/invoke", payload("after-crash"), "new-key")
                 checks["post_crash_progress"] = healthy[0] == 200 and counts("after-crash") == 1
 
                 invalid = request(server.base, "POST", "/invoke", payload("invalid"), "../invalid")
                 checks["invalid_key_refusal"] = invalid[0] == 400 and counts("invalid") == 0
-                keyed_solve = request(server.base, "POST", "/solve", {
-                    "initial_state": {"saved": "already"}, "goal": ["saved"],
-                }, "solve-already-key")
-                replayed_solve = request(server.base, "POST", "/solve", {
-                    "initial_state": {"saved": "already"}, "goal": ["saved"],
-                }, "solve-already-key")
+                solve_input = {"initial_state": {"saved": "already"}, "goal": ["saved"]}
+                keyed_solve = request(server.base, "POST", "/solve", solve_input, "solve-already-key")
+                replayed_solve = request(server.base, "POST", "/solve", solve_input, "solve-already-key")
                 checks["solve_idempotency_replay"] = (
                     keyed_solve[0] == 200
                     and keyed_solve[1].get("solved") is True

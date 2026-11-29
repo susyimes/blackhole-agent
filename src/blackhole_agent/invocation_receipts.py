@@ -1,19 +1,4 @@
-"""Durable at-most-once admission for HTTP and MCP capability invocations.
-
-A committed SQLite reservation precedes execution; a committed response
-precedes delivery. Reservations are never expired or automatically retried:
-after a crash, a tool may already have performed its side effect. A caller
-must reconcile an unknown outcome before deliberately choosing a new key.
-This does not promise exactly-once effects inside an arbitrary tool.
-
-Named ``POST /invoke`` receipts bind ``capability_id`` plus input.
-Declarative ``POST /solve`` receipts bind initial state plus goal, and
-the ``dry_run`` preview flag so a plan preview cannot replay as a live
-solve (or the reverse) under the same key.
-MCP ``tools/call`` receipts bind the tool name plus arguments, including
-``solve_goal``. Distinct operations never share a digest, so one key cannot
-replay a solve as an invoke.
-"""
+"""At-most-once admission and cross-worker receipt state for HTTP and MCP."""
 
 from __future__ import annotations
 
@@ -21,11 +6,11 @@ import hashlib
 import json
 import re
 import sqlite3
-import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from blackhole_agent.file_guard import file_guard, try_file_guard
 from blackhole_agent.process_capture import ProcessCancelled
 
 KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
@@ -79,19 +64,13 @@ def mcp_call_digest(name: Any, arguments: Any) -> str:
 
 
 class InvocationReceipts:
-    """Root-scoped receipts shared by threads and independent server processes.
-
-Only the reservation and response transactions hold the database lock;
-unrelated keys execute concurrently. The local active set distinguishes work
-this server is still executing from reservations with an unknown outcome
-(including those owned by another server). No PID or elapsed-time heuristic
-can authorize re-execution. Durable rows contain a request digest, not input.
-"""
+    """SQLite serializes admission and lock-file lifecycle. The per-key OS
+    lock spans execution and is released automatically if the owner exits.
+    A released lock leaves the durable reservation in force.
+    """
 
     def __init__(self, root: Path):
         self.path = Path(root).resolve() / ".blackhole-agent" / "invocation-receipts.sqlite3"
-        self._lock = threading.Lock()
-        self._active: set[str] = set()
 
     @contextmanager
     def _database(self) -> Iterator[sqlite3.Connection]:
@@ -118,26 +97,45 @@ can authorize re-execution. Durable rows contain a request digest, not input.
             if connection is not None:
                 connection.close()
 
-    def _view(self, row: sqlite3.Row) -> dict[str, Any]:
-        completed = row["response"] is not None
-        return {
-            "ok": True,
-            "idempotency_key": row["key"],
-            "request_digest": row["request_digest"],
-            "state": "completed" if completed else (
-                "in_progress" if row["key"] in self._active else "outcome_unknown"
-            ),
-            "status_code": row["status_code"],
-            "response": json.loads(row["response"]) if completed else None,
-        }
+    def _owner(self, key: str) -> Path:
+        digest = hashlib.sha256(key.encode("ascii")).hexdigest()
+        return self.path.with_name(f"invocation-owner-{digest}")
+
+    @staticmethod
+    def _discard_owner(owner: Path) -> None:
+        # The SQLite transaction excludes other openers while the guard is removed.
+        with suppress(OSError):
+            owner.with_suffix(".guard").unlink(missing_ok=True)
+
+    def _pending_state(self, key: str) -> str:
+        owner = self._owner(key)
+        try:
+            owner.with_suffix(".guard").stat()
+        except FileNotFoundError:
+            return "outcome_unknown"  # Includes reservations from older releases.
+        lease = try_file_guard(owner)
+        if lease is None:
+            return "in_progress"
+        lease.close()
+        self._discard_owner(owner)
+        return "outcome_unknown"
 
     def lookup(self, key: str) -> dict[str, Any]:
         validate_key(key)
-        with self._lock, self._database() as connection:
+        with self._database() as connection:
             row = connection.execute("SELECT * FROM receipts WHERE key = ?", (key,)).fetchone()
             if row is None:
                 raise ReceiptError(404, "unknown_invocation", "no invocation exists for this key")
-            return self._view(row)
+            completed = row["response"] is not None
+            state = "completed" if completed else self._pending_state(key)
+        return {
+            "ok": True,
+            "idempotency_key": key,
+            "request_digest": row["request_digest"],
+            "state": state,
+            "status_code": row["status_code"],
+            "response": json.loads(row["response"]) if completed else None,
+        }
 
     def execute(
         self,
@@ -156,19 +154,12 @@ can authorize re-execution. Durable rows contain a request digest, not input.
         digest: str,
         operation: Callable[[], tuple[int, dict[str, Any]]],
     ) -> tuple[int, dict[str, Any], bool]:
-        """Return HTTP status, original response, and whether it was replayed.
-
-        The operation translates known execution failures to HTTP responses;
-        these are persisted too because failure does not imply no side effects.
-        An unexpected exception or failed completion commit leaves the durable
-        reservation in place and exposes an unknown outcome, never a retry.
-        ``ProcessCancelled`` propagates so the HTTP/MCP layer can answer 499
-        or JSON-RPC ``-32800``; the reservation stays unknown.
-        """
+        """Reserve before tool execution and commit its response before delivery."""
         validate_key(key)
         if not isinstance(digest, str) or not digest:
             raise ReceiptError(400, "invalid_invocation", "request digest must be a nonempty string")
-        with self._lock:
+        owner = self._owner(key)
+        with ExitStack() as lease:
             with self._database() as connection:
                 row = connection.execute("SELECT * FROM receipts WHERE key = ?", (key,)).fetchone()
                 if row is not None:
@@ -176,41 +167,29 @@ can authorize re-execution. Durable rows contain a request digest, not input.
                         raise ReceiptError(409, "idempotency_conflict", "key is already bound to a different invocation")
                     if row["response"] is not None:
                         return row["status_code"], json.loads(row["response"]), True
-                    state = self._view(row)["state"]
+                    state = self._pending_state(key)
                     raise ReceiptError(
                         409, state,
                         "invocation is still executing" if state == "in_progress" else
                         "execution may already have had side effects; reconcile its outcome before using a new key",
                     )
-                connection.execute(
-                    "INSERT INTO receipts (key, request_digest) VALUES (?, ?)", (key, digest)
-                )
-            # Only a successfully committed reservation may reach operation().
-            self._active.add(key)
-        try:
-            status, payload = operation()
-            if status == 429:
-                # Admission refusal never spawned a tool: drop the reservation
-                # so the same key can be reused once a slot is free.
+                lease.enter_context(file_guard(owner, timeout=0))
+                connection.execute("INSERT INTO receipts (key, request_digest) VALUES (?, ?)", (key, digest))
+            try:
+                status, payload = operation()
+                response = None if status == 429 else json.dumps(payload, sort_keys=True, allow_nan=False)
                 with self._database() as connection:
-                    connection.execute(
-                        "DELETE FROM receipts WHERE key = ? AND response IS NULL",
-                        (key,),
-                    )
+                    if response is None:
+                        # Admission refused before a tool ran, so a later retry can use the key.
+                        connection.execute("DELETE FROM receipts WHERE key = ?", (key,))
+                    else:
+                        connection.execute(
+                            "UPDATE receipts SET status_code = ?, response = ? WHERE key = ?", (status, response, key),
+                        )
+                    lease.close()
+                    self._discard_owner(owner)
                 return status, payload, False
-            response = json.dumps(payload, sort_keys=True, ensure_ascii=True, allow_nan=False)
-            with self._database() as connection:
-                connection.execute(
-                    "UPDATE receipts SET status_code = ?, response = ? WHERE key = ?",
-                    (status, response, key),
-                )
-            return status, payload, False
-        except ProcessCancelled:
-            raise
-        except ReceiptError:
-            raise
-        except Exception as exc:
-            raise ReceiptError(500, "outcome_unknown", "execution outcome is unknown; automatic retry refused") from exc
-        finally:
-            with self._lock:
-                self._active.discard(key)
+            except (ProcessCancelled, ReceiptError):
+                raise
+            except Exception as exc:
+                raise ReceiptError(500, "outcome_unknown", "execution outcome is unknown; automatic retry refused") from exc
