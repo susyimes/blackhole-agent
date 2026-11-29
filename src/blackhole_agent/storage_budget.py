@@ -972,6 +972,24 @@ def reclaim_process_attributable_temps(
     )
 
 
+def _unavailable_checkout_blobs(repo: Path, commit: str) -> dict[str, str]:
+    # ls-files stops at the first unavailable size. ls-tree reports all of them with their paths.
+    try:
+        listing = subprocess.check_output(
+            ["git", "ls-tree", "-rlz", commit], cwd=repo, stderr=subprocess.PIPE, timeout=120,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}  # Keep the original pricing diagnostic if the tree itself cannot be inspected.
+    unavailable = {}
+    for entry in listing.split(b"\0")[:-1]:
+        metadata, _, name = entry.partition(b"\t")
+        _, kind, oid, size = metadata.split()
+        if kind == b"blob" and size == b"BAD":
+            unavailable[os.fsdecode(name)] = oid.decode("ascii")
+    return unavailable
+
+
 def authorize_mission_worktree(
     repo_path: Path, target_ref: str = "HEAD", *, command_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
@@ -986,12 +1004,19 @@ def authorize_mission_worktree(
     roots = RepositoryStorage(repo)
     target_head = git_text(repo, ["git", "rev-parse", "--verify", "--end-of-options", f"{target_ref}^{{commit}}"],
                            command_runner=command_runner)
-    price_error = ""
+    pricing_details: dict[str, Any] = {"checkout_commit": target_head}
     try:
         price = checkout_payload_bytes(repo, target_head)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = getattr(error, "stderr", None)
-        price_error = (detail.decode(errors="replace").strip() if detail else str(error))[-500:]
+        pricing_details["pricing_error"] = (detail.decode(errors="replace").strip() if detail else str(error))[-500:]
+        if isinstance(error, subprocess.CalledProcessError) and "ls-files" in error.cmd:
+            unavailable = _unavailable_checkout_blobs(repo, target_head)
+            if unavailable:
+                pricing_details["unavailable_blobs"] = unavailable
+                pricing_details["pricing_error"] = (
+                    f"Unavailable Git blobs for {len(unavailable)} checkout path(s), including {next(iter(unavailable))!r}"
+                )
         price = None
     before = measure_roots(roots)
     after = before
@@ -1005,9 +1030,7 @@ def authorize_mission_worktree(
         after = measure_roots(roots)
     receipt = govern_expansion(roots, additional_bytes=price, policy=policy, already_measured=after)
     expansion = receipt["expansion"]
-    expansion["checkout_commit"] = target_head
-    if price_error:
-        expansion["pricing_error"] = price_error
+    expansion.update(pricing_details)
     if reclaim_report is not None:
         compact = _compact_worktree_reclaim(reclaim_report)
         receipt["bytes_before"] = int(before["logical_bytes"])
