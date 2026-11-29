@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from blackhole_agent import validation_env
 from blackhole_agent.capability_compounder import legacy_pipeline_was_used
 
 SCHEMA_VERSION = 1
@@ -101,23 +102,33 @@ def reproduce_resilient(
 
     from blackhole_agent.unbound import replay_validation_command
 
+    commands = [str(item["command"]) for item in validation if item.get("exit_code") == 0
+                and str(item.get("command") or "").strip()]
+    if not commands:
+        return []
     deadline = time.monotonic() + timeout * BATCH_TIMEOUT_MULTIPLIER
+    locked = (workspace / "uv.lock").is_file()
+    setup_error = ""
+    if locked or (workspace / "pyproject.toml").is_file():
+        ready = validation_env.ensure_validation_environment(
+            workspace, command_runner=command_runner, timeout=min(validation_env.SYNC_TIMEOUT_SECONDS, timeout),
+        )
+        if locked and not ready["ok"]:
+            setup_error = ready.get("sync_error") or f"Missing development tools: {', '.join(ready['missing_tools'])}"
 
     def attempt(command: str, per_attempt_timeout: float) -> dict[str, Any]:
         remaining = min(per_attempt_timeout, deadline - time.monotonic())
-        if remaining > 0:
+        if remaining > 0 and not setup_error:
             return replay_validation_command(workspace, command, timeout=remaining, command_runner=command_runner)
         return {
             "command": command, "reported_exit_code": 0, "reproduced_exit_code": None,
             "ok": False, "timed_out": False, "not_run": True, "stdout_tail": "", "stderr_tail": "",
+            **({"setup_error": setup_error} if setup_error else {}),
         }
 
     replays = []
-    for item in validation:
-        command = str(item.get("command") or "")
-        if not command.strip() or item.get("exit_code") != 0:
-            continue
-        witness = trusted_witness_command(item)
+    for command in commands:
+        witness = derived_witness_command(command) if not setup_error else ""
         if witness:
             witnessed = attempt(witness, witness_timeout)
             if witnessed.get("ok"):

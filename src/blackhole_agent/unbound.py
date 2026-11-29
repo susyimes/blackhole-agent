@@ -1701,21 +1701,9 @@ def reproduce_validation(
     timeout: float = VALIDATION_REPLAY_TIMEOUT_SECONDS,
     command_runner: Callable[..., Any] = subprocess.run,
 ) -> list[dict[str, Any]]:
-    """Replay reported successful validation commands so claims must reproduce.
-
-    Unbounded growth ``*-proof`` CLIs are rewritten to a bounded ``*-verify``
-    witness before replay so a true milestone cannot be rejected by the
-    harvested timeout class. A hang with no derived witness still fails.
-    """
+    """Replay reported successful validations with the workspace toolchain."""
 
     from blackhole_agent.validation_replay import WITNESS_TIMEOUT_SECONDS, reproduce_resilient
-
-    try:
-        validation_env.ensure_validation_environment(workspace, command_runner=command_runner)
-    except Exception:
-        # replay still proceeds; a genuinely broken environment fails the
-        # replayed command, which is itself the honest verdict
-        pass
 
     return reproduce_resilient(
         workspace,
@@ -1876,7 +1864,8 @@ def evaluate_milestone(
             if replay.get("ok"):
                 continue
             if replay.get("not_run"):
-                reasons.append(f"validation replay failed: batch deadline expired before running {replay['command']}")
+                detail = replay.get("setup_error") or "batch deadline expired"
+                reasons.append(f"validation replay failed: {detail} before running {replay['command']}")
             elif replay.get("timed_out"):
                 reasons.append(f"validation replay timed out: {replay['command']}")
             else:

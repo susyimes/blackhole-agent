@@ -1,7 +1,7 @@
 """Prepare the mission worktree's Python tools for validation and replay.
 
-Repair targets its .venv. Replayed commands search that environment first and
-can select a different import path or uv project explicitly.
+Repair targets its .venv and syncs against uv.lock when present. Replayed
+commands can select a different import path or uv project explicitly.
 """
 
 from __future__ import annotations
@@ -100,6 +100,7 @@ def validation_environment_report(
     """Inspect the workspace venv for hermetic dev tooling."""
 
     repo_path = Path(repo_path)
+    locked = ["--locked"] if (repo_path / "uv.lock").is_file() else []
     missing = _missing_modules(repo_path, command_runner)
     venv_present = missing is not None
     missing = missing if missing is not None else DEV_TOOL_MODULES
@@ -109,7 +110,7 @@ def validation_environment_report(
         "venv_python": str(venv_python(repo_path)),
         "missing_tools": list(missing),
         "foreign_path_fallback": list(_foreign_fallbacks(repo_path, missing)) if missing else [],
-        "sync_command": ["uv", "sync", "--extra", DEV_EXTRA],
+        "sync_command": ["uv", "sync", *locked, "--extra", DEV_EXTRA],
     }
 
 
@@ -119,11 +120,11 @@ def ensure_validation_environment(
     command_runner: CommandRunner = subprocess.run,
     timeout: int = SYNC_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Sync the dev extra into this workspace when its interpreter lacks required tools."""
+    """Check locked dependencies even when the dev modules are already importable."""
     repo_path = Path(repo_path)
     before = validation_environment_report(repo_path, command_runner=command_runner)
-    if before["ok"]:
-        before["repaired"] = False
+    before["repaired"] = False
+    if before["ok"] and "--locked" not in before["sync_command"]:
         return before
     try:
         completed = command_runner(
@@ -131,12 +132,14 @@ def ensure_validation_environment(
             capture_output=True, text=True, timeout=timeout,
         )
     except Exception as error:
-        before["repaired"] = False
-        before["sync_error"] = str(error)
-        return before
+        return {**before, "ok": False, "sync_error": str(error)}
+    if completed.returncode:
+        detail = (completed.stderr or "").strip()[-1200:]
+        return {**before, "ok": False, "sync_exit_code": completed.returncode,
+                "sync_error": detail or f"uv sync exited {completed.returncode}"}
     after = validation_environment_report(repo_path, command_runner=command_runner)
     after.update(
-        repaired=after["ok"], sync_exit_code=completed.returncode,
+        repaired=after["ok"] and not before["ok"], sync_exit_code=completed.returncode,
         missing_before=before["missing_tools"], foreign_path_fallback_before=before["foreign_path_fallback"],
     )
     return after
