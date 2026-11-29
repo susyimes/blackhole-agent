@@ -18,27 +18,25 @@ from blackhole_agent.process_capture import run_captured_process
 _SUMMARY_ROW = re.compile(r"(?P<kind>FAILED|ERROR) (?P<file>[^:]+\.py)(?P<case>::.+)?(?: - .*)?")
 
 
-def _failed_tests(checks: list[dict]) -> list[str]:
-    """Select failed test calls and module collection errors from pytest's short summary."""
-    summaries = []
-    for check in checks:
-        if not check.get("returncode"):
-            continue
-        for stream in ("stdout_tail", "stderr_tail"):
-            output = re.sub(r"\x1b\[[0-9;]*m", "", check.get(stream) or "")
-            in_summary = False
-            for line in output.splitlines():
-                if line.startswith("==="):
-                    in_summary = bool(re.fullmatch(r"=+ short test summary info =+", line.strip()))
-                if not in_summary or not (match := _SUMMARY_ROW.fullmatch(line)):
-                    continue
-                file, case = match["file"].replace("\\", "/"), match["case"] or ""
-                if (match["kind"] == "FAILED") != bool(case):
-                    continue  # A named setup or teardown ERROR is not a module collection failure.
-                if (not file.startswith(("-", "@")) and ":" not in file and "\0" not in file
-                        and not {"", ".", "..", ".git"}.intersection(file.lower().split("/"))):
-                    summaries.append(file + case)
-    return list(dict.fromkeys(summaries))
+def _failed_tests(checks: list[dict]) -> list[tuple[str, str]]:
+    """Read reported call failures, fixture errors and collection errors."""
+    summaries = {}
+    streams = (check.get(key) or "" for check in checks if check.get("returncode")
+               for key in ("stdout_tail", "stderr_tail"))
+    for stream in streams:
+        in_summary = False
+        for line in re.sub(r"\x1b\[[0-9;]*m", "", stream).splitlines():
+            if line.startswith("==="):
+                in_summary = bool(re.fullmatch(r"=+ short test summary info =+", line.strip()))
+            if not in_summary or not (match := _SUMMARY_ROW.fullmatch(line)):
+                continue
+            file, case = match["file"].replace("\\", "/"), match["case"] or ""
+            if file.startswith(("-", "@")) or "\0" in file or {"", ".", "..", ".git"}.intersection(file.lower().split("/")):
+                continue
+            phase = "call" if match["kind"] == "FAILED" else "fixture" if case else "collection"
+            if phase != "call" or case:
+                summaries[phase, file + case] = None
+    return list(summaries)
 
 
 def _git(cwd: Path, env: dict[str, str], *args: str) -> None:
@@ -67,13 +65,11 @@ def _observe(repo: Path, revision: str, rows: list[str], scratch: Path, timeout:
         # -S excludes editable-install .pth files pointing back at the operator's checkout.
         libraries = list(dict.fromkeys([sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
                                         *(p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"})]))
-        selection = scratch / "selection.json"
-        selection.write_text(json.dumps({"rows": rows, "files": available, "libraries": libraries,
-                                         "prefix": sys.prefix, "exec_prefix": sys.exec_prefix}), encoding="ascii")
-        worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
-        command = [sys.executable, "-I", "-S", str(worker), str(selection)]
-        process = run_captured_process(command, cwd=tree, env=env, timeout=timeout, read_output=_output_tail)
+        request = dict(rows=rows, files=available, libraries=libraries, prefix=sys.prefix, exec_prefix=sys.exec_prefix)
         output = scratch / "results.json"
+        worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
+        process = run_captured_process([sys.executable, "-I", "-S", str(worker), str(output)], input=json.dumps(request),
+                                       cwd=tree, env=env, timeout=timeout, read_output=_output_tail)
         if output.is_file() and process.returncode in (0, 1, 5):
             return {**result, **json.loads(output.read_bytes()), "exit_code": process.returncode}
         detail = (process.stderr or process.stdout)[-1200:] or "pytest worker did not return observations"
@@ -90,26 +86,49 @@ def _output_tail(stream: BinaryIO) -> str:
 
 
 def _attribution(target: dict, candidate: dict) -> str:
-    if target["status"] not in {"passed", "failed"} or target.get("nodeid") != candidate.get("nodeid"):
+    verified = {"passed", "failed"}
+    if {target["status"], candidate["status"]} - verified or target.get("nodeid") != candidate.get("nodeid"):
         return "inconclusive"
     if candidate["status"] == "passed":
         return "not_reproduced"
-    if candidate["status"] == "failed":
-        if target["status"] == "passed":
-            return "introduced"
-        return "inherited" if target["failure"] == candidate["failure"] else "changed_failure"
-    return "inconclusive"
+    if target["status"] == "passed":
+        return "introduced"
+    return "inherited" if target["failure"] == candidate["failure"] else "changed_failure"
 
 
-def _case_observation(run: dict, row: str) -> dict:
+def _case_observation(run: dict, row: str, phase: str) -> dict:
     if row in run["cases"]:
-        return run["cases"][row]
+        node, phases = run["cases"][row]
+        observation = {"nodeid": node, "phase": phase, "status": "not_run", **phases.get(phase, {})}
+        if phase == "teardown" and observation["status"] == "passed" and phases["setup"]["status"] != "passed":
+            # Pytest runs teardown after broken setup, possibly with no fixture to clean up.
+            observation["status"] = "incomplete_setup"
+        return observation
     file, sep, _ = row.partition("::")
     context = {} if sep else {"phase": "collection", "nodeid": file}
     for path, detail in run.get("collection_errors", {}).items():
         if not path or file == path or file.startswith(path + "/"):
             return {**context, "status": "collection_error", "detail": detail}
     return {**context, "status": "unavailable" if "error" in run else "not_collected"}
+
+
+def _compare_cases(rows: list[tuple[str, str]], target: dict, candidate: dict) -> list[dict]:
+    compared = {}
+    for kind, row in rows:
+        phases = ("setup", "teardown") if kind == "fixture" else (kind,)
+        checks = [(phase, _case_observation(target, row, phase), _case_observation(candidate, row, phase))
+                  for phase in phases]
+        if kind == "fixture":
+            failures = [check for check in checks if any(item["status"] == "failed" for item in check[1:])]
+            # Pytest summaries omit the fixture phase. When neither phase fails on replay,
+            # report both so a skipped or unreachable phase cannot imply a fix.
+            checks = failures or checks
+        for phase, before, after in checks:
+            old_node, new_node = before.get("nodeid"), after.get("nodeid")
+            key = (phase, old_node, new_node) if old_node or new_node else (phase, row)
+            compared.setdefault(key, {"reported": row, "phase": phase, "outcome": _attribution(before, after),
+                                      "target": before, "candidate": after})
+    return list(compared.values())
 
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict[str, Any]:
@@ -121,18 +140,16 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict
         rows = _failed_tests(promotion["health_checks"])
         if not rows:
             raise ValueError("no named pytest failures in the pre-merge health summary")
+        selections = list(dict.fromkeys(row for _, row in rows))
+
         def replay(key):
             with tempfile.TemporaryDirectory(prefix="blackhole-promotion-") as directory:
-                return _observe(repo, promotion.get(key), rows, Path(directory).resolve(), timeout)
+                return _observe(repo, promotion.get(key), selections, Path(directory).resolve(), timeout)
 
         target, candidate = replay("target_before"), replay("candidate_head")
-        cases = []
-        for row in rows:
-            before = _case_observation(target, row)
-            after = _case_observation(candidate, row)
-            cases.append({"reported": row, "outcome": _attribution(before, after), "target": before, "candidate": after})
+        cases = _compare_cases(rows, target, candidate)
+        del target["cases"], candidate["cases"]
         return {"ok": all(case["outcome"] != "inconclusive" for case in cases), "pass_id": record.get("pass_id"),
-                "target": {k: v for k, v in target.items() if k != "cases"},
-                "candidate": {k: v for k, v in candidate.items() if k != "cases"}, "cases": cases}
+                "target": target, "candidate": candidate, "cases": cases}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return {"ok": False, "error": str(exc), "cases": []}

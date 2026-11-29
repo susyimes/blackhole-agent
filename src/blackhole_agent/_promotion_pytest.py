@@ -6,6 +6,16 @@ import sys
 from pathlib import Path
 
 
+def _normalize(detail, tree):
+    for spelling in (str(tree), tree.as_posix(), str(tree).replace("\\", "\\\\")):
+        detail = detail.replace(spelling, "<checkout>")
+    return detail
+
+
+def _fingerprint(detail):
+    return hashlib.sha256(detail.encode("utf-8")).hexdigest()
+
+
 class RecordedCases:
     def __init__(self, rows):
         self.rows = [row for row in rows if "::" in row]
@@ -14,21 +24,13 @@ class RecordedCases:
         self.outcomes = {}
         self.finished = set()
         self.collection_errors = {}
-        self.module_failures = {}
 
     def pytest_collectreport(self, report):
         if report.nodeid in self.modules:
             self.modules[report.nodeid] = report.outcome
         if report.failed:
-            tree = Path.cwd()
-            detail = str(report.longrepr)
-            for spelling in (str(tree), tree.as_posix(), str(tree).replace("\\", "\\\\")):
-                detail = detail.replace(spelling, "<checkout>")
-            self.collection_errors[report.nodeid] = detail[-1000:]
-            module = report.nodeid.partition("::")[0]
-            if module in self.modules:
-                failures = self.module_failures.setdefault(module, {})
-                failures[report.nodeid] = hashlib.sha256(detail.encode("utf-8")).hexdigest()
+            detail = _normalize(str(report.longrepr), Path.cwd())
+            self.collection_errors[report.nodeid] = (_fingerprint(detail), detail[-1000:])
 
     def pytest_collection_finish(self, session):
         if not self.rows:  # Pytest's collect-only mode already suppresses all test bodies.
@@ -47,52 +49,48 @@ class RecordedCases:
         items[:] = [item for item in items if item.nodeid in wanted]
 
     def pytest_runtest_logreport(self, report):
-        if report.when != "call" and report.passed:
-            return
-        outcome = {"nodeid": report.nodeid, "status": report.outcome}
+        outcome = {"status": report.outcome}
         if hasattr(report, "wasxfail"):
             outcome["status"] = "xfail"
-        elif report.failed and report.when == "call":
+        elif report.failed:
             crash = getattr(report.longrepr, "reprcrash", None)
-            if crash is None:
+            if crash is None and report.when == "call":
                 outcome["status"] = "error"
+            elif crash is None:
+                message = _normalize(str(report.longrepr), Path.cwd())
+                outcome.update(message=message[-800:], failure=_fingerprint(message))
             else:
                 tree = Path.cwd()
-                message = crash.message.replace(str(tree), "<checkout>")
+                message = _normalize(crash.message, tree)
                 path = Path(crash.path)
                 origin = (path.relative_to(tree) if path.is_relative_to(tree) else path).as_posix()
-                diagnostic = json.dumps([origin, crash.lineno, message]).encode("utf-8")
+                diagnostic = json.dumps([origin, crash.lineno, message])
                 outcome.update(file=origin, line=crash.lineno, message=message[:800],
-                               failure=hashlib.sha256(diagnostic).hexdigest())
-        elif report.failed:
-            outcome.update(status="error", phase=report.when)
-        self.outcomes[report.nodeid] = outcome
+                               failure=_fingerprint(diagnostic))
+        self.outcomes.setdefault(report.nodeid, {})[report.when] = outcome
 
     def pytest_runtest_logfinish(self, nodeid):
         self.finished.add(nodeid)
 
     def results(self):
-        cases = {row: self.outcomes[node] for row, node in self.selected.items()
+        cases = {row: (node, self.outcomes[node]) for row, node in self.selected.items()
                  if node in self.finished and node in self.outcomes}
         for module, status in self.modules.items():
-            if status is None and module not in self.module_failures:
-                continue
-            observation = {"phase": "collection", "nodeid": module, "status": status}
             # The module collector can succeed before a class inside it fails collection.
-            if failures := self.module_failures.get(module):
-                diagnostic = json.dumps(failures, sort_keys=True).encode("utf-8")
-                observation.update(status="failed", failure=hashlib.sha256(diagnostic).hexdigest(),
-                                   message=self.collection_errors[min(failures)])
-            cases[module] = observation
-        report = {"cases": cases}
-        if self.collection_errors:
-            report["collection_errors"] = self.collection_errors
-        return report
+            failures = {node: digest for node, (digest, _) in self.collection_errors.items()
+                        if node.partition("::")[0] == module}
+            observation = {"status": status}
+            if failures:
+                observation.update(status="failed", failure=_fingerprint(json.dumps(failures, sort_keys=True)),
+                                   message=self.collection_errors[min(failures)][1])
+            if observation["status"] is not None:
+                cases[module] = (module, {"collection": observation})
+        errors = {node: detail for node, (_, detail) in self.collection_errors.items()}
+        return {"cases": cases, **({"collection_errors": errors} if errors else {})}
 
 
 def main():
-    selection = Path(sys.argv[1])
-    request = json.loads(selection.read_bytes())
+    request = json.load(sys.stdin)
     # On Python 3.10–3.13, -S also hides the virtual environment's prefixes.
     sys.prefix, sys.exec_prefix = request["prefix"], request["exec_prefix"]
     sys.path.extend(request["libraries"])
@@ -105,7 +103,7 @@ def main():
     code = pytest.main(["--rootdir", str(tree), "--color=no", "-q", "--tb=line", "-p", "no:cacheprovider",
                         "--continue-on-collection-errors", *mode, "-o", "addopts=", "--", *request["files"]],
                        plugins=[cases])
-    selection.with_name("results.json").write_text(json.dumps(cases.results()), encoding="ascii")
+    Path(sys.argv[1]).write_text(json.dumps(cases.results()), encoding="ascii")
     return code
 
 
