@@ -65,6 +65,8 @@ def write_bounded_turn_files(
     *,
     turn_dir: Path,
     mission_id: str,
+    milestone: dict[str, Any] | None = None,
+    event_offset: int | None = None,
 ) -> dict[str, Any]:
     """Write one bounded ``turn.json`` and append the same record to ``events.jsonl``."""
 
@@ -78,8 +80,35 @@ def write_bounded_turn_files(
         raise ValueError("turn directory is outside the mission directory")
     persisted = bound_turn_record({**record, "mission_id": mission_id})
     _atomic_json(turn / "turn.json", persisted)
-    _append_jsonl(mission / "events.jsonl", {**persisted, "event": "turn.completed"})
+    log = mission / "events.jsonl"
+    recorded = _recorded_turn_events(log, event_offset, persisted) if event_offset is not None else set()
+    if milestone and "mission.milestone" not in recorded:
+        _append_jsonl(log, {"event": "mission.milestone", "mission_id": mission_id, **milestone})
+    if "turn.completed" not in recorded:
+        _append_jsonl(log, {**persisted, "event": "turn.completed"})
     return persisted
+
+
+def _recorded_turn_events(log: Path, offset: int, turn: dict[str, Any]) -> set[str]:
+    """Process exits can leave the last event incomplete. The state guard owns log repair."""
+    if not log.exists():
+        return set()
+    keys = ("mission_id", "iteration", "commit_sha")
+    recorded = set()
+    with log.open("r+b") as stream:
+        stream.seek(offset)
+        while line := stream.readline():
+            if not line.endswith(b"\n"):
+                stream.truncate(stream.tell() - len(line))
+                break
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            kind = row.get("event") if isinstance(row, dict) else None
+            if kind in ("mission.milestone", "turn.completed") and all(row.get(key) == turn[key] for key in keys):
+                recorded.add(kind)
+    return recorded
 
 
 def compact_closed_mission_journal(

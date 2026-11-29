@@ -1967,6 +1967,7 @@ def commit_milestone(
     *,
     command_runner: Callable[..., Any] = subprocess.run,
     expected: tuple[str, str] | None = None,
+    prepare: Callable[[str, str], str] | None = None,
 ) -> str:
     """Record the accepted Git tree, retaining an already committed candidate."""
     ensure_git_longpaths(workspace, command_runner=command_runner)
@@ -1975,15 +1976,88 @@ def commit_milestone(
     head, tree = stage_milestone_tree(workspace, command_runner)
     if expected is not None and (head, tree) != expected:
         raise RuntimeError("Git candidate changed while staging the validated milestone.")
+    trailer = prepare(head, tree) if prepare else ""
     if tree == git_text(workspace, ["git", "rev-parse", head + "^{tree}"], command_runner=command_runner):
         return head
-    run_command(["git", "commit", "-m", semantic_commit_message(decision, milestone_number)],
+    message = semantic_commit_message(decision, milestone_number)
+    run_command(["git", "commit", "-m", message, *(["-m", trailer] if trailer else [])],
                 cwd=workspace, command_runner=command_runner)
     commit = git_head(workspace, command_runner=command_runner)
     if expected is not None and tree != git_text(workspace, ["git", "rev-parse", commit + "^{tree}"],
                                                  command_runner=command_runner):
         raise RuntimeError("Git recorded a different tree from the validated milestone.")
     return commit
+
+
+def _persist_unbound_turn(
+    state_path: Path, state: UnboundMission, record: dict[str, Any], turn_dir: Path,
+    *, commit: str = "", event_offset: int | None = None,
+) -> dict[str, Any]:
+    from blackhole_agent.mission_journal_bound import write_bounded_turn_files
+
+    status = record["effective_status"]
+    if status == "complete":
+        try:
+            maybe_resolve_from_goal(Path(state.repo_path), state.goal,
+                                    structural_fix=record["capability_delta"] or record["summary"])
+            consume_resumed_campaign(state)
+        except Exception:  # noqa: BLE001 - pattern resolve must never fail completion
+            pass
+    with file_guard(state_path):
+        state.status = status if status in {"complete", "blocked"} else load_mission(state_path).status
+        milestone = None
+        if commit:
+            record["commit_sha"] = state.last_milestone_head = commit
+            state.milestone_count += 1
+            milestone = {
+                "number": state.milestone_count, "iteration": state.iteration, "at": record["finished_at"],
+                "commit_sha": commit, "capability_delta": record["capability_delta"],
+                "outcome_evidence": record["outcome_evidence"],
+            }
+            state.milestones.append(milestone)
+        persisted = write_bounded_turn_files(
+            state_path.parent, record, turn_dir=turn_dir, mission_id=state.mission_id,
+            milestone=milestone, event_offset=event_offset,
+        )
+        state.recent_turns = [*state.recent_turns, persisted][-STATE_HISTORY_LIMIT:]
+        save_mission(state_path, state)
+    try:
+        ingest_unbound_turn(Path(state.repo_path), persisted)
+    except Exception:  # noqa: BLE001 - pattern ingest must never fail a saved turn
+        pass
+    return persisted
+
+
+def _resume_accepted_milestone(
+    state_path: Path, pending: Path, previous: UnboundMission, command_runner: Callable[..., Any],
+) -> dict[str, Any]:
+    receipt = json.loads(pending.read_bytes())
+    state = UnboundMission.from_dict(receipt["state"])
+    if (state.mission_id, state.workspace_path, state.iteration, state.last_milestone_head) != (
+        previous.mission_id, previous.workspace_path, previous.iteration + 1, previous.last_milestone_head,
+    ):
+        raise RuntimeError("Accepted milestone receipt does not match the current mission checkpoint.")
+    parent, tree = expected = tuple(receipt["expected"])
+    workspace = Path(previous.workspace_path)
+    git = partial(git_text, workspace, command_runner=command_runner)
+    branch = git(["git", "rev-parse", "--symbolic-full-name", "HEAD"])
+    head = git(["git", "rev-parse", "--verify", "HEAD"])
+    if branch != receipt["branch"]:
+        raise RuntimeError("Cannot recover accepted milestone: the mission checkout changed branches.")
+    if head == parent:
+        commit = commit_milestone(
+            workspace, TurnDecision.from_payload(receipt["decision"]), state.milestone_count + 1,
+            command_runner=command_runner, expected=expected, prepare=lambda *_: receipt["trailer"],
+        )
+    else:
+        parents, actual_tree, *message = git(["git", "show", "-s", "--format=%P%n%T%n%B", head]).splitlines()
+        if (parents, actual_tree) != expected or receipt["trailer"] not in message:
+            raise RuntimeError("Cannot recover accepted milestone: HEAD moved to an unrelated commit.")
+        commit = head
+    result = _persist_unbound_turn(state_path, state, receipt["record"], pending.parent,
+                                   commit=commit, event_offset=receipt["event_offset"])
+    pending.unlink(missing_ok=True)
+    return result
 
 
 @contextmanager
@@ -2033,13 +2107,18 @@ def run_unbound_turn(
             state = load_mission(state_path)
         if state.status != "active":
             raise RuntimeError(f"Mission is {state.status}; resume it before running another turn.")
+        workspace = Path(state.workspace_path)
+        if not workspace.exists():
+            raise FileNotFoundError(f"Mission workspace does not exist: {workspace}")
+        iteration = state.iteration + 1
+        turn_dir = state_path.parent / "turns" / f"{iteration:04d}"
+        pending = turn_dir / "accepted-milestone.json"
+        if pending.is_file():
+            return _resume_accepted_milestone(state_path, pending, state, command_runner)
         if hydrate_mission_from_campaign(state, persist=True).get("applied"):
             with file_guard(state_path):
                 state.status = load_mission(state_path).status
                 save_mission(state_path, state)
-        workspace = Path(state.workspace_path)
-        if not workspace.exists():
-            raise FileNotFoundError(f"Mission workspace does not exist: {workspace}")
         controller = Path(state.repo_path)
         if controller.exists():
             try:
@@ -2049,9 +2128,7 @@ def run_unbound_turn(
             except Exception:
                 # A controller checkout that cannot move must not drop the turn.
                 pass
-        iteration = state.iteration + 1
         started_at = utc_now_iso()
-        turn_dir = state_path.parent / "turns" / f"{iteration:04d}"
         turn_dir.mkdir(parents=True, exist_ok=True)
         rollback = None
         if state.stage == "genesis" or not state.selection_checked:
@@ -2155,55 +2232,9 @@ def run_unbound_turn(
             effective_status = "blocked" if selection_rejection_count >= SELECTION_REJECTION_LIMIT else "continue"
         elif gate.auto_declined or (gate.requested and not gate.accepted):
             effective_status = "continue"
-        commit_sha = ""
-        milestone_number = state.milestone_count + 1
         skip_commit = (gate.accepted and decision.status == "complete"
                        and str(kernel_result.kernel or "") == "local" and not changed_paths)
-        if gate.accepted and not skip_commit:
-            try:
-                if capture_error is not None:
-                    raise RuntimeError(f"Could not capture Git candidate before validation: {capture_error}")
-                commit_sha = commit_milestone(workspace, decision, milestone_number, command_runner=command_runner,
-                                              expected=expected)
-            except Exception as error:
-                gate = replace(gate, requested=True, accepted=False, reasons=(*gate.reasons, f"milestone commit failed: {error}"))
-                effective_status = "continue"
-            else:
-                state.milestone_count = milestone_number
-                state.last_milestone_head = commit_sha
-                milestone = {
-                    "number": milestone_number,
-                    "iteration": iteration,
-                    "at": utc_now_iso(),
-                    "commit_sha": commit_sha,
-                    "capability_delta": decision.capability_delta,
-                    "outcome_evidence": list(decision.outcome_evidence),
-                }
-                state.milestones.append(milestone)
-                with file_guard(state_path):
-                    append_jsonl(
-                        state_path.parent / "events.jsonl",
-                        {"event": "mission.milestone", "mission_id": state.mission_id, **milestone},
-                    )
-
         after_fingerprint = content_fingerprint(workspace, [p for p in changed_paths if is_behavior_path(p)])
-        progress = record_local_progress(
-            state, kernel=kernel_result.kernel, before=before_fingerprint,
-            after=after_fingerprint, milestone=bool(commit_sha),
-        )
-        if progress["blocked"] and effective_status != "complete":
-            effective_status = "blocked"
-        if effective_status == "complete":
-            state.status = "complete"
-            try:
-                maybe_resolve_from_goal(
-                    Path(state.repo_path),
-                    state.goal,
-                    structural_fix=decision.capability_delta or decision.summary,
-                )
-                consume_resumed_campaign(state)
-            except Exception:  # noqa: BLE001 - pattern resolve must never fail completion
-                pass
         state.iteration = iteration
         state.session_id = kernel_result.session_id or state.session_id
         state.session_started = bool(state.session_id) or state.session_started
@@ -2224,14 +2255,6 @@ def run_unbound_turn(
             state.current_strategy = decision.strategy
             state.next_step = decision.next_step
             state.last_summary = decision.summary
-        state.last_error = (
-            f"local fallback made no behavior-content progress for {state.local_no_progress_count} consecutive turns; "
-            "worktree preserved; restore a CLI kernel or revise the mission before resuming"
-            if progress["blocked"] else ""
-        )
-        if progress["blocked"]:
-            state.next_step = state.last_error
-
         record = {
             "schema_version": SCHEMA_VERSION,
             "iteration": iteration,
@@ -2253,33 +2276,70 @@ def run_unbound_turn(
             "done_when": state.done_when,
             "changed_paths": changed_paths,
             "milestone_gate": gate.to_dict(),
-            "commit_sha": commit_sha,
+            "commit_sha": "",
             "command": list(kernel_result.command),
             "kernel_result_path": kernel_result.result_path,
             "kernel_salvage": salvage_meta,
-            "progress_watchdog": progress,
             "selection_gate": selection_gate.to_dict() if selection_gate is not None else None,
             "selection_rejection_count": selection_rejection_count,
             "rejected_workspace_restore": rejection_restore,
         }
-        from blackhole_agent.mission_journal_bound import write_bounded_turn_files
+        commit = ""
+        if gate.accepted and not skip_commit:
+            previous_local_count = state.local_no_progress_count
 
-        with file_guard(state_path):
-            # A terminal outcome closes the turn. Otherwise stop/resume owns scheduling.
-            if effective_status in {"complete", "blocked"}:
-                state.status = effective_status
-            else:
-                state.status = load_mission(state_path).status
-            persisted = write_bounded_turn_files(
-                state_path.parent, record, turn_dir=turn_dir, mission_id=state.mission_id,
-            )
-            state.recent_turns = [*state.recent_turns, persisted][-STATE_HISTORY_LIMIT:]
-            save_mission(state_path, state)
-        try:
-            ingest_unbound_turn(Path(state.repo_path), persisted)
-        except Exception:  # noqa: BLE001 - pattern ingest must never fail a turn
-            pass
-        return persisted
+            def prepare(head: str, tree: str) -> str:
+                from blackhole_agent.mission_journal_bound import bound_turn_record
+
+                trailer = f"Blackhole-Milestone: {uuid.uuid4().hex}"
+                branch = git_text(workspace, ["git", "rev-parse", "--symbolic-full-name", "HEAD"],
+                                  command_runner=command_runner)
+                events = state_path.with_name("events.jsonl")
+                record["progress_watchdog"] = record_local_progress(
+                    state, kernel=kernel_result.kernel, before=before_fingerprint,
+                    after=after_fingerprint, milestone=True,
+                )
+                state.last_error = ""
+                with file_guard(state_path):
+                    atomic_write_json(pending, {
+                        "expected": [head, tree], "branch": branch, "trailer": trailer,
+                        "state": asdict(state), "record": bound_turn_record(record), "decision": asdict(decision),
+                        "event_offset": events.stat().st_size if events.exists() else 0,
+                    })
+                return trailer
+
+            try:
+                if capture_error is not None:
+                    raise RuntimeError(f"Could not capture Git candidate before validation: {capture_error}")
+                commit = commit_milestone(workspace, decision, state.milestone_count + 1,
+                                          command_runner=command_runner, expected=expected, prepare=prepare)
+            except Exception as error:
+                if pending.exists():
+                    parent = json.loads(pending.read_bytes())["expected"][0]
+                    if git_head(workspace, command_runner=command_runner) != parent:
+                        raise
+                    pending.unlink()
+                state.local_no_progress_count = previous_local_count
+                record["effective_status"] = "continue"
+                record["milestone_gate"] = replace(
+                    gate, accepted=False, reasons=(*gate.reasons, f"milestone commit failed: {error}"),
+                ).to_dict()
+
+        if not commit:
+            progress = record_local_progress(state, kernel=kernel_result.kernel, before=before_fingerprint,
+                                             after=after_fingerprint, milestone=False)
+            record["progress_watchdog"] = progress
+            state.last_error = ""
+            if progress["blocked"]:
+                if record["effective_status"] != "complete":
+                    record["effective_status"] = "blocked"
+                state.next_step = state.last_error = (
+                    f"local fallback made no behavior-content progress for {state.local_no_progress_count} consecutive turns; "
+                    "worktree preserved; restore a CLI kernel or revise the mission before resuming"
+                )
+        result = _persist_unbound_turn(state_path, state, record, turn_dir, commit=commit)
+        pending.unlink(missing_ok=True)
+        return result
 
 
 def run_reloadable_tick(state_path: Path) -> int:
