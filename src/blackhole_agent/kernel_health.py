@@ -21,11 +21,12 @@ HEALTH_RELATIVE = Path(".blackhole-agent") / "unbound" / "kernel-health.json"
 CLI_FAILOVER_ORDER = ("codex", "kimi", "grok", "cursor")
 FAILOVER_ORDER = (*CLI_FAILOVER_ORDER, LOCAL_KERNEL)
 TRIP_CLASSES = frozenset({"quota_exhausted", "auth_failed"})
+MODEL_UNAVAILABLE = "model_unavailable"
 DEFAULT_COOLDOWN_SECONDS = {
     "quota_exhausted": 6 * 3600,
     "auth_failed": 3600,
     "pre_session_transport_abort": 3600,
-    "model_unavailable": 3600,
+    MODEL_UNAVAILABLE: 3600,
     "provider_overloaded": 3600,
     "responses_endpoint_missing": 3600,
     "provider_connection_failed": 3600,
@@ -120,6 +121,14 @@ class KernelHealth:
                 for name, value in raw.items()
             },
         )
+        # Old model refusals have no reliable route identity. A serving turn identifies it.
+        for name in CLI_FAILOVER_ORDER:
+            breaker = health.kernels.get(name)
+            if breaker and breaker.class_id == MODEL_UNAVAILABLE:
+                if breaker.auth_trial_required:
+                    breaker.class_id = "auth_failed"
+                else:
+                    del health.kernels[name]
         health._remember()
         return health
 
@@ -241,7 +250,7 @@ def recorded_kernel_state(repo_path: Path, kernel: str) -> str:
 def recorded_open_kernels(health: KernelHealth) -> list[str]:
     """Kernels a naive operator report treats as dead from recorded ``state``."""
 
-    return [name for name, breaker in sorted(health.kernels.items()) if breaker.state == "open"]
+    return [name for name, breaker in sorted(health.kernels.items()) if ":" not in name and breaker.state == "open"]
 
 
 def kernel_health_report(health: KernelHealth, *, now: datetime | None = None) -> dict[str, Any]:
@@ -249,21 +258,28 @@ def kernel_health_report(health: KernelHealth, *, now: datetime | None = None) -
 
     moment = _utc_now(now)
     kernels: dict[str, dict[str, Any]] = {}
+    models: dict[str, dict[str, Any]] = {}
     dead: list[str] = []
     half_open: list[str] = []
     ready: list[str] = []
     for name, breaker in sorted(health.kernels.items()):
         status = breaker_status(breaker, now=moment)
-        available = name == LOCAL_KERNEL or status in {"closed", "half_open"}
-        kernels[name] = {
+        kernel, separator, model = name.partition(":")
+        row = {
             "state": status,
             "recorded_state": breaker.state,
             "class_id": breaker.class_id,
             "cooldown_until": breaker.cooldown_until,
             "trip_count": breaker.trip_count,
-            "available": available,
+            "available": kernel_is_available(health, kernel, model=model, now=moment) if separator else (
+                kernel == LOCAL_KERNEL or status in {"closed", "half_open"}
+            ),
             "auth_trial_required": breaker.auth_trial_required,
         }
+        if separator:
+            models[name] = row
+            continue
+        kernels[name] = row
         if status == "open":
             dead.append(name)
         elif status == "half_open":
@@ -273,6 +289,7 @@ def kernel_health_report(health: KernelHealth, *, now: datetime | None = None) -
     return {
         "updated_at": health.updated_at,
         "kernels": kernels,
+        "model_routes": models,
         "dead": dead,
         "half_open": half_open,
         "ready": ready,
@@ -312,26 +329,38 @@ def kernel_health_snapshot(
     return report
 
 
-def kernel_is_available(health: KernelHealth, kernel: str, *, now: datetime | None = None) -> bool:
-    if kernel == LOCAL_KERNEL:
-        return True
-    return breaker_status(health.kernels.get(kernel), now=now) in {"closed", "half_open"}
+def model_health_key(kernel: str, model: str | None) -> str:
+    return f"{kernel}:{model or ''}"
+
+
+def kernel_route_status(
+    health: KernelHealth, kernel: str, *, model: str | None = None, now: datetime | None = None,
+) -> str:
+    provider_state = breaker_status(health.kernels.get(kernel), now=now)
+    model_state = breaker_status(health.kernels.get(model_health_key(kernel, model)), now=now)
+    return model_state if provider_state == "closed" or model_state == "open" else provider_state
+
+
+def kernel_is_available(
+    health: KernelHealth, kernel: str, *, model: str | None = None, now: datetime | None = None,
+) -> bool:
+    return kernel == LOCAL_KERNEL or kernel_route_status(health, kernel, model=model, now=now) in {"closed", "half_open"}
 
 
 @contextmanager
 def kernel_dispatch_admission(
     repo: Path | None, health: KernelHealth, *, now: datetime | None = None,
-) -> Iterator[Callable[[str], bool]]:
+) -> Iterator[Callable[[str, str | None], bool]]:
     """Hold one provider's login trial across same-session retries and the durable decision."""
     owner = ""
     with ExitStack() as trial:
 
-        def admit(kernel: str) -> bool:
+        def admit(kernel: str, model: str | None = None) -> bool:
             nonlocal owner
             if owner and owner != kernel:
                 trial.close()
                 owner = ""
-            if not kernel_is_available(health, kernel, now=now):
+            if not kernel_is_available(health, kernel, model=model, now=now):
                 return False
             breaker = health.kernels.get(kernel)
             if repo is None or kernel not in CLI_FAILOVER_ORDER or owner == kernel:
@@ -346,7 +375,7 @@ def kernel_dispatch_admission(
             owner = kernel
             # The previous owner could have committed a fresh refusal just before we took its lock.
             save_kernel_health(repo, health, now=now)
-            return kernel_is_available(health, kernel, now=now)
+            return kernel_is_available(health, kernel, model=model, now=now)
 
         yield admit
 
@@ -404,13 +433,14 @@ def apply_health_reroute(
     health: KernelHealth,
     installed: Iterable[str] = (),
     *,
+    model: str | None = None,
     now: datetime | None = None,
 ) -> str:
     """Skip an open-circuit requested kernel; local is always a last resort."""
 
     present = {name for name in installed if name}
     present.add(LOCAL_KERNEL)
-    if requested and requested != "auto" and kernel_is_available(health, requested, now=now):
+    if requested and requested != "auto" and kernel_is_available(health, requested, model=model, now=now):
         if requested == LOCAL_KERNEL or requested in present or requested in CLI_FAILOVER_ORDER:
             return requested
     for name in FAILOVER_ORDER:

@@ -3,8 +3,8 @@
 A usable final reply can supply the decision even if the process exits with an
 error. Otherwise the run artifact determines whether to continue a session,
 start a fresh one, retry the decision only, or try another provider. A successor
-receives the task and the worktree state. Provider-wide failures open the
-corresponding circuit in kernel_health so subsequent turns can route around it.
+receives the task and the worktree state. A circuit tracks failures at the
+provider or model route so subsequent turns can route around the affected scope.
 
 The classifier orders provider diagnoses ahead of incidental tool warnings.
 The acceptance fixtures under tests/acceptance preserve the harvested CLI
@@ -28,16 +28,18 @@ from blackhole_agent.kernel_health import (
     CLI_FAILOVER_ORDER,
     FAILOVER_ORDER,
     LOCAL_KERNEL,
+    MODEL_UNAVAILABLE,
     TRIP_CLASSES,
     KernelHealth,
-    apply_health_reroute,
     breaker_status,
     empty_local_decision,
     invoke_local_kernel,
     kernel_dispatch_admission,
     kernel_is_available,
+    kernel_route_status,
     load_kernel_health,
     mark_kernel_success,
+    model_health_key,
     refresh_kernel_breakers,
     save_kernel_health,
     trip_kernel,
@@ -46,7 +48,6 @@ from blackhole_agent.kernel_health import (
 PRE_SESSION_TRANSPORT_ABORT = "pre_session_transport_abort"
 SESSION_ALREADY_IN_USE = "session_already_in_use"
 SESSION_NOT_FOUND = "session_not_found"
-MODEL_UNAVAILABLE = "model_unavailable"
 PROVIDER_OVERLOADED = "provider_overloaded"
 OUTPUT_TRUNCATED = "output_truncated"
 STEP_RETRIES_EXHAUSTED = "step_retries_exhausted"
@@ -670,19 +671,27 @@ class FallbackSession(TypedDict):
     session_started: bool
 
 
+def _route_model(state: Any, kernel: str) -> str | None:
+    if kernel == state.kernel:
+        return getattr(state, "model", None)
+    if kernel == getattr(state, "return_kernel", None):
+        return state.return_model
+    standby = getattr(state, "fallback_session", None)
+    return standby["model"] if standby and kernel == standby["kernel"] else None
+
+
 def _switch_kernel(state: Any, kernel: str, *, outage: bool = False) -> None:
     if getattr(state, "kernel", None) == kernel:
         return
     if outage and state.kernel in CLI_FAILOVER_ORDER and getattr(state, "return_kernel", None) == "":
         state.return_kernel, state.return_model = state.kernel, getattr(state, "model", None)
-    model = state.return_model if kernel == getattr(state, "return_kernel", None) else None
+    model = _route_model(state, kernel)
     state.kernel = kernel
     _release_session(state)
     standby = getattr(state, "fallback_session", None)
     if standby and kernel != state.return_kernel:
         if kernel == standby["kernel"]:
             state.session_id, state.session_started = standby["session_id"], standby["session_started"]
-            model = standby["model"]
         state.fallback_session = None
     if hasattr(state, "model"):
         state.model = model
@@ -769,7 +778,8 @@ def execute_kernel_turn_with_salvage(
     return_kernel = getattr(state, "return_kernel", "")
     try_return = (
         return_kernel in installed and return_kernel in CLI_FAILOVER_ORDER and return_kernel != original
-        and not getattr(state, "decision_only_resume", False) and kernel_is_available(store, return_kernel, now=now)
+        and not getattr(state, "decision_only_resume", False)
+        and kernel_is_available(store, return_kernel, model=_route_model(state, return_kernel), now=now)
     )
     requested = return_kernel if try_return else original
     peer_probe_report: dict[str, Any]
@@ -837,15 +847,15 @@ def execute_kernel_turn_with_salvage(
         def reserve(*preferred: str) -> str:
             for candidate in (*preferred, *alternates):
                 if candidate and candidate not in tried:
-                    if admit(candidate):
+                    if admit(candidate, _route_model(state, candidate)):
                         return candidate
                     tried.add(candidate)
             return ""
 
         standby = getattr(state, "fallback_session", None)
         peer = standby["kernel"] if standby else ""
-        active_route = original if standby else apply_health_reroute(original, store, installed, now=now)
-        rerouted = reserve(return_kernel if try_return else "", active_route, peer if peer in alternates else "")
+        active = original if standby or original in installed or original in FAILOVER_ORDER else ""
+        rerouted = reserve(return_kernel if try_return else "", active, peer if peer in alternates else "")
         returning = try_return and rerouted == return_kernel
         if returning:
             # The trial may need a decision-only turn after a controller restart.
@@ -868,6 +878,8 @@ def execute_kernel_turn_with_salvage(
             # Reserve before dispatch, even on a same-session retry or a reopened turn.
             attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=turn_dir))
             provider = state.kernel
+            model = _route_model(state, provider)
+            model_circuit = model_health_key(provider, model)
             kernel_result = None
             try:
                 try:
@@ -877,6 +889,8 @@ def execute_kernel_turn_with_salvage(
                 payload = extract_json_decision(kernel_result.last_message)
                 decision = TurnDecision.from_payload(payload)
                 mark_kernel_success(store, state.kernel, now=now)
+                if model_circuit in store.kernels:
+                    mark_kernel_success(store, model_circuit, now=now)
                 persist()
                 if state.kernel == getattr(state, "return_kernel", ""):
                     state.return_kernel, state.return_model = "", None
@@ -900,7 +914,7 @@ def execute_kernel_turn_with_salvage(
                 if (decision.status == "complete" and "done_when_met" not in payload
                         and decision.capability_delta and decision.outcome_evidence and condition
                         and provider in CLI_FAILOVER_ORDER and kernel_result.kernel == provider
-                        and kernel_result.session_id and admit(provider)):
+                        and kernel_result.session_id and admit(provider, model)):
                     confirmation = _confirm_completion(
                         state, kernel_result.session_id, condition, attempt / "confirmation", kernel_runner, command_runner,
                     )
@@ -935,7 +949,7 @@ def execute_kernel_turn_with_salvage(
                     key = (state.kernel, retry.source)
                     if key not in retries and (retry.session != "required" or resumable):
                         persist()
-                        if admit(state.kernel):
+                        if admit(state.kernel, model):
                             retries.add(key)
                             if retry.session == "fresh":
                                 _release_session(state)
@@ -954,8 +968,10 @@ def execute_kernel_turn_with_salvage(
                             from_kernel=state.kernel, failover_kernel="",
                         )
                         return result, decision, with_probe_meta(meta)
-                if salvaged.class_id in FAILOVER_CLASSES and kernel_is_available(store, state.kernel, now=now):
-                    trip_kernel(store, state.kernel, salvaged.class_id, salvaged.evidence, now=now)
+                circuit = model_circuit if salvaged.class_id == MODEL_UNAVAILABLE else provider
+                if (provider != LOCAL_KERNEL and salvaged.class_id in FAILOVER_CLASSES
+                        and breaker_status(store.kernels.get(circuit), now=now) in {"closed", "half_open"}):
+                    trip_kernel(store, circuit, salvaged.class_id, salvaged.evidence, now=now)
                 # A different turn may have taken our next provider out of service during dispatch.
                 persist()
                 if salvaged.source == "message":
@@ -973,7 +989,7 @@ def execute_kernel_turn_with_salvage(
                     result = _synthetic_result(state, blocked, kernel_result, KernelTurnResult)
                     return result, decision, with_probe_meta(blocked.to_dict())
                 from_kernel = state.kernel
-                outage = provider == original and breaker_status(store.kernels.get(provider), now=now) != "closed"
+                outage = provider == original and kernel_route_status(store, provider, model=model, now=now) != "closed"
                 _switch_kernel(state, next_kernel, outage=outage)
                 source = "failover"
                 prompt = full_task()
