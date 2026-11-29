@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from blackhole_agent.invocation_admission import ADMISSION, AdmissionLimiter
 from blackhole_agent.invocation_schedules import ScheduleError, SchedulePlane
 
 
@@ -38,33 +39,29 @@ def test_schedule_survives_a_new_plane_and_fires_again(tmp_path: Path) -> None:
         }
 
     plane = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
-    created = plane.create("capability.absorbed-text-reverser", {"raw_text": "ab"}, 1)
+    created = plane.create("capability.absorbed-text-reverser", {"raw_text": "ab"}, 60)
+    ident = created["schedule_id"]
     assert created["last_status"] == "pending"
     assert plane.dispatch_due() == 1
-    deadline = time.time() + 5
-    record = plane.get(created["schedule_id"])
-    while time.time() < deadline and record["last_status"] != "completed":
-        time.sleep(0.05)
-        record = plane.get(created["schedule_id"])
-    assert record["last_status"] == "completed"
+    _wait_for(lambda: plane.get(ident)["last_status"] == "completed")
+    record = plane.get(ident)
     assert record["last_output"] == {"reversed_text": "ba"}
     assert record["run_count"] == 1
     plane.stop()
+    _wait_for(lambda: plane.health()["scheduler_role"] == "standby")
 
     restarted = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
-    again = restarted.get(created["schedule_id"])
-    assert again["run_count"] == 1
-    assert again["last_output"] == {"reversed_text": "ba"}
-    # The first fire already pushed next_fire_at forward. Wait it out, then dispatch.
-    time.sleep(1.1)
-    assert restarted.dispatch_due() == 1
-    deadline = time.time() + 5
-    record = restarted.get(created["schedule_id"])
-    while time.time() < deadline and int(record["run_count"]) < 2:
-        time.sleep(0.05)
-        record = restarted.get(created["schedule_id"])
-    assert record["run_count"] == 2
-    cancelled = restarted.delete(created["schedule_id"])
+    assert restarted.get(ident) == record
+    assert restarted.dispatch_due() == 0
+    due = time.time() + 61
+    peer = AdmissionLimiter()
+    peer.configure(1)
+    with peer.slot(tmp_path):
+        assert restarted.dispatch_due(now=due) == 0
+        assert restarted.get(ident) == record
+    assert restarted.dispatch_due(now=due) == 1
+    _wait_for(lambda: restarted.get(ident)["run_count"] == 2)
+    cancelled = restarted.delete(ident)
     assert cancelled["cancelled"] is True
     with pytest.raises(ScheduleError) as missing:
         restarted.get(created["schedule_id"])
@@ -167,9 +164,27 @@ def test_delete_between_due_scan_and_reservation_never_runs(tmp_path: Path, monk
         assert owner.dispatch_due() == 0
         assert calls == []
         assert other.list_schedules() == []
+        assert ADMISSION.snapshot(tmp_path)["inflight"] == 0
     finally:
         owner.stop()
         other.stop()
+
+
+def test_worker_start_failure_returns_reserved_capacity(tmp_path: Path, monkeypatch) -> None:
+    owner = SchedulePlane(tmp_path, enabled=True)
+    ident = owner.create("capability.unscheduled", {}, 60)["schedule_id"]
+
+    def refuse_start(thread):
+        raise RuntimeError("cannot start worker")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse_start)
+    try:
+        with pytest.raises(RuntimeError, match="cannot start worker"):
+            owner.dispatch_due()
+        assert ADMISSION.snapshot(tmp_path)["inflight"] == 0
+        assert owner.get(ident)["last_error"] == "schedule_worker_start_failed"
+    finally:
+        owner.stop()
 
 
 def test_abandoned_fire_is_paused_while_other_schedules_continue(tmp_path: Path) -> None:

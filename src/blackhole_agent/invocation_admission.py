@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import threading
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 from uuid import uuid4
@@ -99,11 +98,34 @@ def _shared_slots(root: Path, requested: int, owner: ExitStack | None = None) ->
         raise AdmissionError("admission_store_unavailable") from exc
 
 
-@dataclass
-class _Sequence:
-    root: Path
-    lifetime: ExitStack
-    reserved: bool = False
+class AdmissionSequence:
+    """A single owner's slot, optionally reserved before entry on the worker thread."""
+
+    def __init__(self, limiter: AdmissionLimiter, root: Path) -> None:
+        self.root = Path(root).resolve()
+        self._limiter = limiter
+        self._lease: ExitStack | None = None
+
+    def reserve(self) -> None:
+        """May be called before handing the sequence to its worker."""
+        if self._lease is None:
+            lease = ExitStack()
+            lease.enter_context(self._limiter._slot(self.root))
+            self._lease = lease
+
+    def close(self) -> None:
+        if self._lease is not None:
+            self._lease.close()
+            self._lease = None
+
+    def __enter__(self) -> None:
+        local = self._limiter._local
+        self._previous = getattr(local, "sequence", None)
+        local.sequence = self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self._limiter._local.sequence = self._previous
+        self.close()
 
 
 class AdmissionLimiter:
@@ -170,16 +192,9 @@ class AdmissionLimiter:
             finally:
                 self.release()
 
-    @contextmanager
-    def sequence(self, root: Path) -> Iterator[None]:
-        """Keep the first tool's slot until a sequential request settles. Planning alone takes no slot."""
-        previous = getattr(self._local, "sequence", None)
-        with ExitStack() as lifetime:
-            self._local.sequence = _Sequence(Path(root).resolve(), lifetime)
-            try:
-                yield
-            finally:
-                self._local.sequence = previous
+    def sequence(self, root: Path) -> AdmissionSequence:
+        """Lazy by default so planning alone takes no slot."""
+        return AdmissionSequence(self, root)
 
     @contextmanager
     def slot(self, root: Path | None = None) -> Iterator[None]:
@@ -188,9 +203,7 @@ class AdmissionLimiter:
             with self._slot(root):
                 yield
             return
-        if not sequence.reserved:
-            sequence.lifetime.enter_context(self._slot(root))
-            sequence.reserved = True
+        sequence.reserve()
         # An overlapping nested tool still needs its own slot.
         self._local.sequence = None
         try:

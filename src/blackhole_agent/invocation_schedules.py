@@ -1,32 +1,13 @@
-"""Interval schedules that fire governed live-plane invokes after hang-up.
+"""Durable interval jobs for the opt-in HTTP schedules API.
 
-``POST /invoke`` occupies the HTTP client for the whole tool runtime, so an
-operator cannot arm a capability to run later or on a cadence. This module is
-the opt-in timer:
-
-- ``--schedule`` (or ``BLACKHOLE_SCHEDULE``) enables ``POST /schedules``
-- a posted ``capability_id``, ``input``, and ``every_seconds`` persist under
-  the service root in SQLite and survive process restart
-- a background worker fires the same governed invoke path used by REST
-  ``POST /invoke``, including after the creating client has hung up
-- ``GET /schedules/{id}`` reports last-run status and tool output
-- ``DELETE /schedules/{id}`` cancels further fires
-- a plane without the flag stays fail-closed: ``GET /health`` reports
-  ``schedules`` false and ``POST /schedules`` is ``400 schedules_disabled``
-
-One OS-held guard elects a scheduler for each root, including across server
-processes. Standbys keep serving HTTP and take over when the owner releases
-the guard. A graceful stop retains ownership until its tools finish.
-
-The next deadline is committed before execution. An abandoned running fire
-has an unknown outcome: the new owner marks that schedule interrupted and
-does not replay it. Reconcile its effects, then delete and recreate the
-schedule deliberately. This cannot promise exactly-once effects in a tool.
+One elected owner starts due jobs in deadline order as governed tool slots
+become available. Waiting jobs retain their deadlines across ownership changes.
+Once a fire is reserved, a crash leaves its effects uncertain. A successor
+pauses it for reconciliation.
 """
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import re
@@ -34,10 +15,13 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
+
+from blackhole_agent.file_guard import try_file_guard
+from blackhole_agent.invocation_admission import ADMISSION, AdmissionLimited, AdmissionSequence
 
 SCHEMA_VERSION = 1
 SCHEDULE_ENV = "BLACKHOLE_SCHEDULE"
@@ -64,10 +48,6 @@ class ScheduleError(Exception):
         self.error = str(error)
         self.extra = dict(extra or {})
         self.payload = {"ok": False, "error": self.error, **self.extra}
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _iso_from_unix(value: float) -> str:
@@ -142,12 +122,13 @@ class SchedulePlane:
         self._invoke = invoke
         self._lock = threading.Lock()
         self._dispatch_lock = threading.Lock()
-        self._guard: BinaryIO | None = None
+        self._guard: ExitStack | None = None
         self._in_flight: set[str] = set()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         if self.enabled:
-            self._ensure_schema()
+            with self._database():
+                pass  # Initialize the table before serving requests.
 
     @property
     def db_path(self) -> Path:
@@ -209,38 +190,32 @@ class SchedulePlane:
                 400,
                 f"every_seconds must be {MIN_EVERY_SECONDS}–{MAX_EVERY_SECONDS}",
             )
-        payload = {str(key): value for key, value in dict(provided_input).items()}
-        record = {
-            "schedule_id": uuid.uuid4().hex,
-            "capability_id": ident,
-            "input": payload,
-            "every_seconds": interval,
-            "created_at": _utc_now_iso(),
-            "next_fire_at": time.time(),
-            "run_count": 0,
-            "last_run_at": None,
-            "last_status": "pending",
-            "last_output": None,
-            "last_error": None,
-            "last_invocation_id": None,
-        }
+        schedule_id = uuid.uuid4().hex
+        payload = {str(key): value for key, value in provided_input.items()}
+        input_text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         with self._lock, self._database() as connection:
-            existing = connection.execute("SELECT COUNT(*) AS n FROM schedules").fetchone()
-            if int(existing["n"] if existing is not None else 0) >= MAX_SCHEDULES:
+            if connection.execute("SELECT COUNT(*) FROM schedules").fetchone()[0] >= MAX_SCHEDULES:
                 raise ScheduleError(429, "schedule_limit", extra={"max_schedules": MAX_SCHEDULES})
-            self._insert(connection, record)
-        return public_schedule_record(record)
+            now = time.time()
+            connection.execute(
+                "INSERT INTO schedules (schedule_id, capability_id, input_json, every_seconds, created_at, next_fire_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (schedule_id, ident, input_text, interval, _iso_from_unix(now), now),
+            )
+            return self._read_schedule(connection, schedule_id)
 
-    def get(self, schedule_id: str) -> dict[str, Any]:
+    def _checked_id(self, schedule_id: str) -> str:
         if not self.enabled:
             raise ScheduleError(400, "schedules_disabled")
         ident = str(schedule_id or "")
         if SCHEDULE_ID_RE.fullmatch(ident) is None:
             raise ScheduleError(400, "schedule_id must be 1-128 ASCII letters, digits, ._:-")
-        record = self._load(ident)
-        if record is None:
-            raise ScheduleError(404, "schedule_unknown")
-        return public_schedule_record(record)
+        return ident
+
+    def get(self, schedule_id: str) -> dict[str, Any]:
+        ident = self._checked_id(schedule_id)
+        with self._lock, self._database() as connection:
+            return self._read_schedule(connection, ident)
 
     def list_schedules(self) -> list[dict[str, Any]]:
         if not self.enabled:
@@ -252,22 +227,12 @@ class SchedulePlane:
         return [public_schedule_record(self._row_to_record(row)) for row in rows]
 
     def delete(self, schedule_id: str) -> dict[str, Any]:
-        if not self.enabled:
-            raise ScheduleError(400, "schedules_disabled")
-        ident = str(schedule_id or "")
-        if SCHEDULE_ID_RE.fullmatch(ident) is None:
-            raise ScheduleError(400, "schedule_id must be 1-128 ASCII letters, digits, ._:-")
+        ident = self._checked_id(schedule_id)
         with self._lock, self._database() as connection:
-            row = connection.execute(
-                "SELECT * FROM schedules WHERE schedule_id = ?", (ident,)
-            ).fetchone()
-            if row is None:
-                raise ScheduleError(404, "schedule_unknown")
-            record = self._row_to_record(row)
+            payload = self._read_schedule(connection, ident)
             connection.execute("DELETE FROM schedules WHERE schedule_id = ?", (ident,))
         # Deletion stops future fires, not a tool already executing. Keep its
         # ownership until the worker exits, even when its row is gone.
-        payload = public_schedule_record(record)
         payload["cancelled"] = True
         payload["last_status"] = "cancelled"
         return payload
@@ -282,33 +247,37 @@ class SchedulePlane:
                 return 0
             moment = time.time() if now is None else float(now)
             started = 0
-            for record in self._due(moment):
-                schedule_id = str(record["schedule_id"])
-                with self._lock:
-                    if schedule_id in self._in_flight:
-                        continue
-                claimed = self._claim_due(schedule_id, moment)
-                if claimed is None:
-                    continue
-                with self._lock:
-                    self._in_flight.add(schedule_id)
-                worker = threading.Thread(
-                    target=self._run_tool,
-                    args=(schedule_id, str(claimed["capability_id"]), dict(claimed["input"])),
-                    name=f"schedule-run-{schedule_id[:8]}",
-                    # A graceful interpreter exit must drain governed runs
-                    # before releasing the root's ownership to a standby.
-                    daemon=False,
-                )
+            for schedule_id in self._due(moment):
                 try:
-                    worker.start()
-                except Exception:
-                    with self._lock:
-                        self._in_flight.discard(schedule_id)
-                    self._finish(schedule_id, status="failed", error="schedule_worker_start_failed")
-                    raise
-                started += 1
+                    started += self._start_due(schedule_id, now)
+                except AdmissionLimited:
+                    break  # All remaining deadlines stay due, in their original order.
             return started
+
+    def _start_due(self, schedule_id: str, now: float | None) -> bool:
+        with self._lock:
+            if schedule_id in self._in_flight:
+                return False
+        with ExitStack() as pending:
+            slot = ADMISSION.sequence(self.root)
+            pending.callback(slot.close)
+            slot.reserve()
+            claimed = self._claim_due(schedule_id, time.time() if now is None else float(now))
+            if claimed is None:
+                return False
+            with self._lock:
+                self._in_flight.add(schedule_id)
+            try:
+                threading.Thread(
+                    target=self._run_tool, args=(claimed, slot), name=f"schedule-run-{schedule_id[:8]}", daemon=False,
+                ).start()
+            except Exception:
+                with self._lock:
+                    self._in_flight.discard(schedule_id)
+                self._finish(schedule_id, status="failed", error="schedule_worker_start_failed")
+                raise
+            pending.pop_all()  # The started worker now owns the slot.
+        return True
 
     def _acquire_ownership(self) -> bool:
         """Nonblocking OS lock; never unlink its file or expire a live owner."""
@@ -317,27 +286,9 @@ class SchedulePlane:
             return True
         path = self.root / GUARD_RELATIVE
         path.parent.mkdir(parents=True, exist_ok=True)
-        guard = path.open("a+b")
-        try:
-            guard.seek(0, os.SEEK_END)
-            if guard.tell() == 0:
-                guard.write(b"\0")
-                guard.flush()
-            guard.seek(0)
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            guard.close()
-            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                return False
-            raise
-        self._guard = guard
+        self._guard = try_file_guard(path.with_suffix(""))
+        if self._guard is None:
+            return False
         try:
             # Only a newly elected owner may recover durable running rows.
             self._mark_interrupted()
@@ -366,14 +317,14 @@ class SchedulePlane:
                 pass
             self._stop.wait(WORKER_POLL_SECONDS)
 
-    def _run_tool(self, schedule_id: str, capability_id: str, provided_input: dict[str, Any]) -> None:
-        invoke = self._invoke
+    def _run_tool(self, record: dict[str, Any], slot: AdmissionSequence) -> None:
+        schedule_id = record["schedule_id"]
         try:
-            if invoke is None:
-                self._finish(schedule_id, status="failed", error="schedule_invoke_unbound")
-                return
             try:
-                result = invoke(self.root, capability_id, provided_input, cancel_event=None)
+                with slot:
+                    if self._invoke is None:
+                        raise ScheduleError(500, "schedule_invoke_unbound")
+                    result = self._invoke(self.root, record["capability_id"], record["input"], cancel_event=None)
             except Exception as exc:
                 error = str(getattr(exc, "error", None) or f"{type(exc).__name__}: {exc}")
                 self._finish(schedule_id, status="failed", error=error[:400])
@@ -411,24 +362,21 @@ class SchedulePlane:
                 (status, error, output_text, invocation_id, time.time(), schedule_id),
             )
 
-    def _due(self, now: float) -> list[dict[str, Any]]:
+    def _due(self, now: float) -> list[str]:
         with self._lock, self._database() as connection:
             rows = connection.execute(
-                "SELECT * FROM schedules WHERE next_fire_at <= ? "
+                "SELECT schedule_id FROM schedules WHERE next_fire_at <= ? "
                 "AND last_status IN ('pending', 'completed', 'failed') "
                 "ORDER BY next_fire_at ASC, schedule_id ASC",
                 (float(now),),
             ).fetchall()
-        return [self._row_to_record(row) for row in rows]
+        return [row["schedule_id"] for row in rows]
 
-    def _load(self, schedule_id: str) -> dict[str, Any] | None:
-        with self._lock, self._database() as connection:
-            row = connection.execute(
-                "SELECT * FROM schedules WHERE schedule_id = ?", (schedule_id,)
-            ).fetchone()
+    def _read_schedule(self, connection: sqlite3.Connection, schedule_id: str) -> dict[str, Any]:
+        row = connection.execute("SELECT * FROM schedules WHERE schedule_id = ?", (schedule_id,)).fetchone()
         if row is None:
-            return None
-        return self._row_to_record(row)
+            raise ScheduleError(404, "schedule_unknown")
+        return public_schedule_record(self._row_to_record(row))
 
     def _claim_due(self, schedule_id: str, now: float) -> dict[str, Any] | None:
         # Re-read inside the reservation transaction: a concurrent DELETE
@@ -454,67 +402,23 @@ class SchedulePlane:
                 ("schedule_outcome_unknown: reconcile effects before deleting and recreating this schedule",),
             )
 
-    def _ensure_schema(self) -> None:
-        with self._lock, self._database():
-            return
-
-    def _database(self) -> Iterator[sqlite3.Connection]:
+    def _database(self) -> AbstractContextManager[sqlite3.Connection]:
         return _schedule_database(self.db_path)
 
-    def _insert(self, connection: sqlite3.Connection, record: Mapping[str, Any]) -> None:
-        output = record.get("last_output")
-        output_text = None if output is None else json.dumps(output, sort_keys=True, separators=(",", ":"))
-        input_text = json.dumps(record.get("input") or {}, sort_keys=True, separators=(",", ":"))
-        last_run = record.get("last_run_at")
-        connection.execute(
-            "INSERT INTO schedules ("
-            "schedule_id, capability_id, input_json, every_seconds, created_at, "
-            "next_fire_at, run_count, last_run_at, last_status, last_output, "
-            "last_error, last_invocation_id"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                str(record["schedule_id"]),
-                str(record["capability_id"]),
-                input_text,
-                int(record["every_seconds"]),
-                str(record["created_at"]),
-                float(record["next_fire_at"]),
-                int(record.get("run_count") or 0),
-                None if last_run is None else float(last_run),
-                str(record.get("last_status") or "pending"),
-                output_text,
-                record.get("last_error"),
-                record.get("last_invocation_id"),
-            ),
-        )
-
     def _row_to_record(self, row: sqlite3.Row) -> dict[str, Any]:
+        record = dict(row)
         try:
-            provided_input = json.loads(row["input_json"])
+            provided_input = json.loads(record.pop("input_json"))
         except (TypeError, json.JSONDecodeError):
             provided_input = {}
-        if not isinstance(provided_input, dict):
-            provided_input = {}
-        output: Any = row["last_output"]
+        record["input"] = provided_input if isinstance(provided_input, dict) else {}
+        output = record["last_output"]
         if isinstance(output, str) and output:
             try:
-                output = json.loads(output)
+                record["last_output"] = json.loads(output)
             except json.JSONDecodeError:
                 pass
-        return {
-            "schedule_id": row["schedule_id"],
-            "capability_id": row["capability_id"],
-            "input": provided_input,
-            "every_seconds": int(row["every_seconds"]),
-            "created_at": row["created_at"],
-            "next_fire_at": float(row["next_fire_at"]),
-            "run_count": int(row["run_count"] or 0),
-            "last_run_at": row["last_run_at"],
-            "last_status": row["last_status"],
-            "last_output": output,
-            "last_error": row["last_error"],
-            "last_invocation_id": row["last_invocation_id"],
-        }
+        return record
 
 
 @contextmanager

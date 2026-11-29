@@ -1,125 +1,34 @@
-"""Outcome probe: interval schedules fire a governed tool after hang-up and restart.
-
-POST /invoke currently occupies the HTTP client for the whole tool runtime,
-so an operator cannot arm a capability to run on a cadence. This probe starts
-the invocation plane as a separate OS process and requires:
-
-1. serve --schedule listens and GET /health reports schedules true.
-2. POST /schedules of the fixture text-reverser returns HTTP 201 with a schedule id.
-3. GET /schedules/{id} eventually reports a completed last run whose output is
-   the declared reverse, after the creating request has already returned.
-4. After the server is killed and restarted on the same root, the schedule is
-   still listed and a later run still reverses.
-5. DELETE /schedules/{id} removes it; a later GET stays 404.
-6. A plane started without --schedule reports schedules false and POST
-   /schedules is HTTP 400 schedules_disabled.
-7. POST /invoke of the same fixture still returns the declared reverse.
-
-On the pre-mission plane the schedules module is absent, so the probe reports
-passed=false. Both outcomes exit 0 with JSON passed and nonempty observed.
-"""
+# replay-input: capabilities/absorbed/text-reverser
+"""Exercise interval execution, restart, deletion, direct invocation and opt-in over HTTP."""
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib import request as urlrequest
-from urllib.error import HTTPError, URLError
 
 PROBE_TEXT = "schedule-cadence-af3a83c6"
 EXPECTED_REVERSE = PROBE_TEXT[::-1]
 REVERSE_ID = "capability.absorbed-text-reverser"
-_REVERSE_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
 
 
-def _ledger_entry(capability_id: str, name: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": name,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
+def _write_tool(root: Path, checkout: Path) -> None:
+    relative = Path("capabilities/absorbed/text-reverser")
+    shutil.copytree(checkout / relative, root / relative)
+    ledger = {"schema_version": 1, "capabilities": {REVERSE_ID: {"id": REVERSE_ID, "last_proof_exit_code": 0}}}
+    (root / "capabilities" / "ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
 
 
-def _write_tool(root: Path) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / "text-reverser"
-    tool_dir.mkdir(parents=True, exist_ok=True)
-    (tool_dir / "tool.py").write_text(_REVERSE_TOOL, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "text-reverser",
-                "name": "probe text reverser",
-                "command": ["python", "tool.py"],
-                "requires": ["raw_text"],
-                "provides": ["reversed_text"],
-                "cases": [
-                    {"input": {"raw_text": "ab"}, "expect": {"reversed_text": "ba"}},
-                    {"input": {"raw_text": "cd"}, "expect": {"reversed_text": "dc"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "updated_at": "",
-                "capabilities": {REVERSE_ID: _ledger_entry(REVERSE_ID, "probe text reverser")},
-            }
-        ),
-        encoding="utf-8",
-    )
+def _request(method: str, url: str, payload: dict | None = None, *, timeout: int = 20) -> tuple[int, object]:
+    from blackhole_agent.capability_service import _http_request
 
-
-def _request(
-    method: str,
-    url: str,
-    payload: dict | None = None,
-    *,
-    timeout: int = 20,
-) -> tuple[int, object]:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urlrequest.Request(url, data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-        req.add_header("Accept", "application/json")
-    try:
-        with urlrequest.urlopen(req, timeout=timeout) as response:
-            raw = response.read().decode("utf-8")
-            try:
-                return response.status, json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                return response.status, raw
-    except HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            return exc.code, json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
-            return exc.code, raw
-    except (URLError, TimeoutError, OSError) as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}
+    return _http_request(method, url, payload, timeout=timeout)
 
 
 def _read_ready_line(process: subprocess.Popen, sink: dict) -> None:
@@ -208,7 +117,7 @@ def main() -> dict[str, object]:
     scratch = tempfile.TemporaryDirectory(prefix="invocation-schedules-probe-", ignore_cleanup_errors=True)
     try:
         root = Path(scratch.name) / "repo"
-        _write_tool(root)
+        _write_tool(root, src_root.parent)
         process, sink = _start_plane(src_root, root, ["--schedule"])
         try:
             ready = sink.get("ready")
@@ -326,7 +235,7 @@ def main() -> dict[str, object]:
             observed["restart_stderr"] = (_stop_plane(restarted) or "")[-2000:]
 
         closed_root = Path(scratch.name) / "closed"
-        _write_tool(closed_root)
+        _write_tool(closed_root, src_root.parent)
         closed, closed_sink = _start_plane(src_root, closed_root)
         try:
             closed_ready = closed_sink.get("ready")

@@ -26,7 +26,11 @@ Only one process owns the scheduler for a root. Other processes continue to
 serve HTTP, including schedule creation and deletion, while waiting for the
 owner's OS lock. `GET /health` exposes `scheduler_role` as `owner`, `standby`,
 or `disabled`. A slow tool cannot overlap another fire of its own schedule.
-Different schedules can execute concurrently within the invocation limits.
+The owner reserves a governed execution slot before advancing a deadline.
+While all slots are occupied, due schedules keep their original deadlines,
+run counts, and previous results. They can still be deleted. As capacity
+returns, the owner admits them in deadline order, breaking ties by schedule
+ID. Different schedules can execute concurrently within the invocation limit.
 
 A graceful stop retains ownership until its active tools finish. A standby
 then acquires ownership and continues completed or pending schedules from
