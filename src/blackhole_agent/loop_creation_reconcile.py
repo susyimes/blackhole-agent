@@ -1,27 +1,9 @@
-"""Reconcile mission creations interrupted before their state file existed.
+"""Inventory abandoned checkouts and release stale Git administration entries.
 
-Experience fuel: on 2026-09-10 a Windows servicing reboot killed the
-continuous loop during ``git worktree add``; the checkout stayed locked
-initializing with no mission state, and the next loop start overwrote the
-``creating_mission`` loop state without recording that the attempt was
-interrupted. The abandoned worktree (directory plus branch, no
-``missions/<id>/state.json``) is invisible to ``reclaim_mission_worktrees``,
-which scans state files only, so it leaked without any durable receipt.
-
-A later look at that same registration (mission 20260910T111645Z-2594c2eb)
-found the checkout directory gone while ``git worktree list`` still reported
-``locked initializing``. ``git worktree prune`` will not drop a locked
-registration, so the stale admin entry survived the directory.
-
-This module makes the interruption reconcilable while preserving the work:
-at loop startup, directories in the worktree parent that have no mission
-state are named in a durable orphan inventory and in one
-``continuous_loop.mission_create_interrupted`` event each. Repeated
-reconciliation leaves that receipt unchanged and does not delete a checkout
-that is still on disk. A registration whose directory is already gone is
-released only when its lock reason is exactly ``initializing`` and no mission
-state file exists. The branch ref stays. A lock with any other reason, and a
-locked checkout whose directory still exists, are left alone.
+After the 2026-09-10 reboot, mission 20260910T111645Z-2594c2eb was left without
+mission state and with an ``initializing`` lock that survived its directory.
+Reconciliation inventories stateless checkouts once and releases missing,
+initializing registrations while retaining their Git branches.
 """
 
 from __future__ import annotations
@@ -104,11 +86,7 @@ def _same_path(left: str | Path, right: str | Path) -> bool:
 
 
 def _is_reparse(path: Path) -> bool:
-    """True only when the path exists and is a link or reparse point.
-
-    A missing path is not a reparse. Callers that delete still have to see
-    the directory is absent themselves.
-    """
+    """Identify an existing link or reparse point without following it."""
 
     try:
         info = path.lstat()
@@ -189,16 +167,11 @@ def _release_missing_initializing_registrations(
     repo_path: Path,
     parent: Path,
     missions_dir: Path,
+    pending_creation_id: str,
     *,
     command_runner: Callable[..., Any],
 ) -> list[dict[str, str]]:
-    """Unlock and drop registrations whose checkout directory is already gone.
-
-    Only a lock reason of exactly ``initializing`` is released, and only when
-    the path is inside the managed parent and no mission state file exists.
-    The branch ref is not deleted. A directory that still exists is not
-    touched, even when it carries the same lock.
-    """
+    """Release missing, stateless registrations with an initializing lock or prunable marker."""
 
     if _is_reparse(parent) or not parent.is_dir():
         return []
@@ -232,7 +205,7 @@ def _release_missing_initializing_registrations(
         workspace = Path(workspace_text)
         if workspace.exists() or _is_reparse(workspace):
             continue
-        if (missions_dir / workspace.name / "state.json").is_file():
+        if workspace.name == pending_creation_id or (missions_dir / workspace.name / "state.json").is_file():
             continue
         admin = _worktree_admin(common_dir, workspace)
         if admin is None:
@@ -267,21 +240,9 @@ def reconcile_interrupted_creations(
     worktree_parent: Path | None = None,
     *,
     command_runner: Callable[..., Any] = subprocess.run,
+    pending_creation_id: str = "",
 ) -> dict[str, Any]:
-    """Record a durable receipt for stateless leftover creation worktrees.
-
-    Every directory under the worktree parent without a matching
-    ``missions/<name>/state.json`` is an aborted creation leftover. New
-    leftovers are named in the orphan inventory and in one
-    ``continuous_loop.mission_create_interrupted`` event; known leftovers are
-    left unchanged so repeated reconciliation stays idempotent. A checkout
-    that is still on disk is never deleted.
-
-    A git registration whose directory is already gone and whose lock reason
-    is exactly ``initializing`` is unlocked and its admin entry dropped.
-    The branch ref stays. Any other lock, and any directory that still
-    exists, is left registered.
-    """
+    """Record abandoned checkouts while leaving the controller's pending intent for recovery."""
 
     from blackhole_agent.unbound import (
         DEFAULT_OUTPUT_DIR,
@@ -330,6 +291,8 @@ def reconcile_interrupted_creations(
         if (missions_dir / mission_id / "state.json").is_file():
             report["registered_skipped"] += 1
             continue
+        if mission_id == pending_creation_id and (missions_dir / mission_id / "creation.json").is_file():
+            continue
         if mission_id in known:
             report["known_orphans"] += 1
             continue
@@ -343,34 +306,27 @@ def reconcile_interrupted_creations(
             ["git", "-C", str(workspace), "rev-parse", "HEAD"],
             command_runner=command_runner,
         )
-        entry = {
+        registration = {
             "mission_id": mission_id,
             "workspace": str(workspace),
             "branch": branch,
             "head": head,
             "git_registered": bool(branch),
-            "first_seen_at": now,
         }
+        entry = {**registration, "first_seen_at": now}
         inventory["orphans"].append(entry)
         known[mission_id] = entry
         report["new_orphans"].append(entry)
         append_jsonl(
             continuous_loop_events_path(repo_path, output),
-            {
-                "event": INTERRUPTED_EVENT,
-                "at": now,
-                "mission_id": mission_id,
-                "workspace": str(workspace),
-                "branch": branch,
-                "head": head,
-                "git_registered": bool(branch),
-            },
+            {"event": INTERRUPTED_EVENT, "at": now, **registration},
         )
 
     released = _release_missing_initializing_registrations(
         repo_path,
         parent,
         missions_dir,
+        pending_creation_id,
         command_runner=command_runner,
     )
     report["released_registrations"] = released
@@ -389,14 +345,7 @@ def reconcile_interrupted_creations(
     for item in released:
         append_jsonl(
             continuous_loop_events_path(repo_path, output),
-            {
-                "event": REGISTRATION_RELEASED_EVENT,
-                "at": now,
-                "mission_id": item["mission_id"],
-                "workspace": item["workspace"],
-                "branch": item["branch"],
-                "head": item["head"],
-            },
+            {"event": REGISTRATION_RELEASED_EVENT, "at": now, **item},
         )
     if report["new_orphans"] or inventory_changed:
         atomic_write_json(inventory_path, inventory)

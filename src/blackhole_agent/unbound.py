@@ -41,7 +41,7 @@ from blackhole_agent.evolution_quality import (
     record_local_progress,
 )
 from blackhole_agent.experience_fuel import render_experience_for_genesis
-from blackhole_agent.file_guard import atomic_write_json, file_guard
+from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, file_guard
 from blackhole_agent.kernel_resume import (
     bind_create_fields,
     consume_resumed_campaign,
@@ -583,9 +583,9 @@ def worktree_checkout_is_ready(
             ["git", "symbolic-ref", "--short", "HEAD"],
             command_runner=command_runner,
         )
-        tracked_status = git_text(
+        status = git_text(
             workspace,
-            ["git", "status", "--porcelain=v1", "--untracked-files=no"],
+            ["git", "status", "--porcelain=v1", "--untracked-files=all"],
             command_runner=command_runner,
         )
     except Exception:
@@ -593,7 +593,7 @@ def worktree_checkout_is_ready(
     return (
         actual_head == expected_head
         and actual_branch == expected_branch
-        and not tracked_status
+        and not status
     )
 
 
@@ -875,131 +875,126 @@ def create_mission(
     timeout_seconds: int = 7200,
     command_runner: Callable[..., Any] = subprocess.run,
     kernel_resolver: Callable[..., tuple[str, dict[str, Any]]] = resolve_unbound_kernel,
+    creation_id: str = "",
 ) -> Path:
     """Create one durable mission branch, worktree, and state file."""
 
     repo_path = repo_path.resolve()
-    kernel, kernel_resolution = kernel_resolver(kernel)
-    operator_supplied = bool(goal.strip())
     if timeout_seconds < 1:
         raise ValueError("timeout_seconds must be greater than zero")
-    # Publication fast-forwards this checkout before the next create. Reload
-    # the storage gate when the in-memory module was imported at another sha,
-    # not only when this call is the one that moves HEAD.
-    from blackhole_agent.controller_adoption import reimport_published_storage_budget
-
-    try:
-        storage_budget = reimport_published_storage_budget(
-            repo_path,
-            command_runner=command_runner,
-        )
-    except Exception:
-        import blackhole_agent.storage_budget as storage_budget
-    run_command(
-        ["git", "rev-parse", "--show-toplevel"],
-        cwd=repo_path,
-        command_runner=command_runner,
-    )
-    admission = storage_budget.authorize_mission_worktree(repo_path, target_branch, command_runner=command_runner)
-    target_head = admission["expansion"]["checkout_commit"]
-    if not goal.strip():
-        forced = required_pattern_mission(repo_path)
-        if forced:
-            goal = forced["goal"]
-            done_when = done_when.strip() or forced["done_when"]
-    if not goal.strip() or not done_when.strip():
-        goal, done_when, _src = bind_create_fields(
-            repo_path,
-            goal,
-            done_when,
-            lineage_ref=target_head,
-        )
-
-    mission_id = f"{compact_utc_timestamp()}-{uuid.uuid4().hex[:8]}"
-    branch = f"{branch_prefix.strip('/')}/{slugify(goal or 'autonomous-genesis')}-{mission_id[-8:]}"
-    parent = (
-        worktree_parent.resolve()
-        if worktree_parent is not None
-        else repo_path.parent / f".{repo_path.name}-unbound-worktrees"
-    )
-    parent.mkdir(parents=True, exist_ok=True)
+    if creation_id and not re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", creation_id):
+        raise ValueError("Invalid mission creation ID")
+    mission_id = creation_id or new_mission_id()
+    parent = worktree_parent.resolve() if worktree_parent else repo_path.parent / f".{repo_path.name}-unbound-worktrees"
     workspace = parent / mission_id
-    worktree_setup_recovered = False
-    try:
-        run_command(
-            ["git", "worktree", "add", "-b", branch, str(workspace), target_head],
-            cwd=repo_path,
-            command_runner=command_runner,
-            timeout=WORKTREE_SETUP_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
-        if not worktree_checkout_is_ready(
-            workspace,
-            expected_branch=branch,
-            expected_head=target_head,
-            command_runner=command_runner,
-        ):
-            raise
-        worktree_setup_recovered = True
-    base_head = git_head(workspace, command_runner=command_runner)
-    ensure_git_longpaths(workspace, command_runner=command_runner)
-    try:
-        validation_env.ensure_validation_environment(workspace, command_runner=command_runner)
-    except Exception:
-        # tooling repair must never block mission creation; the validation
-        # replay path retries it before re-executing reported commands
-        pass
     root = mission_root(repo_path, output_dir)
     mission_dir = root / "missions" / mission_id
     state_path = mission_dir / "state.json"
+    intent_path = mission_dir / "creation.json"
+    git_dir = git_text(repo_path, ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                       command_runner=command_runner)
+    with file_guard(Path(git_dir) / "unbound-mission-creation"):
+        if state_path.is_file():
+            state = load_mission(state_path)
+            if (state.mission_id, Path(state.repo_path), Path(state.workspace_path)) != (mission_id, repo_path, workspace):
+                raise ValueError("Mission state does not match the pending checkout")
+        else:
+            state, resolution, recovered = _prepare_mission_creation(
+                repo_path=repo_path, workspace=workspace, intent_path=intent_path, mission_id=mission_id,
+                target_branch=target_branch, branch_prefix=branch_prefix, goal=goal, done_when=done_when,
+                kernel=kernel, model=model, profile=profile, timeout_seconds=timeout_seconds,
+                command_runner=command_runner, kernel_resolver=kernel_resolver,
+            )
+            if not recovered:
+                parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    run_command(["git", "worktree", "add", "-b", state.branch, str(workspace), state.base_head],
+                                cwd=repo_path, command_runner=command_runner, timeout=WORKTREE_SETUP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    if not worktree_checkout_is_ready(workspace, expected_branch=state.branch,
+                                                      expected_head=state.base_head, command_runner=command_runner):
+                        raise
+                    recovered = True
+                if git_head(workspace, command_runner=command_runner) != state.base_head:
+                    raise RuntimeError(f"Checkout moved from the admitted commit. Preserved at {workspace}")
+            ensure_git_longpaths(workspace, command_runner=command_runner)
+            try:
+                validation_env.ensure_validation_environment(workspace, command_runner=command_runner)
+            except Exception:
+                pass  # Validation replay retries setup when it needs the toolchain.
+            event = dict(event="mission.created", at=utc_now_iso(), mission_id=mission_id, goal=state.goal,
+                         done_when=state.done_when, branch=state.branch, base_head=state.base_head,
+                         worktree_setup_recovered=recovered, kernel_resolution=resolution)
+            # Publish the creation event before exposing runnable state. Retrying replaces this one event.
+            atomic_write_text(mission_dir / "events.jsonl", json.dumps(event, sort_keys=True, ensure_ascii=False) + "\n")
+            save_mission(state_path, state)
+        atomic_write_json(latest_pointer_path(repo_path, output_dir), dict(
+            mission_id=mission_id, state_path=str(state_path.resolve()), workspace_path=str(workspace.resolve()),
+            updated_at=state.updated_at,
+        ))
+        intent_path.unlink(missing_ok=True)
+    return state_path.resolve()
+
+
+def new_mission_id() -> str:
+    return f"{compact_utc_timestamp()}-{uuid.uuid4().hex[:8]}"
+
+
+def _prepare_mission_creation(
+    *, repo_path: Path, workspace: Path, intent_path: Path, mission_id: str,
+    target_branch: str, branch_prefix: str, goal: str, done_when: str,
+    kernel: str, model: str | None, profile: str | None, timeout_seconds: int,
+    command_runner: Callable[..., Any], kernel_resolver: Callable[..., tuple[str, dict[str, Any]]],
+) -> tuple[UnboundMission, dict[str, Any], bool]:
+    """Recover an owned checkout or budget a pinned revision before materializing it."""
+    if intent_path.is_file():
+        intent = json.loads(intent_path.read_bytes())
+        state = UnboundMission.from_dict(intent["state"])
+        if (state.mission_id, Path(state.repo_path), Path(state.workspace_path)) != (mission_id, repo_path, workspace):
+            raise ValueError("Creation intent does not match the pending checkout")
+        target_branch = state.base_head
+        if workspace.exists() or workspace.is_symlink():
+            records = git_text(repo_path, ["git", "worktree", "list", "--porcelain", "-z"],
+                               command_runner=command_runner).split("\0\0")
+            expected = [f"HEAD {state.base_head}", f"branch refs/heads/{state.branch}"]
+            for path, *attributes in (record.split("\0") for record in records):
+                if (path.startswith("worktree ") and Path(path[9:]) == workspace and attributes == expected
+                        and workspace.resolve() == workspace and worktree_checkout_is_ready(
+                            workspace, expected_branch=state.branch, expected_head=state.base_head,
+                            command_runner=command_runner,
+                        )):
+                    return state, intent["kernel_resolution"], True
+            raise RuntimeError(f"Interrupted checkout is incomplete or changed. Preserved at {workspace}")
+    else:
+        intent = None
+        kernel, resolution = kernel_resolver(kernel)
+
+    from blackhole_agent.controller_adoption import reimport_published_storage_budget
+
+    try:
+        storage_budget = reimport_published_storage_budget(repo_path, command_runner=command_runner)
+    except Exception:
+        import blackhole_agent.storage_budget as storage_budget
+    admission = storage_budget.authorize_mission_worktree(repo_path, target_branch, command_runner=command_runner)
+    if intent is not None:
+        return state, intent["kernel_resolution"], False
+    base_head = admission["expansion"]["checkout_commit"]
+    operator_supplied = bool(goal.strip())
+    if not operator_supplied and (forced := required_pattern_mission(repo_path)):
+        goal, done_when = forced["goal"], done_when.strip() or forced["done_when"]
+    if not goal.strip() or not done_when.strip():
+        goal, done_when, _ = bind_create_fields(repo_path, goal, done_when, lineage_ref=base_head)
+    branch = f"{branch_prefix.strip('/')}/{slugify(goal or 'autonomous-genesis')}-{mission_id[-8:]}"
     now = utc_now_iso()
     state = UnboundMission(
-        schema_version=SCHEMA_VERSION,
-        mission_id=mission_id,
-        created_at=now,
-        updated_at=now,
-        repo_path=str(repo_path),
-        workspace_path=str(workspace),
-        branch=branch,
-        target_branch=target_branch,
-        goal=goal.strip(),
-        done_when=done_when.strip(),
-        operator_supplied=operator_supplied,
-        status="active",
-        stage="execution" if goal.strip() and done_when.strip() else "genesis",
-        kernel=kernel,
-        model=model,
-        profile=profile,
-        timeout_seconds=timeout_seconds,
-        session_id=str(uuid.uuid4()) if kernel == "grok" else "",
-        base_head=base_head,
-        last_milestone_head=base_head,
+        SCHEMA_VERSION, mission_id, now, now, str(repo_path), str(workspace), branch, target_branch,
+        goal=goal.strip(), done_when=done_when.strip(), operator_supplied=operator_supplied,
+        stage="execution" if goal.strip() and done_when.strip() else "genesis", kernel=kernel, model=model,
+        profile=profile, timeout_seconds=timeout_seconds, session_id=str(uuid.uuid4()) if kernel == "grok" else "",
+        base_head=base_head, last_milestone_head=base_head,
     )
-    save_mission(state_path, state)
-    atomic_write_json(
-        root / "latest-mission.json",
-        {
-            "mission_id": mission_id,
-            "state_path": str(state_path.resolve()),
-            "workspace_path": str(workspace.resolve()),
-            "updated_at": now,
-        },
-    )
-    append_jsonl(
-        mission_dir / "events.jsonl",
-        {
-            "event": "mission.created",
-            "at": now,
-            "mission_id": mission_id,
-            "goal": state.goal,
-            "done_when": state.done_when,
-            "branch": branch,
-            "base_head": base_head,
-            "worktree_setup_recovered": worktree_setup_recovered,
-            "kernel_resolution": kernel_resolution,
-        },
-    )
-    return state_path.resolve()
+    atomic_write_json(intent_path, {"state": asdict(state), "kernel_resolution": resolution})
+    return state, resolution, False
 
 
 def _bind_imported_creator() -> None:
@@ -2866,22 +2861,10 @@ def run_continuous_loop(
             stop_path.unlink()
         except FileNotFoundError:
             pass
-        if creation_reconciler is None:
-            from blackhole_agent.loop_creation_reconcile import (
-                reconcile_interrupted_creations,
-            )
-
-            creation_reconciler = reconcile_interrupted_creations
-        reconcile_report = creation_reconciler(
-            repo_path,
-            output_dir=output_dir,
-            worktree_parent=worktree_parent,
-            command_runner=command_runner,
-        )
-        interrupted_creations = len(reconcile_report.get("new_orphans", []))
         current_state_path: Path | None = None
         lineage_ref = target_branch
         latest = load_latest_mission_if_present(repo_path, output_dir) if resume_latest else None
+        creation_id = ""
         if resume_latest:
             current_state_path, lineage_ref = latest_proven_lineage(
                 repo_path,
@@ -2889,6 +2872,20 @@ def run_continuous_loop(
                 target_branch,
                 command_runner=command_runner,
             )
+            if current_state_path is None and mission_creator is create_mission:
+                try:
+                    previous = json.loads(state_path.read_bytes())
+                    creation_id = str(previous.get("creation_id") or "")
+                except (OSError, ValueError, AttributeError):
+                    pass
+        reconcile_kwargs = dict(output_dir=output_dir, worktree_parent=worktree_parent, command_runner=command_runner)
+        if creation_reconciler is None:
+            from blackhole_agent.loop_creation_reconcile import reconcile_interrupted_creations
+
+            creation_reconciler = reconcile_interrupted_creations
+            reconcile_kwargs["pending_creation_id"] = creation_id
+        interrupted_creations = len(creation_reconciler(repo_path, **reconcile_kwargs).get("new_orphans", []))
+        loop_state["creation_id"] = creation_id
         loop_state["lineage_ref"] = lineage_ref
         if current_state_path is not None:
             current = load_mission(current_state_path)
@@ -3110,19 +3107,18 @@ def run_continuous_loop(
                 should_wait = True
 
                 if current_state_path is None:
-                    loop_state["status"] = "creating_mission"
-                    loop_state["mission_create_started_at"] = utc_now_iso()
-                    loop_state["mission_create_timeout_seconds"] = WORKTREE_SETUP_TIMEOUT_SECONDS
+                    if mission_creator is create_mission:
+                        creation_id = loop_state["creation_id"] or new_mission_id()
+                    loop_state.update(status="creating_mission", creation_id=creation_id,
+                                      mission_create_started_at=utc_now_iso(),
+                                      mission_create_timeout_seconds=WORKTREE_SETUP_TIMEOUT_SECONDS,
+                                      mission_create_attempt_count=int(loop_state["mission_create_attempt_count"]) + 1)
                     save_continuous_loop_state(state_path, loop_state)
                     append_jsonl(events_path, {
                         "event": "continuous_loop.mission_creating", "at": loop_state["mission_create_started_at"],
                         "loop_id": loop_id, "base_ref": lineage_ref,
                         "worktree_timeout_seconds": WORKTREE_SETUP_TIMEOUT_SECONDS,
                     })
-                    loop_state["mission_create_attempt_count"] = (
-                        int(loop_state["mission_create_attempt_count"]) + 1
-                    )
-                    save_continuous_loop_state(state_path, loop_state)
                     try:
                         from blackhole_agent.controller_adoption import (
                             invoke_published_mission_creator,
@@ -3142,10 +3138,12 @@ def run_continuous_loop(
                                 "worktree_parent": worktree_parent,
                                 "timeout_seconds": timeout_seconds,
                                 "command_runner": command_runner,
+                                **({"creation_id": creation_id} if creation_id else {}),
                             },
                             reload_default=mission_creator is create_mission,
                         )
                     except Exception as error:
+                        loop_state["creation_id"] = ""
                         creation_error = str(error) or error.__class__.__name__
                         next_wake = datetime.now(timezone.utc) + timedelta(
                             seconds=interval_seconds
@@ -3182,6 +3180,7 @@ def run_continuous_loop(
                         should_wait = False
                         continue
                     current = load_mission(current_state_path)
+                    loop_state["creation_id"] = ""
                     loop_state["mission_count"] = int(loop_state["mission_count"]) + 1
                     loop_state["current_mission_id"] = current.mission_id
                     loop_state["current_state_path"] = str(current_state_path)

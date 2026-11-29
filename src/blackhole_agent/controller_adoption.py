@@ -364,6 +364,7 @@ CREATOR_SOURCE_DIGEST = "_creator_source_digest"
 _PUBLISHED_CREATOR_SCRIPT = """
 import json
 import sys
+from inspect import signature
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -391,6 +392,8 @@ state = create_mission(
     output_dir=as_path(payload.get("output_dir")) or Path(".blackhole-agent/unbound"),
     worktree_parent=as_path(payload.get("worktree_parent")),
     timeout_seconds=int(payload.get("timeout_seconds") or 7200),
+    **({"creation_id": payload["creation_id"]} if payload.get("creation_id") and
+       "creation_id" in signature(create_mission).parameters else {}),
 )
 result_path.write_text(str(state), encoding="utf-8")
 """
@@ -463,6 +466,7 @@ def _spawn_published_creator(repo_path: Path, call: Mapping[str, Any]) -> Path:
         "output_dir": _json_ready(call.get("output_dir") or ".blackhole-agent/unbound"),
         "worktree_parent": _json_ready(call.get("worktree_parent")),
         "timeout_seconds": int(call.get("timeout_seconds") or 7200),
+        "creation_id": call.get("creation_id", ""),
     }
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
