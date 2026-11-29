@@ -206,285 +206,99 @@ def test_second_occupied_session_collision_failsover_instead_of_looping():
     assert meta.get("source") == "failover"
 
 
-def test_pre_session_tls_abort_is_not_a_retryable_cli_error():
-    artifact = {
-        "returncode": 1,
-        "timed_out": False,
-        "stdout_tail": "",
-        "stderr_tail": (
-            "Error: [aborted] Client network socket disconnected before secure "
-            "TLS connection was established\n\nmissing terminal result"
-        ),
-        "last_message": "",
-        "session_id": "",
-        "decision_final": False,
-    }
-    failure = classify_run_artifact(
-        artifact,
-        error="Cursor CLI failed (exit 1): " + artifact["stderr_tail"],
-    )
-    assert failure.class_id == "pre_session_transport_abort"
-    assert failure.retryable is False
+def _classify_exit(returncode, *, error="", **receipt):
+    """Classify an adapter receipt with empty streams and an absent session by default."""
+    return classify_run_artifact({"returncode": returncode, **receipt}, error=error)
 
+
+def _assert_provider_refusal(provider, peer, diagnosis, *, error=None, **streams):
+    error = error or f"{provider.title()} CLI failed with exit code 1"
+    receipt = {"returncode": 1, **streams}
+    failure = classify_run_artifact(receipt, error=error)
+    assert (failure.class_id, failure.retryable) == (diagnosis, False)
     salvaged = salvage_kernel_failure(
-        error="Cursor CLI failed (exit 1): " + artifact["stderr_tail"],
-        current_kernel="cursor",
-        artifact=artifact,
-        installed_kernels={"grok", "cursor"},
+        error=error, current_kernel=provider, artifact=receipt, installed_kernels={provider, peer},
     )
-    assert salvaged.failover_kernel == "grok"
-    assert salvaged.decision["status"] == "continue"
-    assert "grok" in salvaged.decision["next_step"].lower()
+    assert (salvaged.class_id, salvaged.failover_kernel, salvaged.decision["status"]) == (diagnosis, peer, "continue")
+    assert peer in salvaged.decision["next_step"].lower()
 
-    established = classify_run_artifact({**artifact, "session_id": "already-open"})
+
+def test_pre_session_tls_abort_is_not_a_retryable_cli_error():
+    stderr = (
+        "Error: [aborted] Client network socket disconnected before secure "
+        "TLS connection was established\n\nmissing terminal result"
+    )
+    _assert_provider_refusal("cursor", "grok", "pre_session_transport_abort", stderr_tail=stderr,
+                             error="Cursor CLI failed (exit 1): " + stderr, decision_final=False)
+    established = _classify_exit(1, stderr_tail=stderr, session_id="already-open")
     assert established.class_id != "pre_session_transport_abort"
 
 
 def test_spending_limit_403_is_quota_and_bare_forbidden_is_not():
-    spending = classify_run_artifact(
-        {
-            "returncode": 1,
-            "timed_out": False,
-            "stdout_tail": (
-                '{"type":"error","message":"API error (status 403 Forbidden): '
-                'personal-team-blocked:spending-limit: You have run out of credits"}'
-            ),
-            "stderr_tail": (
-                "status=403 Forbidden error_message=personal-team-blocked:spending-limit: "
-                "You have run out of credits"
-            ),
-            "last_message": "",
-            "session_id": "",
-        },
-        error="Grok CLI failed with exit code 1",
+    _assert_provider_refusal(
+        "grok", "codex", "quota_exhausted",
+        stdout_tail='{"type":"error","message":"API error (status 403 Forbidden): '
+                    'personal-team-blocked:spending-limit: You have run out of credits"}',
+        stderr_tail=("status=403 Forbidden error_message=personal-team-blocked:spending-limit: "
+                     "You have run out of credits"),
     )
-    assert spending.class_id == "quota_exhausted"
-    assert spending.retryable is False
-    kimi = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": (
-                "provider.auth_error: 403 You've reached your usage limit for this billing cycle."
-            ),
-            "last_message": "",
-        },
-        error="Kimi CLI failed with exit code 1",
+    _assert_provider_refusal(
+        "kimi", "codex", "quota_exhausted",
+        stderr_tail="provider.auth_error: 403 You've reached your usage limit for this billing cycle.",
     )
-    assert kimi.class_id == "quota_exhausted"
-    assert kimi.retryable is False
-    bare = classify_run_artifact(
-        {"returncode": 1, "stderr_tail": "HTTP 403 Forbidden", "last_message": ""},
-        error="request failed",
-    )
-    assert bare.class_id == "cli_error"
-    assert bare.retryable is True
+    bare = _classify_exit(1, stderr_tail="HTTP 403 Forbidden", error="request failed")
+    assert (bare.class_id, bare.retryable) == ("cli_error", True)
 
 
 def test_rejected_model_failsover_and_unknown_model_warning_does_not():
-    cursor = {
-        "returncode": 1,
-        "timed_out": False,
-        "stdout_tail": "",
-        "stderr_tail": (
-            "Cannot use this model: grok-4.7-xhigh. Available models: \n\n"
-            "missing terminal result"
-        ),
-        "last_message": "",
-        "session_id": "",
-        "decision_final": False,
-    }
-    failure = classify_run_artifact(
-        cursor,
-        error="Cursor CLI failed (exit 1): " + cursor["stderr_tail"],
+    cursor = "Cannot use this model: grok-4.7-xhigh. Available models: \n\nmissing terminal result"
+    _assert_provider_refusal("cursor", "grok", "model_unavailable", stderr_tail=cursor, decision_final=False,
+                             error="Cursor CLI failed (exit 1): " + cursor)
+    _assert_provider_refusal(
+        "kimi", "codex", "model_unavailable",
+        stderr_tail='error: failed to run prompt: Model "grok-4.6" is not configured in config.toml.',
     )
-    assert failure.class_id == "model_unavailable"
-    assert failure.retryable is False
-    salvaged = salvage_kernel_failure(
-        error="Cursor CLI failed (exit 1): " + cursor["stderr_tail"],
-        current_kernel="cursor",
-        artifact=cursor,
-        installed_kernels={"grok", "cursor"},
-    )
-    assert salvaged.failover_kernel == "grok"
-    assert salvaged.decision["status"] == "continue"
-    assert "grok" in salvaged.decision["next_step"].lower()
-
-    kimi = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": (
-                'error: failed to run prompt: Model "grok-4.6" is not configured '
-                "in config.toml."
-            ),
-            "last_message": "",
-            "session_id": "",
-        },
-        error="Kimi CLI failed with exit code 1",
-    )
-    assert kimi.class_id == "model_unavailable"
-    assert kimi.retryable is False
-
-    warning = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": (
-                "Unknown model grok-4.6 is used. This will use fallback model metadata."
-            ),
-            "last_message": "",
-        },
-        error="Codex CLI failed with exit code 1",
-    )
-    assert warning.class_id == "cli_error"
-    assert warning.retryable is True
-
-    codex_account = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stdout_tail": (
-                "The 'grok-4.6' model is not supported when using Codex with a ChatGPT account."
-            ),
-            "stderr_tail": (
-                "Unknown model grok-4.6 is used. This will use fallback model metadata."
-            ),
-            "last_message": "",
-        },
-        error="Codex CLI failed with exit code 1",
-    )
-    assert codex_account.class_id == "model_unavailable"
-    assert codex_account.retryable is False
-    codex_salvage = salvage_kernel_failure(
-        error="Codex CLI failed with exit code 1",
-        current_kernel="codex",
-        artifact={
-            "returncode": 1,
-            "stdout_tail": (
-                "The 'grok-4.6' model is not supported when using Codex with a ChatGPT account."
-            ),
-            "last_message": "",
-        },
-        installed_kernels={"codex", "grok"},
-    )
-    assert codex_salvage.failover_kernel == "grok"
-    assert codex_salvage.decision["status"] == "continue"
+    warning = "Unknown model grok-4.6 is used. This will use fallback model metadata."
+    account = "The 'grok-4.6' model is not supported when using Codex with a ChatGPT account."
+    plain = _classify_exit(1, stderr_tail=warning, error="Codex CLI failed with exit code 1")
+    assert (plain.class_id, plain.retryable) == ("cli_error", True)
+    for stderr in (warning, ""):
+        _assert_provider_refusal("codex", "grok", "model_unavailable", stdout_tail=account, stderr_tail=stderr)
 
 
 def test_token_fetch_failure_is_auth_and_a_socket_reset_is_not():
-    tls = {
-        "returncode": 1,
-        "timed_out": False,
-        "stdout_tail": "",
-        "stderr_tail": (
-            "error: failed to run prompt: provider.connection_error: OAuth provider "
-            '"managed:kimi-code" failed to fetch an access token: OAuth request to '
-            "https://auth.kimi.com/api/oauth/token failed: fetch failed: Client network "
-            "socket disconnected before secure TLS connection was established\n"
-        ),
-        "last_message": "",
-        "session_id": "session_fb6168fb-ca57-4fa5-851f-16f00d85139b",
-    }
-    failure = classify_run_artifact(tls, error="Kimi CLI failed with exit code 1")
-    assert failure.class_id == "auth_failed"
-    assert failure.retryable is False
-    salvaged = salvage_kernel_failure(
-        error="Kimi CLI failed with exit code 1",
-        current_kernel="kimi",
-        artifact=tls,
-        installed_kernels={"kimi", "codex"},
+    session = "session_fb6168fb-ca57-4fa5-851f-16f00d85139b"
+    tls = "Client network socket disconnected before secure TLS connection was established"
+    oauth = 'provider.connection_error: OAuth provider "managed:kimi-code" failed to fetch an access token: '
+    _assert_provider_refusal(
+        "kimi", "codex", "auth_failed", session_id=session,
+        stderr_tail=(f"error: failed to run prompt: {oauth}OAuth request to https://auth.kimi.com/api/oauth/token "
+                     f"failed: fetch failed: {tls}\n"),
     )
-    assert salvaged.failover_kernel == "codex"
-    assert salvaged.decision["status"] == "continue"
-
-    dns = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": (
-                "provider.connection_error: OAuth provider "
-                '"managed:kimi-code" failed to fetch an access token: '
-                "getaddrinfo ENOTFOUND auth.kimi.com"
-            ),
-            "last_message": "",
-            "session_id": "",
-        },
-        error="Kimi CLI failed with exit code 1",
-    )
-    assert dns.class_id == "auth_failed"
-    assert dns.retryable is False
-
-    reset = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": "fetch failed: read ECONNRESET",
-            "last_message": "",
-            "session_id": "session_fb6168fb-ca57-4fa5-851f-16f00d85139b",
-        },
-        error="Kimi CLI failed with exit code 1",
-    )
-    assert reset.class_id == "cli_error"
-    assert reset.retryable is True
-
-    established_tls = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": (
-                "Client network socket disconnected before secure TLS connection was established"
-            ),
-            "last_message": "",
-            "session_id": "already-open",
-        },
-        error="Cursor CLI failed with exit code 1",
-    )
-    assert established_tls.class_id == "cli_error"
-    assert established_tls.retryable is True
+    _assert_provider_refusal("kimi", "codex", "auth_failed", stderr_tail=oauth + "getaddrinfo ENOTFOUND auth.kimi.com")
+    reset = _classify_exit(1, stderr_tail="fetch failed: read ECONNRESET", session_id=session,
+                           error="Kimi CLI failed with exit code 1")
+    established = _classify_exit(1, stderr_tail=tls, session_id="already-open",
+                                 error="Cursor CLI failed with exit code 1")
+    for normal_error in (reset, established):
+        assert (normal_error.class_id, normal_error.retryable) == ("cli_error", True)
 
 
 def test_provider_overload_is_not_quota_or_a_bare_429():
-    overload = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": (
-                "error: failed to run prompt: provider.rate_limit: 429 "
-                "The engine is currently overloaded, please try again later\n"
-            ),
-            "stdout_tail": (
-                '{"error_name":"APIProviderRateLimitError",'
-                '"error_message":"429 The engine is currently overloaded, please try again later"}'
-            ),
-            "last_message": "",
-            "session_id": "session_101821fc-f52d-4822-ba75-9729754be536",
-        },
-        error="Kimi CLI failed with exit code 1",
+    session = "session_101821fc-f52d-4822-ba75-9729754be536"
+    message = "429 The engine is currently overloaded, please try again later"
+    stderr = "provider.rate_limit: " + message
+    _assert_provider_refusal(
+        "kimi", "grok", "provider_overloaded", session_id=session,
+        stderr_tail="error: failed to run prompt: " + stderr + "\n",
+        stdout_tail=json.dumps({"error_name": "APIProviderRateLimitError", "error_message": message}, separators=(",", ":")),
     )
-    assert overload.class_id == "provider_overloaded"
-    assert overload.retryable is False
-    salvaged = salvage_kernel_failure(
-        error="Kimi CLI failed with exit code 1",
-        current_kernel="kimi",
-        artifact={
-            "returncode": 1,
-            "stderr_tail": (
-                "provider.rate_limit: 429 The engine is currently overloaded, "
-                "please try again later"
-            ),
-            "last_message": "",
-            "session_id": "session_101821fc-f52d-4822-ba75-9729754be536",
-        },
-        installed_kernels={"kimi", "grok"},
-    )
-    assert salvaged.failover_kernel == "grok"
-    assert salvaged.decision["status"] == "continue"
-
-    bare = classify_kernel_failure(
-        returncode=1,
-        stderr_tail="warning: status_code=429 left in an unrelated log line",
-        error="Kimi CLI failed with exit code 1",
-    )
-    assert bare.class_id == "cli_error"
-    assert bare.retryable is True
-
+    _assert_provider_refusal("kimi", "grok", "provider_overloaded", session_id=session, stderr_tail=stderr)
+    bare = classify_kernel_failure(returncode=1, stderr_tail="warning: status_code=429 left in an unrelated log line",
+                                   error="Kimi CLI failed with exit code 1")
+    assert (bare.class_id, bare.retryable) == ("cli_error", True)
     zero_exit = classify_kernel_failure(
-        returncode=0,
-        stderr_tail="provider.rate_limit: 429 The engine is currently overloaded",
-        last_message="finished",
+        returncode=0, stderr_tail="provider.rate_limit: 429 The engine is currently overloaded", last_message="finished",
     )
     assert zero_exit.class_id != "provider_overloaded"
 
@@ -684,6 +498,47 @@ def test_cursor_login_refusal_belongs_to_the_failing_attempt():
         assert classify_run_artifact({**receipt, **variation}).class_id != "auth_failed"
 
 
+def test_busy_or_refused_return_keeps_an_existing_lower_priority_peer_session(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from blackhole_agent.kernel_health import (
+        KernelHealth, kernel_dispatch_admission, load_kernel_health, save_kernel_health, trip_kernel,
+    )
+    from blackhole_agent.kernel_salvage import execute_kernel_turn_with_salvage
+    from blackhole_agent.unbound import KernelTurnResult
+
+    start = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    health = KernelHealth()
+    trip_kernel(health, "cursor", "auth_failed", now=start)
+    save_kernel_health(tmp_path, health, now=start)
+    state = SimpleNamespace(kernel="cursor", model="selected", return_kernel="", return_model=None,
+                            repo_path=str(tmp_path), session_id="original", session_started=True)
+    calls = []
+
+    def serve(active, prompt, directory, **kwargs):
+        calls.append((active.kernel, active.model, active.session_id))
+        if active.kernel == "cursor":
+            raise RuntimeError("401 Unauthorized")
+        return KernelTurnResult(active.kernel, '{"status":"continue"}', "peer-session", (), "")
+
+    def tick(minute, installed):
+        result, _, _ = execute_kernel_turn_with_salvage(
+            state, "task", tmp_path / f"turn-{minute}", kernel_runner=serve, installed_kernels=installed,
+            now=start + timedelta(minutes=minute), probe_peers=False,
+        )
+        state.session_id, state.session_started = result.session_id, True
+
+    tick(2, {"cursor", "kimi"})
+    peers = {"cursor", "kimi", "codex"}
+    with kernel_dispatch_admission(tmp_path, load_kernel_health(tmp_path), now=start + timedelta(hours=1)) as admit:
+        assert admit("cursor")
+        tick(61, peers)
+    tick(62, peers)
+    assert calls == [("kimi", None, ""), ("kimi", None, "peer-session"),
+                     ("cursor", "selected", ""), ("kimi", None, "peer-session")]
+
+
 def test_grok_response_stream_is_not_retryable():
     decode = classify_run_artifact(
         {
@@ -785,11 +640,6 @@ def test_grok_response_stream_is_not_retryable():
     )
     assert bare_mcp_timeout.class_id == "timeout"
     assert bare_mcp_timeout.retryable is True
-
-
-def _classify_exit(returncode, *, error="", **receipt):
-    """Classify an adapter receipt with empty streams and an absent session by default."""
-    return classify_run_artifact({"returncode": returncode, **receipt}, error=error)
 
 
 def test_nested_evidence_cannot_decide_completion():

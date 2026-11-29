@@ -267,6 +267,12 @@ Cursor Agent CLI is available as `--kernel cursor` (optional `--model`). See
 [quality gates and Cursor setup](docs/quality-gates-and-cursor.md) for discovery,
 session recovery and the new autonomous before/after acceptance probe contract.
 
+During a provider outage, mission status shows the active kernel and the
+`return_kernel` and `return_model` saved for recovery. The fallback finishes
+any pending decision in its own session. Once the selected provider can accept
+work, it receives the current worktree and task in a fresh session using the
+saved model. If that attempt fails, the available fallback can resume its session.
+
 Run continuous single-agent self-evolution on a 30-minute outer cadence:
 
 ```bash

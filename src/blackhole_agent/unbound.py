@@ -112,6 +112,7 @@ from blackhole_agent.capability_compounder import (
 )
 from blackhole_agent.kernel_salvage import (
     TURN_STATUSES as TURN_STATUSES,
+    FallbackSession,
     execute_kernel_turn_with_salvage,
     extract_json_decision as extract_json_decision,
     recognized_turn_status,
@@ -201,6 +202,10 @@ class UnboundMission:
     recent_turns: list[dict[str, Any]] = field(default_factory=list)
     milestones: list[dict[str, Any]] = field(default_factory=list)
     decision_only_resume: bool = False
+    # Keep the displaced route until it serves a turn. Its recovery trial may span turns.
+    return_kernel: str = ""
+    return_model: str | None = None
+    fallback_session: FallbackSession | None = None
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "UnboundMission":
@@ -1259,6 +1264,7 @@ def invoke_kernel_turn(
             command=tuple(local.get("command") or ("local-capability-kernel",)),
             result_path=str(local.get("result_path") or ""),
         )
+    resume_id = state.session_id if state.session_started and state.session_id else None
     if state.kernel == "grok":
         plan = grok_launch_plan(state)
         config = GrokCliConfig(
@@ -1277,53 +1283,14 @@ def invoke_kernel_turn(
         # final message. Persist resume semantics on the failure path too,
         # rather than trying to create the same UUID again.
         state.session_started = True
-        result = GrokCliKernel(config, command_runner=command_runner).run(
-            prompt,
-            cwd=workspace,
-            output_dir=kernel_dir,
-            timeout_seconds=state.timeout_seconds,
-        )
-        return KernelTurnResult(
-            kernel="grok",
-            last_message=result.last_message,
-            session_id=state.session_id,
-            command=tuple(result.command),
-            result_path=str(result.result_path),
-        )
-    if state.kernel == "kimi":
-        config = KimiCliConfig(
-            model=state.model,
-            require_explicit_route=False,
-            resume_session_id=(
-                state.session_id if state.session_started and state.session_id else None
-            ),
-        )
-        result = KimiCliKernel(config, command_runner=command_runner).run(
-            prompt,
-            cwd=workspace,
-            output_dir=kernel_dir,
-            timeout_seconds=state.timeout_seconds,
-        )
-        return KernelTurnResult(
-            kernel="kimi",
-            last_message=result.last_message,
-            session_id=result.session_id or state.session_id,
-            command=tuple(result.command),
-            result_path=str(result.result_path),
-        )
-    if state.kernel == "cursor":
-        cursor_config = CursorCliConfig(
-            model=state.model,
-            resume_session_id=state.session_id if state.session_started and state.session_id else None,
-        )
-        cursor_result = CursorCliKernel(cursor_config, command_runner=command_runner).run(
-            prompt, cwd=workspace, output_dir=kernel_dir, timeout_seconds=state.timeout_seconds,
-        )
-        return KernelTurnResult(
-            kernel="cursor", last_message=cursor_result.last_message, session_id=cursor_result.session_id,
-            command=tuple(cursor_result.command), result_path=str(cursor_result.result_path),
-        )
-    if state.kernel == "codex":
+        adapter = GrokCliKernel(config, command_runner=command_runner)
+    elif state.kernel == "kimi":
+        config = KimiCliConfig(model=state.model, require_explicit_route=False, resume_session_id=resume_id)
+        adapter = KimiCliKernel(config, command_runner=command_runner)
+    elif state.kernel == "cursor":
+        config = CursorCliConfig(model=state.model, resume_session_id=resume_id)
+        adapter = CursorCliKernel(config, command_runner=command_runner)
+    elif state.kernel == "codex":
         config = CodexCliConfig(
             model=state.model,
             profile=state.profile,
@@ -1332,23 +1299,20 @@ def invoke_kernel_turn(
             ignore_user_config=False,
             ephemeral=False,
             bypass_approvals_and_sandbox=True,
-            resume_session_id=state.session_id if state.session_started and state.session_id else None,
+            resume_session_id=resume_id,
             json_output=True,
         )
-        result = CodexCliKernel(config, command_runner=command_runner).run(
-            prompt,
-            cwd=workspace,
-            output_dir=kernel_dir,
-            timeout_seconds=state.timeout_seconds,
-        )
-        return KernelTurnResult(
-            kernel="codex",
-            last_message=result.last_message,
-            session_id=result.session_id or state.session_id,
-            command=tuple(result.command),
-            result_path=str(result.result_path),
-        )
-    raise ValueError(f"Unsupported kernel: {state.kernel}")
+        adapter = CodexCliKernel(config, command_runner=command_runner)
+    else:
+        raise ValueError(f"Unsupported kernel: {state.kernel}")
+    result = adapter.run(prompt, cwd=workspace, output_dir=kernel_dir, timeout_seconds=state.timeout_seconds)
+    session_id = getattr(result, "session_id", state.session_id)
+    if not session_id and state.kernel in {"codex", "kimi"}:
+        session_id = state.session_id
+    return KernelTurnResult(
+        kernel=state.kernel, last_message=result.last_message, session_id=session_id,
+        command=tuple(result.command), result_path=str(result.result_path),
+    )
 
 
 def _porcelain_entries(
@@ -3331,8 +3295,8 @@ def run_continuous_loop(
 def mission_summary(state: UnboundMission, state_path: Path) -> dict[str, Any]:
     keys = (
         "mission_id", "status", "stage", "goal", "done_when", "iteration", "milestone_count",
-        "kernel", "model", "branch", "workspace_path", "last_milestone_head", "current_strategy",
-        "next_step", "last_summary", "last_error",
+        "kernel", "model", "return_kernel", "return_model", "branch", "workspace_path", "last_milestone_head",
+        "current_strategy", "next_step", "last_summary", "last_error",
     )
     return {**{key: getattr(state, key) for key in keys}, "state_path": str(state_path)}
 

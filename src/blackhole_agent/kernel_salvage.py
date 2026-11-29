@@ -21,7 +21,7 @@ from copy import copy
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal, Mapping
+from typing import Any, Callable, Iterable, Literal, Mapping, TypedDict
 
 from blackhole_agent.file_guard import atomic_write_text
 from blackhole_agent.kernel_health import (
@@ -31,6 +31,7 @@ from blackhole_agent.kernel_health import (
     TRIP_CLASSES,
     KernelHealth,
     apply_health_reroute,
+    breaker_status,
     empty_local_decision,
     invoke_local_kernel,
     kernel_dispatch_admission,
@@ -662,12 +663,29 @@ def _release_session(state: Any) -> None:
         state.decision_only_resume = False
 
 
-def _switch_kernel(state: Any, kernel: str) -> None:
-    if getattr(state, "kernel", None) != kernel:
-        state.kernel = kernel
-        _release_session(state)
-        if hasattr(state, "model"):
-            state.model = None  # Provider-specific model names cannot cross a failover route.
+class FallbackSession(TypedDict):
+    kernel: str
+    model: str | None
+    session_id: str
+    session_started: bool
+
+
+def _switch_kernel(state: Any, kernel: str, *, outage: bool = False) -> None:
+    if getattr(state, "kernel", None) == kernel:
+        return
+    if outage and state.kernel in CLI_FAILOVER_ORDER and getattr(state, "return_kernel", None) == "":
+        state.return_kernel, state.return_model = state.kernel, getattr(state, "model", None)
+    model = state.return_model if kernel == getattr(state, "return_kernel", None) else None
+    state.kernel = kernel
+    _release_session(state)
+    standby = getattr(state, "fallback_session", None)
+    if standby and kernel != state.return_kernel:
+        if kernel == standby["kernel"]:
+            state.session_id, state.session_started = standby["session_id"], standby["session_started"]
+            model = standby["model"]
+        state.fallback_session = None
+    if hasattr(state, "model"):
+        state.model = model
 
 
 def _confirm_completion(
@@ -747,7 +765,13 @@ def execute_kernel_turn_with_salvage(
             save_kernel_health(repo, store, now=now)
 
     persist()
-    requested = str(getattr(state, "kernel", "") or "")
+    original = state.kernel
+    return_kernel = getattr(state, "return_kernel", "")
+    try_return = (
+        return_kernel in installed and return_kernel in CLI_FAILOVER_ORDER and return_kernel != original
+        and not getattr(state, "decision_only_resume", False) and kernel_is_available(store, return_kernel, now=now)
+    )
+    requested = return_kernel if try_return else original
     peer_probe_report: dict[str, Any]
     if probe_peers:
         try:
@@ -801,7 +825,6 @@ def execute_kernel_turn_with_salvage(
             command_runner=command_runner,
         )
 
-    original = state.kernel
     original_prompt = prompt
 
     def full_task() -> str:
@@ -809,16 +832,31 @@ def execute_kernel_turn_with_salvage(
 
     tried: set[str] = set()
     with kernel_dispatch_admission(repo if persist_health else None, store, now=now) as admit:
+        alternates = tuple(name for name in FAILOVER_ORDER if name in installed or name == LOCAL_KERNEL)
 
-        def reserve(candidate: str) -> str:
-            while candidate and not admit(candidate):
-                tried.add(candidate)
-                candidate = select_failover_kernel(candidate, installed, health=store, now=now, exclude=tried)
-            return candidate
+        def reserve(*preferred: str) -> str:
+            for candidate in (*preferred, *alternates):
+                if candidate and candidate not in tried:
+                    if admit(candidate):
+                        return candidate
+                    tried.add(candidate)
+            return ""
 
-        rerouted = reserve(apply_health_reroute(original, store, installed, now=now))
+        standby = getattr(state, "fallback_session", None)
+        peer = standby["kernel"] if standby else ""
+        active_route = original if standby else apply_health_reroute(original, store, installed, now=now)
+        rerouted = reserve(return_kernel if try_return else "", active_route, peer if peer in alternates else "")
+        returning = try_return and rerouted == return_kernel
+        if returning:
+            # The trial may need a decision-only turn after a controller restart.
+            state.fallback_session = FallbackSession(
+                kernel=original, model=getattr(state, "model", None),
+                session_id=state.session_id, session_started=state.session_started,
+            )
+            peer = original
+
         if rerouted != original:
-            _switch_kernel(state, rerouted)
+            _switch_kernel(state, rerouted, outage=not returning)
             prompt = full_task()
 
         retries: set[tuple[str, str]] = set()
@@ -840,9 +878,12 @@ def execute_kernel_turn_with_salvage(
                 decision = TurnDecision.from_payload(payload)
                 mark_kernel_success(store, state.kernel, now=now)
                 persist()
+                if state.kernel == getattr(state, "return_kernel", ""):
+                    state.return_kernel, state.return_model = "", None
+                    state.fallback_session = None
                 if source == "kernel":
                     meta = {"ok": True, "source": source}
-                    if rerouted != original:
+                    if not returning and rerouted != original:
                         meta.update({"rerouted_from": original, "health_reroute": True})
                 else:
                     meta = salvaged.to_dict()
@@ -851,6 +892,8 @@ def execute_kernel_turn_with_salvage(
                         failover_kernel=state.kernel if source == "failover" else "",
                         released_session=source == "fresh_session",
                     )
+                if peer and provider == return_kernel:
+                    meta["returned_from"] = peer
                 if source == "decision_only_resume" and hasattr(state, "decision_only_resume"):
                     state.decision_only_resume = False
                 condition = getattr(state, "done_when", "") or decision.done_when
@@ -923,14 +966,15 @@ def execute_kernel_turn_with_salvage(
                     decision = TurnDecision.from_payload(salvaged.decision)
                     result = _synthetic_result(state, salvaged, kernel_result, KernelTurnResult)
                     return result, decision, with_probe_meta(salvaged.to_dict())
-                next_kernel = reserve(select_failover_kernel(provider, installed, health=store, now=now, exclude=tried))
+                next_kernel = reserve(peer if peer in alternates else "")
                 if not next_kernel:
                     blocked = salvage_kernel_failure(**evidence, last_message=message, allow_failover=False)
                     decision = TurnDecision.from_payload(blocked.decision)
                     result = _synthetic_result(state, blocked, kernel_result, KernelTurnResult)
                     return result, decision, with_probe_meta(blocked.to_dict())
                 from_kernel = state.kernel
-                _switch_kernel(state, next_kernel)
+                outage = provider == original and breaker_status(store.kernels.get(provider), now=now) != "closed"
+                _switch_kernel(state, next_kernel, outage=outage)
                 source = "failover"
                 prompt = full_task()
 

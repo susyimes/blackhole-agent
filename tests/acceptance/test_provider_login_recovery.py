@@ -67,8 +67,14 @@ def deliver(root, label, minute, *, requested="cursor", mode="serve"):
 @contextmanager
 def holding(root, label, minute):
     # The OS closes this dispatcher's handles on kill. The witness never deletes a lock.
+    command = [sys.executable, __file__, str(root), label, str(minute), "hold"]
+    env = os.environ.copy()
+    if os.name == "nt" and sys.prefix != sys.base_prefix:
+        # Own the interpreter holding the trial. A killed venv launcher can leave it running.
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+        command[0] = sys._base_executable
     with subprocess.Popen(
-        [sys.executable, __file__, str(root), label, str(minute), "hold"],
+        command, env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     ) as process:
         try:
