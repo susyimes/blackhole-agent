@@ -295,12 +295,8 @@ def mission_checkout_roots(repo_path: Path) -> list[Path]:
     return default_ba_roots(Path(repo_path))
 
 
-# The launcher still passes ``--no-worktree-gc``, so publication itself does
-# not reclaim. Completed checkouts therefore accumulate while usage is still
-# below the preventive line. Authorization is the path that runs before
-# ``git worktree add``, and it keeps one newest clean completed checkout
-# whenever the measurement is complete. An incomplete measurement deletes
-# nothing.
+# Authorization keeps the newest completed checkout even below the preventive
+# line because the launcher disables publication-time reclamation.
 BUDGET_RECLAIM_KEEP_RECENT = 1
 
 
@@ -322,35 +318,6 @@ def checkout_growth_bytes(measurement: dict[str, Any], repo_path: Path) -> int:
                 break
         return max(0, total - git_bytes)
     return 0
-
-
-def budget_reclaim_needed(
-    measurement: dict[str, Any], growth_bytes: int, policy: BudgetPolicy
-) -> bool:
-    """True when the next checkout would meet the preventive line or the cap.
-
-    An incomplete measurement does not delete anything. This predicate is the
-    pressure signal. Authorization no longer waits for it: publication
-    reclamation is disabled by the live launcher, so completed checkouts are
-    reclaimed while usage is still below the line.
-    """
-
-    if not bool(measurement.get("complete")):
-        return False
-    logical = int(measurement.get("logical_bytes") or 0)
-    growth = max(0, int(growth_bytes))
-    return logical + growth >= policy.preventive_bytes
-
-
-def completed_checkout_reclaim_allowed(measurement: dict[str, Any]) -> bool:
-    """True when authorization may remove verified completed checkouts.
-
-    A complete measurement is enough. Waiting until the preventive line lets
-    the disabled publication reclaimer leave every finished checkout on disk.
-    An incomplete measurement stays fail-closed and deletes nothing.
-    """
-
-    return bool(measurement.get("complete"))
 
 
 def _remote_lineage_refs(repo: Path) -> tuple[str, ...]:
@@ -1031,7 +998,7 @@ def authorize_mission_worktree(
     temp_reclaim: dict[str, Any] = {}
     reclaim_report: dict[str, Any] | None = None
     supervisor_report: dict[str, Any] | None = None
-    if price is not None and completed_checkout_reclaim_allowed(before):
+    if price is not None and before["complete"]:
         temp_reclaim = reclaim_process_attributable_temps(active_paths=[repo])
         reclaim_report = reclaim_completed_for_budget(repo)
         supervisor_report = reclaim_supervisor_evolution_checkouts(repo, record_receipt=False)

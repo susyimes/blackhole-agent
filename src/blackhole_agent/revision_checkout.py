@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -50,27 +51,36 @@ def _output_bytes(command: list[str], repo: Path, env: dict[str, str], requests:
 
 def checkout_payload_bytes(repo: Path, commit: str) -> int:
     """Price a full, non-recursive worktree at a pinned commit without writing its files."""
-    env = {**os.environ, "GIT_ATTR_SOURCE": commit, "GIT_NO_LAZY_FETCH": "1"}
+    with tempfile.TemporaryDirectory(prefix="blackhole-checkout-price-") as scratch:
+        checkout = RevisionCheckout(repo, commit, Path(scratch), for_pricing=True)
+        return _checkout_payload_bytes(checkout)
 
-    def read(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=repo, env=env, stderr=subprocess.PIPE, timeout=900)
 
-    listing = read("ls-tree", "--full-tree", "-rlz", commit, "--")
-    command = ["git", *_no_smudge(read), "cat-file", "--filters"]
+def _checkout_payload_bytes(checkout: "RevisionCheckout") -> int:
+    listing = checkout.git("ls-files", "-z", "--abbrev=64",
+                           "--format=%(objectmode) %(objectname) %(objectsize)%x09%(eolattr)%x09%(path)")
+    entries = [entry.split(b"\t", 2) for entry in listing.split(b"\0")[:-1]]
+    preserved = {name for meta, eol, name in entries if meta.startswith(b"100")
+                 and eol in (b"-text", b"text eol=lf", b"text=auto eol=lf")}
+    # Git resolves the text action above. --all reports only defined attributes,
+    # so a literal "unspecified" encoding or filter still takes the conversion path.
+    attrs = checkout.git("check-attr", "--cached", "--all", "--stdin", "-z", paths=sorted(preserved))
+    fields = iter(attrs.split(b"\0")[:-1])
+    for name, attr, _ in zip(fields, fields, fields, strict=True):
+        if attr in (b"ident", b"working-tree-encoding", b"filter"):
+            preserved.discard(name)
+
     requests = bytearray()
     size_total = regular_files = 0
-    for entry in listing.split(b"\0")[:-1]:
-        metadata, name = entry.split(b"\t", 1)
-        mode, _, oid, size = metadata.split()
+    for metadata, _, name in entries:
+        mode, oid, size = metadata.split()
         if mode == b"160000":
             continue  # Git leaves an uninitialized submodule directory.
-        if not size.isdigit():  # ls-tree reports BAD for a missing blob.
-            raise ValueError(f"Git blob {oid.decode()} unavailable for {os.fsdecode(name)}")
-        if mode == b"120000":
-            size_total += int(size)  # core.symlinks=false writes the literal link text.
+        if mode == b"120000" or name in preserved:
+            size_total += int(size)
         elif name[:1].isspace():
             # Batch input strips leading whitespace from the path. --path preserves it verbatim.
-            size_total += _output_bytes([*command, "--path=" + os.fsdecode(name), oid.decode()], repo, env, b"")
+            size_total += checkout.filtered_bytes("--path=" + os.fsdecode(name), oid.decode())
         else:
             requests.extend(oid + b" " + name + b"\0")
             regular_files += 1
@@ -78,7 +88,7 @@ def checkout_payload_bytes(repo: Path, commit: str) -> int:
     # A filtered batch header reports the unconverted blob size. Count the
     # actual byte stream, deducting exactly H NUL and a trailing NUL per file.
     if requests:
-        output = _output_bytes([*command, "--buffer", "--batch=H", "-Z"], repo, env, requests)
+        output = checkout.filtered_bytes("--buffer", "--batch=H", "-Z", requests=requests)
         size_total += output - 3 * regular_files
     return size_total
 
@@ -86,7 +96,10 @@ def checkout_payload_bytes(repo: Path, commit: str) -> int:
 class RevisionCheckout:
     """The caller owns the empty scratch directory and its lifetime."""
 
-    def __init__(self, repo: Path, commit: str, scratch: Path, command_runner: Callable = subprocess.run) -> None:
+    def __init__(
+        self, repo: Path, commit: str, scratch: Path, command_runner: Callable = subprocess.run,
+        *, for_pricing: bool = False,
+    ) -> None:
         scratch = scratch.absolute()
         self._runner = command_runner
         location = command_runner(
@@ -98,6 +111,8 @@ class RevisionCheckout:
             **os.environ, "GIT_DIR": os.fsdecode(location.stdout.removesuffix(b"\n")),
             "GIT_INDEX_FILE": str(scratch / "index"), "GIT_ATTR_SOURCE": commit,
         }
+        if for_pricing:
+            self._env.update(GIT_NO_LAZY_FETCH="1", GIT_FLUSH="0")
         self._options = [
             "git", "-c", f"core.hooksPath={scratch / 'hooks'}",
             "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false",
@@ -119,6 +134,10 @@ class RevisionCheckout:
             meta, name = entry.split(b"\t", 1)
             modes[name] = meta.split()[0]
         return modes
+
+    def filtered_bytes(self, *args: str, requests: bytes | bytearray = b"") -> int:
+        command = [*self._options, f"--work-tree={self._tree}", "cat-file", "--filters", *args]
+        return _output_bytes(command, self._tree, self._env, requests)
 
     def write(self, destination: Path, paths: Iterable[bytes]) -> None:
         self.git("checkout-index", f"--prefix={destination.absolute().as_posix()}/", "-z", "--stdin", paths=paths)
