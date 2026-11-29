@@ -1,349 +1,167 @@
-"""Outcome probe: three consecutive nonzero exits open a persisted failure circuit.
-
-A live capability_service process must:
-
-1. Report failure_circuit true and threshold 3 on GET /health.
-2. Let two nonzero exits followed by a success reset the streak.
-3. Open the circuit on the third consecutive nonzero exit.
-4. Answer the next POST /invoke of that id with HTTP 409 capability_circuit_open
-   and leave the invocation journal unchanged.
-5. Still run a different capability while the circuit is open.
-6. Keep the circuit open after a process restart on the same root.
-7. Accept POST /circuits/{id} {"action": "close"} and then return the declared
-   output from the next invoke.
-
-On the previous milestone the fourth consecutive failure still runs the tool,
-GET /health has no failure_circuit flag, and POST /circuits is unknown, so
-this probe reports passed=false. Both outcomes exit 0.
-"""
-
-from __future__ import annotations
+"""Exercise the persisted circuit through HTTP, with overlapping real tool runs."""
 
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-from urllib import request as urlrequest
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
-FLAKY_ID = "capability.absorbed-circuit-flaky"
-SIBLING_ID = "capability.absorbed-circuit-sibling"
+from blackhole_agent import capability_service
 
-_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "if state.get('text') == 'fail':\n"
-    "    sys.stderr.write('deliberate failure\\n')\n"
-    "    raise SystemExit(1)\n"
-    "print(json.dumps({'echo_output': state['text']}))\n"
-)
-
-
-def _ledger_entry(capability_id: str, name: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": name,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
+PRIMARY = "capability.absorbed-circuit-flaky"
+SIBLING = "capability.absorbed-circuit-sibling"
+TOOL = """import json, os, sys, time
+from pathlib import Path
+text = json.load(sys.stdin)["text"]
+if text.startswith("hold-"):
+    effects = Path(os.environ["BLACKHOLE_EFFECT_DIR"])
+    (effects / text).touch()
+    deadline = time.monotonic() + 30
+    while not (effects / "release").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if not (effects / "release").exists():
+        raise RuntimeError("fixture release timed out")
+if text.endswith("fail"):
+    sys.exit(1)
+print(json.dumps({"echo": text}))
+"""
 
 
-def _write_tool(root: Path, slug: str, capability_id: str, name: str) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / slug
-    tool_dir.mkdir(parents=True, exist_ok=True)
-    (tool_dir / "tool.py").write_text(_TOOL, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": slug,
-                "name": name,
-                "command": ["python", "tool.py"],
-                "requires": ["text"],
-                "provides": ["echo_output"],
-                "cases": [
-                    {"input": {"text": "ok"}, "expect": {"echo_output": "ok"}},
-                    {"input": {"text": "recovered"}, "expect": {"echo_output": "recovered"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+def setup(root):
+    caps = root / "capabilities"
+    ledger = {}
+    for ident in (PRIMARY, SIBLING):
+        slug = ident.removeprefix("capability.absorbed-")
+        tool = caps / "absorbed" / slug
+        tool.mkdir(parents=True)
+        (tool / "tool.py").write_text(TOOL, encoding="utf-8")
+        (tool / "absorption.json").write_text(json.dumps({
+            "schema_version": 1, "slug": slug, "name": slug, "command": ["python", "tool.py"],
+            "requires": ["text"], "provides": ["echo"],
+            "cases": [{"input": {"text": s}, "expect": {"echo": s}} for s in ("ok", "sibling")],
+        }), encoding="utf-8")
+        ledger[ident] = {"id": ident, "last_proof_exit_code": 0}
+    (caps / "ledger.json").write_text(json.dumps({"schema_version": 1, "capabilities": ledger}), encoding="utf-8")
 
 
-def _write_repo(root: Path) -> None:
-    _write_tool(root, "circuit-flaky", FLAKY_ID, "probe circuit flaky")
-    _write_tool(root, "circuit-sibling", SIBLING_ID, "probe circuit sibling")
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "updated_at": "",
-                "capabilities": {
-                    FLAKY_ID: _ledger_entry(FLAKY_ID, "probe circuit flaky"),
-                    SIBLING_ID: _ledger_entry(SIBLING_ID, "probe circuit sibling"),
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def _request(
-    method: str,
-    url: str,
-    data: bytes | None = None,
-    *,
-    timeout: int = 30,
-) -> tuple[int, object]:
-    req = urlrequest.Request(url, data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-        req.add_header("Accept", "application/json")
-    try:
-        with urlrequest.urlopen(req, timeout=timeout) as response:
-            raw = response.read().decode("utf-8")
-            try:
-                return response.status, json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                return response.status, raw
-    except HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+@contextmanager
+def server(root):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("BLACKHOLE_")}
+    env["PYTHONPATH"] = str(Path(capability_service.__file__).resolve().parents[1])
+    with subprocess.Popen(
+        [sys.executable, "-m", "blackhole_agent.capability_service", "serve", "--root", str(root),
+         "--port", "0", "--max-inflight", "8"], cwd=root, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
         try:
-            return exc.code, json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
-            return exc.code, raw
-    except (URLError, TimeoutError, OSError) as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}
-
-
-def _invoke(url: str, capability_id: str, text: str) -> tuple[int, object]:
-    body = json.dumps(
-        {"capability_id": capability_id, "input": {"text": text}},
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return _request("POST", f"{url}/invoke", body)
-
-
-def _journal_count(root: Path, capability_id: str) -> int:
-    path = root / ".blackhole-agent" / "invocation-history.jsonl"
-    if not path.is_file():
-        return 0
-    count = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if record.get("capability_id") == capability_id:
-            count += 1
-    return count
-
-
-def _read_ready_line(process: subprocess.Popen, sink: dict) -> None:
-    try:
-        line = process.stdout.readline() if process.stdout is not None else ""
-        sink["ready_line"] = line[:500] if isinstance(line, str) else ""
-        sink["ready"] = json.loads(line)
-    except Exception as exc:
-        sink["ready"] = None
-        sink["ready_error"] = f"{type(exc).__name__}: {exc}"
-
-
-def _start_plane(src_root: Path, root: Path) -> tuple[subprocess.Popen, dict]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(src_root)
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "blackhole_agent.capability_service",
-            "serve",
-            "--port",
-            "0",
-            "--root",
-            str(root),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    sink: dict[str, object] = {}
-    reader = threading.Thread(target=_read_ready_line, args=(process, sink), daemon=True)
-    reader.start()
-    reader.join(timeout=60)
-    return process, sink
-
-
-def _stop_plane(process: subprocess.Popen) -> str:
-    process.kill()
-    try:
-        _out, err = process.communicate(timeout=10)
-    except Exception:
-        err = ""
-    return err if isinstance(err, str) else ""
-
-
-def _listening_url(sink: dict) -> str:
-    ready = sink.get("ready")
-    if not isinstance(ready, dict) or not ready.get("listening"):
-        return ""
-    return f"http://127.0.0.1:{ready['listening']}"
-
-
-def _error_of(body: object) -> object:
-    if isinstance(body, dict):
-        return body.get("error")
-    return None
-
-
-def _output_of(body: object) -> object:
-    if isinstance(body, dict):
-        return body.get("output")
-    return None
-
-
-def main() -> dict[str, object]:
-    observed: dict[str, object] = {"family": "failure-circuit"}
-    try:
-        import blackhole_agent.capability_service as service
-    except Exception as error:
-        observed["error"] = type(error).__name__
-        observed["detail"] = str(error)
-        return {"passed": False, "observed": observed}
-
-    src_root = Path(service.__file__).resolve().parents[1]
-    scratch = tempfile.TemporaryDirectory(prefix="failure-circuit-", ignore_cleanup_errors=True)
-    try:
-        root = Path(scratch.name) / "repo"
-        root.mkdir()
-        _write_repo(root)
-        process, sink = _start_plane(src_root, root)
-        try:
-            url = _listening_url(sink)
-            observed["ready"] = sink.get("ready")
-            if not url:
-                observed["detail"] = "server never reported a listening port"
-                return {"passed": False, "observed": observed}
-            health_status, health = _request("GET", f"{url}/health")
-            observed["health_status"] = health_status
-            observed["failure_circuit"] = health.get("failure_circuit") if isinstance(health, dict) else None
-            observed["failure_circuit_threshold"] = (
-                health.get("failure_circuit_threshold") if isinstance(health, dict) else None
-            )
-            reset_statuses = []
-            for text in ("fail", "fail", "ok"):
-                status, body = _invoke(url, FLAKY_ID, text)
-                reset_statuses.append(status)
-                if text == "ok":
-                    observed["reset_output"] = _output_of(body)
-            observed["reset_statuses"] = reset_statuses
-            streak_statuses = []
-            for _ in range(3):
-                status, _body = _invoke(url, FLAKY_ID, "fail")
-                streak_statuses.append(status)
-            observed["streak_statuses"] = streak_statuses
-            blocked_status, blocked = _invoke(url, FLAKY_ID, "fail")
-            observed["blocked_status"] = blocked_status
-            observed["blocked_error"] = _error_of(blocked)
-            observed["journal_after_block"] = _journal_count(root, FLAKY_ID)
-            sibling_status, sibling = _invoke(url, SIBLING_ID, "sibling")
-            observed["sibling_status"] = sibling_status
-            observed["sibling_output"] = _output_of(sibling)
-            circuit_status, circuit = _request("GET", f"{url}/circuits/{FLAKY_ID}")
-            observed["circuit_status"] = circuit_status
-            observed["circuit_open"] = circuit.get("open") if isinstance(circuit, dict) else None
-            observed["circuit_consecutive"] = (
-                circuit.get("consecutive_failures") if isinstance(circuit, dict) else None
-            )
+            ready = queue.Queue()
+            threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True).start()
+            yield f"http://127.0.0.1:{json.loads(ready.get(timeout=15))['listening']}"
         finally:
-            observed["server_stderr"] = (_stop_plane(process) or "")[-1500:]
+            process.kill()
+            process.wait(timeout=5)
 
-        restarted, restart_sink = _start_plane(src_root, root)
+
+def request(url, data=None):
+    body = json.dumps(data).encode() if data is not None else None
+    try:
+        response = urlopen(Request(url, data=body, headers={"Content-Type": "application/json"}), timeout=35)
+    except HTTPError as error:
+        response = error
+    with response:
+        return response.status, json.load(response)
+
+
+def invoke(url, text, ident=PRIMARY):
+    return request(url + "/invoke", {"capability_id": ident, "input": {"text": text}})
+
+
+def circuit(url, close=False):
+    status, result = request(url + "/circuits/" + PRIMARY, {"action": "close"} if close else None)
+    return [status, result.get("open"), result.get("consecutive_failures")]
+
+
+def start_held(pool, root, url, text):
+    future = pool.submit(invoke, url, text)
+    artifacts = root / ".blackhole-agent" / "invocation-artifacts"
+    deadline = time.monotonic() + 10
+    while not future.done() and time.monotonic() < deadline:
+        marker = next(artifacts.glob(f"*/{text}"), None)
+        if marker:
+            return future, marker.with_name("release")
+        time.sleep(0.02)
+    raise RuntimeError(f"tool did not reach its barrier: {text}")
+
+
+def release(held):
+    future, marker = held
+    marker.touch()
+    return future.result(timeout=10)
+
+
+def observe(root, observed):
+    journal = root / ".blackhole-agent" / "invocation-history.jsonl"
+    with server(root) as owner, server(root) as peer, ThreadPoolExecutor(max_workers=3) as pool:
+        status, health = request(peer + "/health")
+        observed["health"] = [status, health.get("failure_circuit"), health.get("failure_circuit_threshold")]
+        observed["ordinary_reset"] = [invoke(peer, text)[0] for text in ("fail", "fail", "ok")]
+        observed["cleared_streak"] = circuit(peer)
+        held = []
         try:
-            restart_url = _listening_url(restart_sink)
-            observed["restart_ready"] = restart_sink.get("ready")
-            if not restart_url:
-                observed["detail"] = "restarted server never reported a listening port"
-                return {"passed": False, "observed": observed}
-            persisted_status, persisted = _invoke(restart_url, FLAKY_ID, "fail")
-            observed["persisted_status"] = persisted_status
-            observed["persisted_error"] = _error_of(persisted)
-            observed["journal_after_restart"] = _journal_count(root, FLAKY_ID)
-            close_body = json.dumps({"action": "close"}).encode("utf-8")
-            close_status, closed = _request(
-                "POST", f"{restart_url}/circuits/{FLAKY_ID}", close_body
-            )
-            observed["close_status"] = close_status
-            observed["close_open"] = closed.get("open") if isinstance(closed, dict) else None
-            recovered_status, recovered = _invoke(restart_url, FLAKY_ID, "recovered")
-            observed["recovered_status"] = recovered_status
-            observed["recovered_output"] = _output_of(recovered)
-            observed["journal_after_recover"] = _journal_count(root, FLAKY_ID)
+            for text in ("hold-open-ok", "hold-reset-fail", "hold-reset-ok"):
+                held.append(start_held(pool, root, owner, text))
+            observed["trip"] = [invoke(peer, "fail")[0] for _ in range(3)]
+            observed["late_open_success"] = release(held[0])[1].get("output")
+            before = journal.stat().st_size
+            status, blocked = invoke(peer, "blocked")
+            observed["sticky"] = [status, blocked.get("error"), before == journal.stat().st_size, circuit(peer)]
+            observed["sibling"] = invoke(peer, "sibling", SIBLING)[1].get("output")
+            observed["close"] = circuit(peer, close=True)
+            observed["fresh_failures"] = [invoke(peer, "fail")[0] for _ in range(2)]
+            observed["late_failure"] = release(held[1])[0]
+            observed["after_late_failure"] = circuit(peer)
+            observed["late_reset_success"] = release(held[2])[1].get("output")
+            observed["after_late_success"] = circuit(peer)
+            observed["fresh_trip"] = [invoke(peer, "fail")[0], circuit(peer)]
         finally:
-            observed["restart_stderr"] = (_stop_plane(restarted) or "")[-1500:]
+            for _, marker in held:
+                marker.touch()
+    with server(root) as restarted:
+        observed["persisted"] = [circuit(restarted), invoke(restarted, "blocked")[0]]
+        observed["restart_close"] = circuit(restarted, close=True)
+        status, result = invoke(restarted, "recovered")
+        observed["recovered"] = [status, result.get("output")]
 
-        reset_output = observed.get("reset_output")
-        sibling_output = observed.get("sibling_output")
-        recovered_output = observed.get("recovered_output")
-        passed = bool(
-            observed.get("failure_circuit") is True
-            and observed.get("failure_circuit_threshold") == 3
-            and observed.get("reset_statuses") == [502, 502, 200]
-            and isinstance(reset_output, dict)
-            and reset_output.get("echo_output") == "ok"
-            and observed.get("streak_statuses") == [502, 502, 502]
-            and observed.get("blocked_status") == 409
-            and observed.get("blocked_error") == "capability_circuit_open"
-            and observed.get("journal_after_block") == 6
-            and observed.get("sibling_status") == 200
-            and isinstance(sibling_output, dict)
-            and sibling_output.get("echo_output") == "sibling"
-            and observed.get("circuit_status") == 200
-            and observed.get("circuit_open") is True
-            and observed.get("circuit_consecutive") == 3
-            and observed.get("persisted_status") == 409
-            and observed.get("persisted_error") == "capability_circuit_open"
-            and observed.get("journal_after_restart") == 6
-            and observed.get("close_status") == 200
-            and observed.get("close_open") is False
-            and observed.get("recovered_status") == 200
-            and isinstance(recovered_output, dict)
-            and recovered_output.get("echo_output") == "recovered"
-            and observed.get("journal_after_recover") == 7
-        )
-        observed["checks_passed"] = passed
-        return {"passed": passed, "observed": observed}
+
+def main():
+    observed = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="failure-circuit-") as directory:
+            root = Path(directory)
+            setup(root)
+            observe(root, observed)
     except Exception as exc:
         observed["error"] = f"{type(exc).__name__}: {exc}"
-        return {"passed": False, "observed": observed}
-    finally:
-        scratch.cleanup()
+    opened, closed, two_failures = [200, True, 3], [200, False, 0], [200, False, 2]
+    expected = {
+        "health": [200, True, 3], "ordinary_reset": [502, 502, 200], "cleared_streak": closed,
+        "trip": [502, 502, 502], "late_open_success": {"echo": "hold-open-ok"},
+        "sticky": [409, "capability_circuit_open", True, opened], "sibling": {"echo": "sibling"},
+        "close": closed, "fresh_failures": [502, 502], "late_failure": 502, "after_late_failure": two_failures,
+        "late_reset_success": {"echo": "hold-reset-ok"}, "after_late_success": two_failures,
+        "fresh_trip": [502, opened], "persisted": [opened, 409], "restart_close": closed,
+        "recovered": [200, {"echo": "recovered"}],
+    }
+    print(json.dumps({"passed": observed == expected, "observed": observed}))
 
 
 if __name__ == "__main__":
-    try:
-        report = main()
-    except Exception as exc:
-        report = {
-            "passed": False,
-            "observed": {"family": "failure-circuit", "error": f"{type(exc).__name__}: {exc}"},
-        }
-    print(json.dumps(report, sort_keys=True))
+    main()

@@ -1,12 +1,12 @@
 """Persisted consecutive-failure circuit for governed tool invokes.
 
-A capability that exits nonzero three times in a row is closed: later
+A capability that exits nonzero three times in a row trips its circuit: later
 ``POST /invoke`` calls return HTTP 409 ``capability_circuit_open`` and do
 not spawn. The streak and the open flag live in SQLite under the service
-root, so a process restart keeps the circuit closed. One successful exit
+root, so a process restart keeps the circuit open. One successful exit
 before the threshold clears the streak. ``POST /circuits/{id}`` with
-``{"action": "close"}`` clears an open circuit so the next call can spawn.
-A different capability is unaffected.
+``{"action": "close"}`` starts a fresh streak and permits new calls.
+Completions from before that reset cannot change the fresh streak.
 
 Resource-limit quarantine is a separate ledger flag. Callers record
 completed nonzero exits, wall-clock timeouts, and zero exits that do not
@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import re
 import sqlite3
-import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,9 +28,6 @@ CIRCUITS_PREFIX = "/circuits/"
 DB_RELATIVE = Path(".blackhole-agent") / "invocation-failure-circuit.sqlite3"
 CAPABILITY_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
-_LOCKS_GUARD = threading.Lock()
-_LOCKS: dict[str, threading.Lock] = {}
-
 
 class CircuitStoreError(Exception):
     """The circuit database could not be read or written."""
@@ -39,16 +35,6 @@ class CircuitStoreError(Exception):
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def _lock_for(path: Path) -> threading.Lock:
-    key = str(path)
-    with _LOCKS_GUARD:
-        lock = _LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _LOCKS[key] = lock
-        return lock
 
 
 def parse_circuit_path(path: str) -> str | None:
@@ -106,7 +92,6 @@ class FailureCircuit:
         if self.threshold < 1:
             raise ValueError("threshold must be at least 1")
         self.path = self.root / DB_RELATIVE
-        self._lock = _lock_for(self.path)
 
     @contextmanager
     def _database(self) -> Iterator[sqlite3.Connection]:
@@ -122,8 +107,11 @@ class FailureCircuit:
                 "capability_id TEXT PRIMARY KEY, "
                 "consecutive_failures INTEGER NOT NULL, "
                 "open INTEGER NOT NULL, "
-                "updated_at TEXT NOT NULL)"
+                "updated_at TEXT NOT NULL, "
+                "generation INTEGER NOT NULL DEFAULT 0)"
             )
+            if not any(row["name"] == "generation" for row in connection.execute("PRAGMA table_info(circuits)")):
+                connection.execute("ALTER TABLE circuits ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
             yield connection
             connection.commit()
         except (sqlite3.Error, OSError) as exc:
@@ -132,78 +120,57 @@ class FailureCircuit:
             if connection is not None:
                 connection.close()
 
-    def _empty(self, capability_id: str) -> dict[str, Any]:
+    def _view(self, capability_id: str, row: sqlite3.Row | None) -> dict[str, Any]:
         return {
             "capability_id": capability_id,
-            "open": False,
-            "consecutive_failures": 0,
+            "open": bool(row["open"]) if row is not None else False,
+            "consecutive_failures": row["consecutive_failures"] if row is not None else 0,
             "threshold": self.threshold,
+            "generation": row["generation"] if row is not None else 0,
         }
 
-    def _from_row(self, row: sqlite3.Row) -> dict[str, Any]:
-        return {
-            "capability_id": str(row["capability_id"]),
-            "open": bool(row["open"]),
-            "consecutive_failures": int(row["consecutive_failures"]),
-            "threshold": self.threshold,
-        }
+    @staticmethod
+    def _get(connection: sqlite3.Connection, ident: str) -> sqlite3.Row | None:
+        return connection.execute("SELECT * FROM circuits WHERE capability_id = ?", (ident,)).fetchone()
 
     def view(self, capability_id: str) -> dict[str, Any]:
         ident = validate_capability_id(capability_id)
-        with self._lock, self._database() as connection:
-            row = connection.execute(
-                "SELECT * FROM circuits WHERE capability_id = ?", (ident,)
-            ).fetchone()
-        if row is None:
-            return self._empty(ident)
-        return self._from_row(row)
+        with self._database() as connection:
+            return self._view(ident, self._get(connection, ident))
 
     def open_count(self) -> int:
-        with self._lock, self._database() as connection:
-            row = connection.execute(
-                "SELECT COUNT(*) AS n FROM circuits WHERE open = 1"
-            ).fetchone()
-        return int(row["n"] if row is not None else 0)
+        with self._database() as connection:
+            return connection.execute("SELECT COUNT(*) FROM circuits WHERE open = 1").fetchone()[0]
 
-    def note_failure(self, capability_id: str) -> dict[str, Any]:
-        """Count one completed failure. The call that reaches the threshold opens the circuit."""
+    def note_failure(self, capability_id: str, *, generation: int | None = None) -> dict[str, Any]:
+        return self._update(capability_id, failed=True, generation=generation)
 
-        ident = validate_capability_id(capability_id)
-        with self._lock, self._database() as connection:
-            row = connection.execute(
-                "SELECT * FROM circuits WHERE capability_id = ?", (ident,)
-            ).fetchone()
-            if row is not None and bool(row["open"]):
-                return self._from_row(row)
-            consecutive = int(row["consecutive_failures"] if row is not None else 0) + 1
-            opened = 1 if consecutive >= self.threshold else 0
-            connection.execute(
-                "INSERT INTO circuits (capability_id, consecutive_failures, open, updated_at) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(capability_id) DO UPDATE SET "
-                "consecutive_failures = excluded.consecutive_failures, "
-                "open = excluded.open, updated_at = excluded.updated_at",
-                (ident, consecutive, opened, _utc_now_iso()),
-            )
-            stored = connection.execute(
-                "SELECT * FROM circuits WHERE capability_id = ?", (ident,)
-            ).fetchone()
-        if stored is None:
-            raise CircuitStoreError("failure circuit write did not persist")
-        return self._from_row(stored)
-
-    def note_success(self, capability_id: str) -> dict[str, Any]:
-        """A successful exit before the threshold clears the streak."""
-
-        ident = validate_capability_id(capability_id)
-        with self._lock, self._database() as connection:
-            connection.execute("DELETE FROM circuits WHERE capability_id = ?", (ident,))
-        return self._empty(ident)
+    def note_success(self, capability_id: str, *, generation: int | None = None) -> dict[str, Any]:
+        return self._update(capability_id, generation=generation)
 
     def close(self, capability_id: str) -> dict[str, Any]:
-        """Operator close. Idempotent when the circuit is already clear."""
+        return self._update(capability_id, reset=True)
 
+    def _update(
+        self, capability_id: str, *, failed: bool = False, generation: int | None = None, reset: bool = False,
+    ) -> dict[str, Any]:
+        """Read and update under one writer transaction, including across replicas."""
         ident = validate_capability_id(capability_id)
-        with self._lock, self._database() as connection:
-            connection.execute("DELETE FROM circuits WHERE capability_id = ?", (ident,))
-        return self._empty(ident)
+        with self._database() as connection:
+            current = self._view(ident, self._get(connection, ident))
+            if not reset and (current["open"] or (generation is not None and generation != current["generation"])):
+                return current
+            if not reset and not failed and not current["consecutive_failures"]:
+                return current
+            streak = current["consecutive_failures"] + 1 if failed else 0
+            opened = streak >= self.threshold
+            epoch = current["generation"] + int(reset)
+            connection.execute(
+                "INSERT INTO circuits (capability_id, consecutive_failures, open, updated_at, generation) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(capability_id) DO UPDATE SET "
+                "consecutive_failures = excluded.consecutive_failures, "
+                "open = excluded.open, updated_at = excluded.updated_at, generation = excluded.generation",
+                (ident, streak, opened, _utc_now_iso(), epoch),
+            )
+            return dict(current, open=opened, consecutive_failures=streak, generation=epoch)

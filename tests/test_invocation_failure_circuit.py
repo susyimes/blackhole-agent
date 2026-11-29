@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -75,3 +77,22 @@ def test_further_failures_do_not_advance_an_open_circuit(tmp_path: Path) -> None
     again = circuit.note_failure("capability.absorbed-flaky")
     assert again["open"] is True
     assert again["consecutive_failures"] == FAILURE_CIRCUIT_THRESHOLD
+
+
+def test_legacy_store_preserves_tripped_circuits_when_migrated(tmp_path: Path) -> None:
+    circuit = FailureCircuit(tmp_path)
+    ident = "capability.absorbed-flaky"
+    circuit.path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(circuit.path)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE circuits (capability_id TEXT PRIMARY KEY, consecutive_failures INTEGER NOT NULL, "
+            "open INTEGER NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        connection.execute("INSERT INTO circuits VALUES (?, 3, 1, 'legacy')", (ident,))
+    old = circuit.view(ident)
+    assert old["open"] and old["consecutive_failures"] == 3
+    new = circuit.close(ident)
+    assert not new["open"] and new["generation"] != old["generation"]
+    peer = FailureCircuit(tmp_path)
+    assert peer.note_failure(ident, generation=old["generation"]) == new
+    assert peer.note_failure(ident, generation=new["generation"])["consecutive_failures"] == 1

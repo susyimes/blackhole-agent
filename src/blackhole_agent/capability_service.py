@@ -473,6 +473,13 @@ from blackhole_agent.invocation_artifacts import (
     prepare_artifact_dir,
     serve_invocation_artifact as serve_invocation_artifact,
 )
+from blackhole_agent.invocation_failure_circuit import (
+    CircuitStoreError,
+    FailureCircuit,
+    failure_circuit_health,
+    parse_circuit_path,
+    public_circuit_view,
+)
 from blackhole_agent.invocation_webhooks import (
     DISABLED_WEBHOOKS,
     SIGNATURE_HEADER as WEBHOOK_SIGNATURE_HEADER,
@@ -1463,13 +1470,10 @@ def reproof_capability(
     return verdict
 
 
-def _circuit_refusal(root: Path, capability_id: str) -> None:
-    """Refuse a spawn when this capability's failure circuit is open."""
-
-    from blackhole_agent.invocation_failure_circuit import CircuitStoreError, FailureCircuit
-
+def _circuit_admission(circuit: FailureCircuit, capability_id: str) -> int:
+    """Refuse an open circuit or return the generation that admitted the call."""
     try:
-        view = FailureCircuit(root).view(capability_id)
+        view = circuit.view(capability_id)
     except CircuitStoreError as exc:
         raise InvocationError(503, "circuit_store_unavailable") from exc
     if view["open"]:
@@ -1482,24 +1486,7 @@ def _circuit_refusal(root: Path, capability_id: str) -> None:
                 "threshold": view["threshold"],
             },
         )
-
-
-def _remember_circuit_failure(root: Path, capability_id: str) -> None:
-    from blackhole_agent.invocation_failure_circuit import CircuitStoreError, FailureCircuit
-
-    try:
-        FailureCircuit(root).note_failure(capability_id)
-    except CircuitStoreError:
-        return
-
-
-def _remember_circuit_success(root: Path, capability_id: str) -> None:
-    from blackhole_agent.invocation_failure_circuit import CircuitStoreError, FailureCircuit
-
-    try:
-        FailureCircuit(root).note_success(capability_id)
-    except CircuitStoreError:
-        return
+    return view["generation"]
 
 
 def invoke_capability(
@@ -1542,7 +1529,8 @@ def invoke_capability(
             f"{quarantine.get('reason', 'resource limit violated')}",
             extra={"violation": "resource_quarantined", "quarantine": quarantine},
         )
-    _circuit_refusal(root, capability_id)
+    circuit = FailureCircuit(root)
+    generation = _circuit_admission(circuit, capability_id)
     if not isinstance(provided_input, dict):
         raise InvocationError(422, "input must be a JSON object")
     requires = set(item["requires"])
@@ -1556,6 +1544,14 @@ def invoke_capability(
         if extra:
             problems.append(f"unexpected keys: {extra}")
         raise InvocationError(422, "; ".join(problems))
+
+    def record_circuit(ok: bool) -> None:
+        note = circuit.note_success if ok else circuit.note_failure
+        try:
+            note(capability_id, generation=generation)
+        except CircuitStoreError:
+            return
+
     if item.get("kind") == PLUGIN_KIND:
         plane = active_mcp_plugin_plane()
         if plane is None:
@@ -1585,17 +1581,17 @@ def invoke_capability(
             raise
         except McpProtocolError as exc:
             record_plugin(False, str(exc))
-            _remember_circuit_failure(root, capability_id)
+            record_circuit(False)
             raise InvocationError(502, f"plugin tool failed: {exc}") from exc
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             record_plugin(False, f"{type(exc).__name__}: {exc}")
-            _remember_circuit_failure(root, capability_id)
+            record_circuit(False)
             raise InvocationError(
                 502, f"plugin tool failed: {type(exc).__name__}: {exc}"
             ) from exc
         output = dict(result.get("output") or {})
         record_plugin(True)
-        _remember_circuit_success(root, capability_id)
+        record_circuit(True)
         return {
             "ok": True,
             "capability_id": capability_id,
@@ -1653,7 +1649,7 @@ def invoke_capability(
         raise
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         record(False, f"{type(exc).__name__}: {exc}")
-        _remember_circuit_failure(root, capability_id)
+        record_circuit(False)
         raise InvocationError(502, f"tool execution failed: {type(exc).__name__}: {exc}") from exc
     if completed.returncode != 0:
         violation = detect_resource_violation(completed, limits)
@@ -1667,26 +1663,26 @@ def invoke_capability(
             )
         detail = tool_failure_detail(completed.stderr or "")
         record(False, f"exited {completed.returncode}: {detail}")
-        _remember_circuit_failure(root, capability_id)
+        record_circuit(False)
         raise InvocationError(502, f"tool exited {completed.returncode}: {detail}")
     try:
         fragment = json.loads(completed.stdout or "")
     except json.JSONDecodeError as exc:
         record(False, "stdout is not a JSON fragment")
-        _remember_circuit_failure(root, capability_id)
+        record_circuit(False)
         raise InvocationError(502, f"tool stdout is not a JSON fragment: {exc}") from exc
     if not isinstance(fragment, dict):
         record(False, "stdout is not a JSON object")
-        _remember_circuit_failure(root, capability_id)
+        record_circuit(False)
         raise InvocationError(502, "tool stdout must be a JSON object")
     missing_provides = [key for key in item["provides"] if key not in fragment]
     if missing_provides:
         record(False, f"missing provides keys: {missing_provides}")
-        _remember_circuit_failure(root, capability_id)
+        record_circuit(False)
         raise InvocationError(502, f"tool output missing provides keys: {missing_provides}")
     output = {key: fragment[key] for key in item["provides"]}
     record(True)
-    _remember_circuit_success(root, capability_id)
+    record_circuit(True)
     return {
         "ok": True,
         "capability_id": capability_id,
@@ -2111,8 +2107,6 @@ def http_occupancy_health() -> dict[str, Any]:
 
 def _service_health(root: Path, server: BoundedThreadingHTTPServer) -> dict[str, Any]:
     """Use the same live budget for the readiness line and subsequent health reads."""
-    from blackhole_agent.invocation_failure_circuit import failure_circuit_health
-
     try:
         budget = ADMISSION.snapshot(root)
     except AdmissionError as exc:
@@ -2745,13 +2739,6 @@ def build_server(
             return True
 
         def _handle_circuit_get(self, path: str) -> bool:
-            from blackhole_agent.invocation_failure_circuit import (
-                CircuitStoreError,
-                FailureCircuit,
-                parse_circuit_path,
-                public_circuit_view,
-            )
-
             ident = parse_circuit_path(path)
             if ident is None:
                 return False
@@ -2767,13 +2754,6 @@ def build_server(
             return True
 
         def _handle_circuit_post(self, path: str) -> bool:
-            from blackhole_agent.invocation_failure_circuit import (
-                CircuitStoreError,
-                FailureCircuit,
-                parse_circuit_path,
-                public_circuit_view,
-            )
-
             ident = parse_circuit_path(path)
             if ident is None:
                 return False
