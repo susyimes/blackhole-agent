@@ -23,6 +23,7 @@ import inspect
 import json
 import subprocess
 import tempfile
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,8 @@ VALIDATION_REPLAY_FAILED = "validation_replay_failed"
 VALIDATION_REPLAY_RESILIENCE_ID = "capability.validation-replay-resilience"
 GROWTH_MODULE_MARKER = "blackhole_agent.capability_application_growth"
 WITNESS_TIMEOUT_SECONDS = 30
+# Keep the old five-command runtime allowance, without a command count cutoff.
+BATCH_TIMEOUT_MULTIPLIER = 5
 
 VALIDATION_REPLAY_RESILIENCE_DONE_WHEN = (
     f"capability_exists:{VALIDATION_REPLAY_RESILIENCE_ID};"
@@ -135,44 +138,37 @@ def reproduce_resilient(
     workspace: Path,
     validation: Sequence[dict[str, Any]],
     *,
-    limit: int = 5,
-    timeout: int = 300,
-    witness_timeout: int = WITNESS_TIMEOUT_SECONDS,
+    timeout: float = 300,
+    witness_timeout: float = WITNESS_TIMEOUT_SECONDS,
     command_runner: Callable[..., Any] = subprocess.run,
 ) -> list[dict[str, Any]]:
-    """Replay reported validations, preferring a bounded derived witness."""
+    """Account for each successful claim within the same replay deadline."""
 
     from blackhole_agent.unbound import replay_validation_command
 
-    replays: list[dict[str, Any]] = []
+    deadline = time.monotonic() + timeout * BATCH_TIMEOUT_MULTIPLIER
+
+    def attempt(command: str, per_attempt_timeout: float) -> dict[str, Any]:
+        remaining = min(per_attempt_timeout, deadline - time.monotonic())
+        if remaining > 0:
+            return replay_validation_command(workspace, command, timeout=remaining, command_runner=command_runner)
+        return {
+            "command": command, "reported_exit_code": 0, "reproduced_exit_code": None,
+            "ok": False, "timed_out": False, "not_run": True, "stdout_tail": "", "stderr_tail": "",
+        }
+
+    replays = []
     for item in validation:
         command = str(item.get("command") or "").strip()
         if not command or item.get("exit_code") != 0:
             continue
-        if len(replays) >= limit:
-            break
-        witness = trusted_witness_command(item if isinstance(item, dict) else {})
+        witness = trusted_witness_command(item)
         if witness:
-            witnessed = replay_validation_command(
-                workspace,
-                witness,
-                timeout=witness_timeout,
-                command_runner=command_runner,
-            )
+            witnessed = attempt(witness, witness_timeout)
             if witnessed.get("ok"):
-                witnessed = dict(witnessed)
-                witnessed["original_command"] = command
-                witnessed["witnessed"] = True
-                witnessed["derived_witness"] = witness
-                replays.append(witnessed)
+                replays.append({**witnessed, "original_command": command, "witnessed": True, "derived_witness": witness})
                 continue
-        original = replay_validation_command(
-            workspace,
-            command,
-            timeout=timeout,
-            command_runner=command_runner,
-        )
-        original = dict(original)
+        original = attempt(command, timeout)
         original["witnessed"] = False
         if witness:
             original["derived_witness"] = witness
@@ -281,49 +277,21 @@ def builtin_validation_replay_resilience_proof() -> dict[str, Any]:
     runner = poison_unbounded_proof_runner()
     with tempfile.TemporaryDirectory(prefix="validation-replay-later-") as tmp:
         workspace = Path(tmp)
-        witnessed = reproduce_validation(
+        hang_command = 'python -c "import time; time.sleep(30)"'
+        witnessed, hang, launder = reproduce_validation(
             workspace,
             (
-                {
-                    "command": _LATER_OCCURRENCE_PROOF,
-                    "exit_code": 0,
-                    "summary": "later depth proof already ran in-turn",
-                },
+                {"command": _LATER_OCCURRENCE_PROOF, "exit_code": 0},
+                {"command": hang_command, "exit_code": 0},
+                {"command": hang_command, "exit_code": 0, "witness_command": 'python -c "pass"'},
             ),
             timeout=1,
             command_runner=runner,
         )
-        hang = reproduce_validation(
-            workspace,
-            (
-                {
-                    "command": 'python -c "import time; time.sleep(30)"',
-                    "exit_code": 0,
-                    "summary": "hang without derived witness",
-                },
-            ),
-            timeout=1,
-            command_runner=runner,
-        )
-        launder = reproduce_validation(
-            workspace,
-            (
-                {
-                    "command": 'python -c "import time; time.sleep(30)"',
-                    "exit_code": 0,
-                    "witness_command": 'python -c "pass"',
-                    "summary": "unbound witness",
-                },
-            ),
-            timeout=1,
-            command_runner=runner,
-        )
-        checks["later_extract_witness_replays"] = bool(witnessed) and witnessed[0].get("ok") is True
-        checks["later_extract_marked_witnessed"] = bool(witnessed) and witnessed[0].get("witnessed") is True
-        checks["hang_without_witness_still_times_out"] = bool(hang) and hang[0].get("timed_out") is True and hang[0].get("ok") is False
-        checks["unbound_witness_cannot_launder_hang"] = (
-            bool(launder) and launder[0].get("ok") is False and launder[0].get("witnessed") is False
-        )
+        checks["later_extract_witness_replays"] = witnessed.get("ok") is True
+        checks["later_extract_marked_witnessed"] = witnessed.get("witnessed") is True
+        checks["hang_without_witness_still_times_out"] = hang.get("timed_out") is True and hang.get("ok") is False
+        checks["unbound_witness_cannot_launder_hang"] = launder.get("ok") is False and launder.get("witnessed") is False
 
         source = "src/blackhole_agent/validation_replay.py"
         decision = TurnDecision.from_payload({
@@ -332,7 +300,7 @@ def builtin_validation_replay_resilience_proof() -> dict[str, Any]:
         })
         options = dict(changed_paths=[source], workspace=workspace, command_runner=runner, replay_timeout=1)
         accepted = evaluate_milestone(decision, **options)
-        hang_decision = replace(decision, validation=({"command": 'python -c "import time; time.sleep(30)"', "exit_code": 0},))
+        hang_decision = replace(decision, validation=({"command": hang_command, "exit_code": 0},))
         rejected = evaluate_milestone(hang_decision, **options)
         checks["milestone_accepts_later_witnessed_proof"] = accepted.accepted is True
         checks["milestone_still_rejects_hang"] = rejected.accepted is False and any(

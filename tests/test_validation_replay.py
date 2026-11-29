@@ -4,7 +4,7 @@ from blackhole_agent.kernel_class_closure import CLASS_CLOSURE_REQUIREMENTS, cla
 from blackhole_agent.kernel_leftover import leftover_marker_ids
 from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 from blackhole_agent.pattern_register import classify_unbound_turn
-from blackhole_agent.unbound import TurnDecision, evaluate_milestone, reproduce_validation
+from blackhole_agent.unbound import reproduce_validation
 from blackhole_agent.validation_replay import (
     VALIDATION_REPLAY_FAILED,
     VALIDATION_REPLAY_RESILIENCE_ID,
@@ -26,6 +26,8 @@ def test_builtin_proof_closes_validation_replay_failed_class():
     assert report["checks"]["later_extract_witness_replays"]
     assert report["checks"]["hang_without_witness_still_times_out"]
     assert report["checks"]["unbound_witness_cannot_launder_hang"]
+    assert report["checks"]["milestone_accepts_later_witnessed_proof"]
+    assert report["checks"]["milestone_still_rejects_hang"]
     assert report["checks"]["proved_closer_drops_forced_mission"]
     assert report["checks"]["repair_is_not_named_instance_patch"]
     assert VALIDATION_REPLAY_FAILED in CLASS_CLOSURE_REQUIREMENTS
@@ -62,57 +64,6 @@ def test_reproduce_validation_prefers_derived_witness(tmp_path):
     assert witnessed[0]["witnessed"] is True
     assert hang[0]["ok"] is False
     assert hang[0]["timed_out"] is True
-
-
-def test_milestone_gate_accepts_witnessed_growth_proof(tmp_path):
-    runner = poison_unbounded_proof_runner()
-    accepted = evaluate_milestone(
-        TurnDecision.from_payload(
-            {
-                "status": "milestone",
-                "summary": "witnessed",
-                "strategy": "class-level",
-                "next_step": "none",
-                "capability_delta": "Replay uses a bounded verify witness.",
-                "outcome_evidence": ["src/blackhole_agent/validation_replay.py"],
-                "validation": [{"command": _LATER_OCCURRENCE_PROOF, "exit_code": 0, "summary": "ok"}],
-                "done_when_met": False,
-                "commit_message": "",
-                "mission_goal": "",
-                "done_when": "",
-            }
-        ),
-        changed_paths=["src/blackhole_agent/validation_replay.py"],
-        workspace=tmp_path,
-        command_runner=runner,
-        replay_timeout=1,
-    )
-    rejected = evaluate_milestone(
-        TurnDecision.from_payload(
-            {
-                "status": "milestone",
-                "summary": "hang",
-                "strategy": "class-level",
-                "next_step": "none",
-                "capability_delta": "Hangs still fail closed.",
-                "outcome_evidence": ["src/blackhole_agent/validation_replay.py"],
-                "validation": [
-                    {"command": 'python -c "import time; time.sleep(30)"', "exit_code": 0, "summary": "hang"}
-                ],
-                "done_when_met": False,
-                "commit_message": "",
-                "mission_goal": "",
-                "done_when": "",
-            }
-        ),
-        changed_paths=["src/blackhole_agent/validation_replay.py"],
-        workspace=tmp_path,
-        command_runner=runner,
-        replay_timeout=1,
-    )
-    assert accepted.accepted is True
-    assert rejected.accepted is False
-    assert any("timed out" in reason for reason in rejected.reasons)
 
 
 def test_classify_timeout_stays_validation_replay_failed():

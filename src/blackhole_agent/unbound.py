@@ -1377,24 +1377,9 @@ def successful_validation(validation: tuple[dict[str, Any], ...]) -> bool:
     )
 
 
-VALIDATION_REPLAY_LIMIT = 5
 VALIDATION_REPLAY_TIMEOUT_SECONDS = 300
 VALIDATION_TAIL_CHARS = 4000
 BEHAVIOR_ACCEPTANCE_COMMAND = "controller:behavior-acceptance"
-
-
-def is_reported_command_replay(replay: Mapping[str, Any]) -> bool:
-    """True for a re-executed validation command, not an acceptance receipt.
-
-    Harvested rejections from 2026-09-11 through 2026-10-11 appended the
-    behavior-acceptance receipt to the command-replay list. A failed
-    before/after probe has no reproduced exit code, so the gate then claimed
-    ``controller:behavior-acceptance`` reported exit 0 and reproduced exit None.
-    """
-
-    if str(replay.get("command") or "") == BEHAVIOR_ACCEPTANCE_COMMAND:
-        return False
-    return "reproduced_exit_code" in replay or bool(replay.get("timed_out"))
 
 
 # The agent shell is pwsh. cmd.exe is the replay default.
@@ -1620,7 +1605,7 @@ def replay_validation_command(
     workspace: Path,
     command: str,
     *,
-    timeout: int = VALIDATION_REPLAY_TIMEOUT_SECONDS,
+    timeout: float = VALIDATION_REPLAY_TIMEOUT_SECONDS,
     command_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
     """Re-execute one agent-reported validation command under controller authority.
@@ -1689,8 +1674,7 @@ def reproduce_validation(
     workspace: Path,
     validation: tuple[dict[str, Any], ...],
     *,
-    limit: int = VALIDATION_REPLAY_LIMIT,
-    timeout: int = VALIDATION_REPLAY_TIMEOUT_SECONDS,
+    timeout: float = VALIDATION_REPLAY_TIMEOUT_SECONDS,
     command_runner: Callable[..., Any] = subprocess.run,
 ) -> list[dict[str, Any]]:
     """Replay reported successful validation commands so claims must reproduce.
@@ -1712,7 +1696,6 @@ def reproduce_validation(
     return reproduce_resilient(
         workspace,
         validation,
-        limit=limit,
         timeout=timeout,
         witness_timeout=min(timeout, WITNESS_TIMEOUT_SECONDS),
         command_runner=command_runner,
@@ -1858,17 +1841,19 @@ def evaluate_milestone(
         elif workspace is None:
             reasons.append("autonomous acceptance requires an actual workspace and baseline commit")
     if workspace is not None and successful_validation(decision.validation) and not waive:
-        validation_replays += reproduce_validation(
+        command_replays = reproduce_validation(
             workspace,
             decision.validation,
             timeout=replay_timeout if replay_timeout is not None else VALIDATION_REPLAY_TIMEOUT_SECONDS,
             command_runner=command_runner or subprocess.run,
         )
-        command_replays = [replay for replay in validation_replays if is_reported_command_replay(replay)]
+        validation_replays.extend(command_replays)
         for replay in command_replays:
             if replay.get("ok"):
                 continue
-            if replay.get("timed_out"):
+            if replay.get("not_run"):
+                reasons.append(f"validation replay failed: batch deadline expired before running {replay['command']}")
+            elif replay.get("timed_out"):
                 reasons.append(f"validation replay timed out: {replay['command']}")
             else:
                 reasons.append(
@@ -1876,7 +1861,7 @@ def evaluate_milestone(
                     f"{replay['command']} reported exit 0 but controller replay got "
                     f"exit {replay.get('reproduced_exit_code')}"
                 )
-        if command_replays and not any(replay.get("ok") for replay in command_replays):
+        if not any(replay.get("ok") for replay in command_replays):
             reasons.append("no reported validation command reproduced successfully")
     if workspace is not None and not reasons and not waive:
         drift = run_workspace_goal_watchdog(workspace)
