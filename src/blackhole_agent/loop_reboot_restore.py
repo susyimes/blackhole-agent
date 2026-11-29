@@ -6,8 +6,10 @@ import json
 import os
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from blackhole_agent.capability_compounder import (
     Capability,
@@ -53,6 +55,12 @@ HEALTH_AUTOMATION_NAMES = frozenset(
 ControllerStarter = Callable[..., dict[str, Any]]
 
 
+class RestoreAttempt(NamedTuple):
+    predecessor: str
+    loop_id: str
+    deadline: float
+
+
 def health_automation_paths(repo_path: Path, output_dir: Path | None = None) -> tuple[Path, ...]:
     from blackhole_agent.unbound import DEFAULT_OUTPUT_DIR, mission_root
 
@@ -60,46 +68,90 @@ def health_automation_paths(repo_path: Path, output_dir: Path | None = None) -> 
     return tuple(root / name for name in sorted(HEALTH_AUTOMATION_NAMES))
 
 
+def read_restore_checkpoint(state_path: Path, stop_path: Path, predecessor: str) -> tuple[Path | None, datetime | None]:
+    """Read the expected orphan while the replacement holds the loop guard."""
+    state = json.loads(state_path.read_bytes())
+    if state.get("loop_id") != predecessor or state.get("status") != "orphaned" or stop_path.exists():
+        raise RuntimeError("Continuous loop is no longer eligible for startup recovery")
+    wake = None
+    if saved_wake := state.get("orphaned_next_wake_at"):
+        wake = datetime.fromisoformat(saved_wake.replace("Z", "+00:00"))
+        if wake.utcoffset() is None:
+            raise ValueError("Saved loop wake has no UTC offset")
+        if wake <= datetime.now(timezone.utc):
+            wake = None
+    checkpoint = None
+    if saved_path := state.get("current_state_path"):
+        checkpoint = Path(saved_path).resolve()
+        expected = state_path.parent / "missions" / checkpoint.parent.name / "state.json"
+        if checkpoint != expected or checkpoint.parent.name != state.get("current_mission_id"):
+            raise ValueError("Saved mission checkpoint does not match the loop's recorded mission")
+    return checkpoint, wake
+
+
 def default_start_restored_controller(
     repo_path: Path,
     output_dir: Path | None = None,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Spawn one detached continuous-loop controller for the restored orphan."""
+    """Start the saved local loop and wait for the child to publish its ownership."""
 
     from blackhole_agent import unbound
-    from blackhole_agent.unbound import DEFAULT_OUTPUT_DIR
-
-    output = DEFAULT_OUTPUT_DIR if output_dir is None else output_dir
+    from blackhole_agent.orphan_loop_reap import ACTIVE_LOOP_STATUSES
+    output = unbound.DEFAULT_OUTPUT_DIR if output_dir is None else output_dir
     src = Path(unbound.__file__).resolve().parents[1]
+    saved = payload or {}
+    options = {key: saved[key] for key in (
+        "kernel", "model", "profile", "target_branch", "branch_prefix", "interval_seconds", "timeout_seconds",
+    ) if key in saved}
+    predecessor = str(saved.get("loop_id") or "")
+    replacement = unbound.new_mission_id()
+    deadline = time.monotonic() + 15
     child = subprocess.Popen(
         [
             sys.executable,
             "-I",
             "-c",
             (
-                "import sys\n"
+                "import json, sys\n"
                 "from pathlib import Path\n"
                 "sys.path.insert(0, sys.argv[1])\n"
+                "from blackhole_agent.loop_reboot_restore import RestoreAttempt\n"
                 "from blackhole_agent.unbound import run_continuous_loop\n"
                 "raise SystemExit(run_continuous_loop("
                 "repo_path=Path(sys.argv[2]), output_dir=Path(sys.argv[3]), "
-                "publish_remote=''))\n"
+                "restore=RestoreAttempt(sys.argv[4], sys.argv[5], float(sys.argv[6])), **json.loads(sys.argv[7])))\n"
             ),
             str(src),
             str(repo_path),
             str(output),
+            predecessor,
+            replacement,
+            str(deadline),
+            json.dumps(options),
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    return {
-        "started": True,
-        "pid": child.pid,
-        "action": "start_controller",
-        "payload_loop_id": (payload or {}).get("loop_id", ""),
-    }
+    state_path = unbound.continuous_loop_state_path(repo_path, output)
+    try:
+        while (exit_code := child.poll()) is None:
+            state = json.loads(state_path.read_bytes())
+            # A Windows virtual environment may start the interpreter under a launcher PID.
+            if state.get("loop_id") == replacement and state.get("status") in ACTIVE_LOOP_STATUSES:
+                owner = unbound.continuous_loop_owner_pid(state.get("pid"))
+                if unbound.pid_is_running(owner):
+                    return {"started": True, "pid": owner, "action": "start_controller", "payload_loop_id": predecessor}
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Restored controller did not claim the loop within 15 seconds")
+            time.sleep(0.025)
+        raise RuntimeError(f"Restored controller exited before claiming the loop (exit {exit_code})")
+    except BaseException:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        raise
 
 
 def restore_orphaned_loop_on_startup(

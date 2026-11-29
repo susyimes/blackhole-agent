@@ -135,6 +135,7 @@ def reap_orphaned_loop(repo_path: Path, output_dir: Path | None = None) -> dict[
                 reaped_at=at,
                 reaped_by_pid=os.getpid(),
                 stop_reason=reason,
+                orphaned_next_wake_at=payload.get("next_wake_at", ""),
                 next_wake_at="",
             )
             save_continuous_loop_state(state_path, payload)

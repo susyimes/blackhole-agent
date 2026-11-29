@@ -24,6 +24,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from math import ceil
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, ContextManager, Iterator, Mapping, Sequence
 
@@ -49,6 +50,8 @@ from blackhole_agent.kernel_resume import (
     hydrate_mission_from_campaign,
 )
 from blackhole_agent.genesis_rollback import GenesisRollback, restore_unaccepted_workspace as restore_unaccepted_workspace
+from blackhole_agent.loop_reboot_restore import RestoreAttempt, read_restore_checkpoint
+from blackhole_agent.loop_reboot_restore import restore_orphaned_loop_on_startup as restore_orphaned_continuous_loop
 from blackhole_agent.milestone_commit import ensure_git_longpaths, preview_milestone_tree, stage_milestone_tree
 from blackhole_agent.mission_prompt import TurnPrompt, compact_text, decision_only_prompt
 from blackhole_agent.mission_selection import (
@@ -2547,11 +2550,12 @@ def latest_proven_lineage(
     output_dir: Path,
     target_ref: str,
     *,
+    checkpoint: Path | None = None,
     command_runner: Callable[..., Any] = subprocess.run,
 ) -> tuple[Path | None, str]:
     """Resume an active mission or seed from the latest accepted milestone."""
 
-    latest = load_latest_mission_if_present(repo_path, output_dir)
+    latest = (checkpoint, load_mission(checkpoint)) if checkpoint else load_latest_mission_if_present(repo_path, output_dir)
     if latest is None:
         return None, target_ref
     state_path, state = latest
@@ -2848,6 +2852,7 @@ def run_continuous_loop(
     allow_protected_path_publish: bool = False,
     worktree_gc: bool = True,
     worktree_gc_keep_recent: int = 3,
+    restore: RestoreAttempt | None = None,
     mission_creator: Callable[..., Path] = create_mission,
     mission_runner: Callable[..., int] = run_mission_loop,
     lineage_publisher: Callable[..., PublicationResult] = publish_lineage,
@@ -2883,7 +2888,7 @@ def run_continuous_loop(
     events_path = continuous_loop_events_path(repo_path, output_dir)
     lock_path = continuous_loop_lock_path(repo_path, output_dir)
     stop_path = continuous_loop_stop_path(repo_path, output_dir)
-    loop_id = f"{compact_utc_timestamp()}-{uuid.uuid4().hex[:8]}"
+    loop_id = restore.loop_id if restore else new_mission_id()
     created_at = utc_now_iso()
     loop_state: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -2933,20 +2938,22 @@ def run_continuous_loop(
                                    "loop_id": loop_id, **payload})
 
     with continuous_loop_lock(lock_path):
-        try:
-            stop_path.unlink()
-        except FileNotFoundError:
-            pass
+        restore_wake = None
+        checkpoint = None
+        if restore is None:
+            stop_path.unlink(missing_ok=True)
+        else:
+            checkpoint, restore_wake = read_restore_checkpoint(state_path, stop_path, restore.predecessor)
         current_state_path: Path | None = None
         publication_mission: Path | None = None
         lineage_ref = target_branch
-        latest = load_latest_mission_if_present(repo_path, output_dir) if resume_latest else None
         creation_id = ""
         if resume_latest:
             current_state_path, lineage_ref = latest_proven_lineage(
                 repo_path,
                 output_dir,
                 target_branch,
+                checkpoint=checkpoint,
                 command_runner=command_runner,
             )
             if current_state_path is None and mission_creator is create_mission:
@@ -2968,10 +2975,15 @@ def run_continuous_loop(
             current = load_mission(current_state_path)
             loop_state["current_mission_id"] = current.mission_id
             loop_state["current_state_path"] = str(current_state_path)
-        elif publish_remote and latest is not None and latest[1].status == "complete":
+        elif (
+            publish_remote and resume_latest and (latest := load_latest_mission_if_present(repo_path, output_dir))
+            and latest[1].status == "complete"
+        ):
             publication_mission = latest[0]
             loop_state["pending_publish_ref"] = lineage_ref
             loop_state["pending_publish_mission_id"] = latest[1].mission_id
+        if restore is not None and time.monotonic() >= restore.deadline:
+            raise TimeoutError("Startup recovery expired before the loop was ready")
         loop_state["status"] = "running"
         save_continuous_loop_state(state_path, loop_state)
         record_loop_event(
@@ -3091,13 +3103,15 @@ def run_continuous_loop(
                 pruned_missing_count=len(gc_report.get("pruned_missing") or []), error_count=len(errors),
             )
 
-        def pause_before_retry(status: str, event: str, **context: Any) -> bool:
-            wake = datetime.now(timezone.utc) + timedelta(seconds=interval_seconds)
+        def pause_before_retry(status: str, event: str, *, wake: datetime | None = None, **context: Any) -> bool:
+            now = datetime.now(timezone.utc)
+            wait = interval_seconds if wake is None else max(0, ceil((wake - now).total_seconds()))
+            wake = wake or now + timedelta(seconds=wait)
             loop_state.update(status=status, next_wake_at=wake.isoformat().replace("+00:00", "Z"))
             save_continuous_loop_state(state_path, loop_state)
             record_loop_event(event, interval_seconds=interval_seconds, next_wake_at=loop_state["next_wake_at"],
                               **context)
-            if interval_waiter(interval_seconds, stop_path):
+            if interval_waiter(wait, stop_path):
                 loop_state["stop_reason"] = "stop_requested"
                 return True
             loop_state["next_wake_at"] = ""
@@ -3109,7 +3123,7 @@ def run_continuous_loop(
         if loop_state["pending_publish_ref"] and not attempt_publication():
             should_wait = True
         else:
-            should_wait = wait_first
+            should_wait = wait_first or restore_wake is not None
         try:
             while True:
                 if stop_path.exists():
@@ -3128,8 +3142,9 @@ def run_continuous_loop(
                     if int(loop_state["mission_count"]) >= max_missions:
                         loop_state["stop_reason"] = "max_missions_reached"
                         break
-                if should_wait and pause_before_retry("sleeping", "sleeping"):
+                if should_wait and pause_before_retry("sleeping", "sleeping", wake=restore_wake):
                     break
+                restore_wake = None
                 should_wait = True
 
                 if current_state_path is None:
@@ -3261,10 +3276,7 @@ def run_continuous_loop(
             loop_state["next_wake_at"] = ""
             save_continuous_loop_state(state_path, loop_state)
             record_loop_event("stopped", reason=loop_state["stop_reason"])
-            try:
-                stop_path.unlink()
-            except FileNotFoundError:
-                pass
+            stop_path.unlink(missing_ok=True)
     return 0
 
 
@@ -3538,23 +3550,6 @@ def storage_budget(
             "skipped": result["skipped"],
             "size_kind": result["size_kind"],
         }
-    )
-
-
-def restore_orphaned_continuous_loop(
-    repo_path: Path,
-    output_dir: Path = DEFAULT_OUTPUT_DIR,
-    *,
-    controller_starter: Callable[..., dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Start a reaped orphan at login/reboot without starting a second controller."""
-
-    from blackhole_agent.loop_reboot_restore import restore_orphaned_loop_on_startup
-
-    return restore_orphaned_loop_on_startup(
-        repo_path,
-        output_dir,
-        controller_starter=controller_starter,
     )
 
 
