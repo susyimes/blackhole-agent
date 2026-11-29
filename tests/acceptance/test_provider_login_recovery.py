@@ -10,9 +10,12 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+
+from typer.testing import CliRunner
 
 from blackhole_agent.kernel_salvage import execute_kernel_turn_with_salvage
-from blackhole_agent.unbound import KernelTurnResult, invoke_kernel_turn
+from blackhole_agent.unbound import KernelTurnResult, app, invoke_kernel_turn
 
 
 SIGN_IN = "Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY environment variable."
@@ -28,6 +31,8 @@ def deliver(root, label, minute, *, requested="cursor", mode="serve"):
         trace.append("cursor")
         if mode == "refuse":
             return subprocess.CompletedProcess(argv, 1, "", SIGN_IN)
+        if mode == "quota":
+            return subprocess.CompletedProcess(argv, 1, "", "402 Payment Required: usage balance exhausted")
         if mode == "disconnected":
             error = "Client network socket disconnected before secure TLS connection was established"
             return subprocess.CompletedProcess(argv, 1, "", error)
@@ -136,6 +141,49 @@ def observe(root):
     return {"passed": passed, "observed": rows}
 
 
+def early_login(root):
+    root.mkdir()
+    observed, expected = {}, {}
+
+    def cli(label, minute, trip=None, *, expect=(0, "open", 1)):
+        args = ["retry-login", "cursor", "--repo-path", str(root)]
+        if trip is not None:
+            args += ["--trip", str(trip)]
+        with patch(
+            "blackhole_agent.kernel_health._utc_now", side_effect=lambda now=None: now or START + timedelta(minutes=minute)
+        ):
+            result = CliRunner().invoke(app, args)
+        data = json.loads(result.stdout) if result.exit_code == 0 else {}
+        observed[label] = (result.exit_code, data.get("state"), data.get("trip_count"))
+        expected[label] = expect
+        return result.exit_code == 0
+
+    def task(label, minute, calls, **options):
+        observed[label] = deliver(root, label, minute, **options)
+        expected[label] = {"calls": calls, "delivered_by": calls[-1], "reply": label}
+
+    task("initial_refusal", 0, ["cursor", "codex"], mode="refuse")
+    cli("inspect", 4)
+    task("inspect_is_read_only", 5, ["codex"])
+    cli("authorize_trip_1", 6, 1, expect=(0, "half_open", 1))
+    task("refuses_early", 7, ["cursor", "codex"], mode="refuse")
+    cli("stale_trip", 8, 1, expect=(2, None, None))
+    task("still_cooling", 9, ["codex"])
+    if cli("authorize_trip_2", 10, 2, expect=(0, "half_open", 2)):
+        with holding(root, "early_reply", 11) as owner:
+            cli("duplicate_request", 12, 2, expect=(2, None, None))
+            task("concurrent_wake", 12, ["codex"])
+            (root / "early_reply.release").touch()
+            observed["early_reply"] = json.loads(owner.communicate(timeout=8)[0])
+    else:
+        observed["early_reply"] = deliver(root, "early_reply", 11)
+    expected["early_reply"] = {"calls": ["cursor"], "delivered_by": "cursor", "reply": "early_reply"}
+    task("quota_refusal", 13, ["cursor", "codex"], mode="quota")
+    cli("cannot_release_quota", 14, 3, expect=(2, None, None))
+    task("quota_remains_open", 15, ["codex"])
+    return {"passed": observed == expected, "observed": observed}
+
+
 if __name__ == "__main__":
     # The real Cursor adapter uses the deterministic wire transcript above for its process I/O.
     os.environ["CURSOR_AGENT_BIN"] = sys.executable
@@ -144,7 +192,10 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory() as directory:
             try:
-                result = observe(Path(directory))
+                root = Path(directory)
+                automatic, manual = observe(root), early_login(root / "early")
+                result = {"passed": automatic["passed"] and manual["passed"],
+                          "observed": {"automatic": automatic["observed"], "manual": manual["observed"]}}
             except Exception as error:
                 result = {"passed": False, "observed": {"error": f"{type(error).__name__}: {error}"}}
             print(json.dumps(result))

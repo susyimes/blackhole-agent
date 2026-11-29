@@ -8,13 +8,13 @@ cooldown a caller observed before doing work.
 from __future__ import annotations
 
 import json
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
-from blackhole_agent.file_guard import atomic_write_json, file_guard
+from blackhole_agent.file_guard import atomic_write_json, file_guard, try_file_guard
 
 LOCAL_KERNEL = "local"
 HEALTH_RELATIVE = Path(".blackhole-agent") / "unbound" / "kernel-health.json"
@@ -347,19 +347,44 @@ def kernel_is_available(
     return kernel == LOCAL_KERNEL or kernel_route_status(health, kernel, model=model, now=now) in {"closed", "half_open"}
 
 
+def kernel_login_retry(repo: Path, kernel: str, *, trip: int | None = None) -> dict[str, Any]:
+    """Inspect a provider or release the exact authentication cooldown an operator names."""
+    if kernel not in CLI_FAILOVER_ORDER:
+        raise ValueError(f"Unknown provider: {kernel}")
+    path = health_path(repo)
+    if trip is not None and not path.is_file():
+        raise ValueError(f"No provider health record at {path}")
+    with file_guard(path) if trip is not None else nullcontext():
+        record = _read_health_file(path)
+        health = KernelHealth.from_dict(record)
+        breaker = health.kernels.get(kernel) or KernelBreaker()
+        now = _utc_now()
+        state = breaker_status(breaker, now=now)
+        if trip is not None:
+            if breaker.trip_count != trip:
+                raise ValueError(f"{kernel} is on trip {breaker.trip_count}, expected {trip}")
+            if state != "open" or breaker.class_id != "auth_failed":
+                raise ValueError(f"{kernel} has no active sign-in cooldown on trip {trip}")
+            state = "half_open"
+            breaker.cooldown_until = _iso(now)
+            record["kernels"][kernel].update(state=state, cooldown_until=breaker.cooldown_until)
+            atomic_write_json(path, {**record, "updated_at": max(health.updated_at, breaker.cooldown_until)})
+        return {"kernel": kernel, "state": state, "trip_count": breaker.trip_count,
+                "class_id": breaker.class_id, "cooldown_until": breaker.cooldown_until}
+
+
 @contextmanager
 def kernel_dispatch_admission(
     repo: Path | None, health: KernelHealth, *, now: datetime | None = None,
 ) -> Iterator[Callable[[str, str | None], bool]]:
     """Hold one provider's login trial across same-session retries and the durable decision."""
-    owner = ""
-    with ExitStack() as trial:
-
+    owner, trial = "", None
+    try:
         def admit(kernel: str, model: str | None = None) -> bool:
-            nonlocal owner
-            if owner and owner != kernel:
+            nonlocal owner, trial
+            if trial is not None and owner != kernel:
                 trial.close()
-                owner = ""
+                owner, trial = "", None
             if not kernel_is_available(health, kernel, model=model, now=now):
                 return False
             breaker = health.kernels.get(kernel)
@@ -368,9 +393,8 @@ def kernel_dispatch_admission(
             if breaker is None or not breaker.auth_trial_required or breaker_status(breaker, now=now) != "half_open":
                 return True
             guard = health_path(repo).with_name(f"{kernel}-auth-trial")
-            try:
-                trial.enter_context(file_guard(guard, timeout=0, busy_message="provider recovery trial in progress"))
-            except RuntimeError:
+            trial = try_file_guard(guard)
+            if trial is None:
                 return False
             owner = kernel
             # The previous owner could have committed a fresh refusal just before we took its lock.
@@ -378,6 +402,9 @@ def kernel_dispatch_admission(
             return kernel_is_available(health, kernel, model=model, now=now)
 
         yield admit
+    finally:
+        if trial is not None:
+            trial.close()
 
 
 def cooldown_seconds(class_id: str, trip_count: int) -> int:
@@ -576,157 +603,64 @@ def builtin_kernel_circuit_breaker_proof() -> dict[str, Any]:
     """Hermetic proof: the harvested 402 storm cannot retry a dead Grok."""
 
     import tempfile
+    from types import SimpleNamespace
 
     from blackhole_agent.kernel_salvage import (
         HARVESTED_GROK_402,
+        builtin_kernel_decision_salvage_proof,
         classify_kernel_failure,
         classify_run_artifact,
         execute_kernel_turn_with_salvage,
-        salvage_kernel_failure,
     )
-    from blackhole_agent.pattern_register import classify_unbound_turn
-    from blackhole_agent.unbound import KernelTurnResult, TurnDecision
 
-    checks: dict[str, bool] = {}
+    salvage = builtin_kernel_decision_salvage_proof()["checks"]
+    checks = {name: salvage[name] for name in (
+        "harvested_402", "blocks_when_failover_disabled", "failsover_to_local", "not_kernel_turn_failed",
+    )}
+    checks["execute_failsover_to_local"] = salvage["execute_does_not_raise"]
     harvested = classify_run_artifact(HARVESTED_GROK_402, error="Grok CLI failed with exit code 1")
-    checks["harvested_402"] = harvested.class_id == "quota_exhausted" and not harvested.retryable
-
     health = KernelHealth()
     trip_kernel(health, "grok", harvested.class_id, harvested.evidence)
     checks["trips_grok"] = (
         breaker_status(health.kernels["grok"]) == "open" and not kernel_is_available(health, "grok")
     )
     checks["reroutes_to_local"] = apply_health_reroute("grok", health, installed=()) == LOCAL_KERNEL
-    checks["reroutes_to_peer"] = (
-        apply_health_reroute("grok", health, installed={"kimi", "grok"}) == "kimi"
-    )
+    checks["reroutes_to_peer"] = apply_health_reroute("grok", health, installed={"kimi", "grok"}) == "kimi"
     checks["local_always_available"] = kernel_is_available(health, LOCAL_KERNEL)
-
     timeout = classify_kernel_failure(timed_out=True, error="Timed out after 30 seconds.")
-    timeout_health = KernelHealth()
-    if timeout.class_id in TRIP_CLASSES:
-        trip_kernel(timeout_health, "grok", timeout.class_id)
-    checks["timeout_does_not_trip"] = timeout.class_id not in TRIP_CLASSES and not timeout_health.kernels
-
-    closed = salvage_kernel_failure(
-        error="Grok CLI failed with exit code 1",
-        current_kernel="grok",
-        artifact=HARVESTED_GROK_402,
-        installed_kernels=set(),
-        allow_failover=False,
-    )
-    checks["blocks_when_failover_disabled"] = (
-        closed.decision["status"] == "blocked" and closed.class_id == "quota_exhausted"
-    )
-
-    local = salvage_kernel_failure(
-        error="Grok CLI failed with exit code 1",
-        current_kernel="grok",
-        artifact=HARVESTED_GROK_402,
-        installed_kernels=set(),
-    )
-    checks["failsover_to_local"] = (
-        local.failover_kernel == LOCAL_KERNEL and local.decision["status"] == "continue"
-    )
-
-    events = classify_unbound_turn(
-        {
-            "iteration": 13,
-            "effective_status": "continue",
-            "requested_status": "continue",
-            "summary": local.decision["summary"],
-            "kernel_salvage": local.to_dict(),
-        }
-    )
-    checks["not_kernel_turn_failed"] = not any(
-        item.get("class_id") == "kernel_turn_failed" for item in events
-    )
-
-    class _State:
-        def __init__(self, repo: Path) -> None:
-            self.kernel = "grok"
-            self.session_id = "sess"
-            self.session_started = True
-            self.repo_path = str(repo)
-            self.workspace_path = str(repo)
-            self.goal = "Keep growing after a 402."
-            self.done_when = "A structured decision is recorded."
+    checks["timeout_does_not_trip"] = timeout.class_id not in TRIP_CLASSES
 
     with tempfile.TemporaryDirectory(prefix="kernel-health-") as tmp:
         repo = Path(tmp)
-        storm_health = KernelHealth()
+        state = dict(kernel="grok", session_id="sess", session_started=True, repo_path=str(repo),
+                     workspace_path=str(repo), goal="Keep growing after a 402.")
         calls: list[str] = []
         resulting: list[str] = []
 
         def runner(state: Any, prompt: str, turn_dir: Path, **kwargs: Any) -> Any:
             calls.append(state.kernel)
-            if state.kernel == "grok":
-                kernel_dir = Path(turn_dir) / "kernel"
-                kernel_dir.mkdir(parents=True, exist_ok=True)
-                (kernel_dir / "latest-grok-run.json").write_text(
-                    json.dumps(HARVESTED_GROK_402),
-                    encoding="utf-8",
-                )
-                raise RuntimeError(
-                    "Grok CLI failed with exit code 1; Payment Required usage balance exhausted"
-                )
-            return KernelTurnResult(
-                kernel=state.kernel,
-                last_message=json.dumps(
-                    empty_local_decision(status="continue", summary=f"{state.kernel} ran")
-                ),
-                session_id="peer",
-                command=(state.kernel,),
-                result_path="",
-            )
+            atomic_write_json(turn_dir / "kernel" / "latest-grok-run.json", HARVESTED_GROK_402)
+            raise RuntimeError("Grok CLI failed with exit code 1")
 
         for index in range(12):
-            state = _State(repo)
+            turn = SimpleNamespace(**state)
             execute_kernel_turn_with_salvage(
-                state,
-                "prompt",
-                repo / f"turn-{index:02d}",
-                kernel_runner=runner,
-                installed_kernels=set(),
-                health=storm_health,
-                persist_health=True,
+                turn, "prompt", repo / f"turn-{index:02d}", kernel_runner=runner, installed_kernels=set(),
             )
-            resulting.append(state.kernel)
+            resulting.append(turn.kernel)
         checks["storm_invokes_grok_once"] = calls == ["grok"]
         checks["storm_finishes_on_local"] = resulting == [LOCAL_KERNEL] * 12
         persisted = load_kernel_health(repo)
         checks["storm_persists_open_breaker"] = breaker_status(persisted.kernels.get("grok")) == "open"
-
-        probe_at = _utc_now() + timedelta(hours=7)
-        checks["half_open_after_cooldown"] = kernel_is_available(persisted, "grok", now=probe_at)
+        checks["half_open_after_cooldown"] = kernel_is_available(persisted, "grok", now=_utc_now() + timedelta(hours=7))
         checks["still_open_before_cooldown"] = not kernel_is_available(persisted, "grok")
-
         mark_kernel_success(persisted, "grok")
         checks["success_closes_breaker"] = kernel_is_available(persisted, "grok")
 
-        live_state = _State(repo)
-        result, decision, meta = execute_kernel_turn_with_salvage(
-            live_state,
-            "prompt",
-            repo / "live",
-            kernel_runner=runner,
-            installed_kernels=set(),
-            health=KernelHealth(),
-            persist_health=False,
-        )
-        checks["execute_failsover_to_local"] = (
-            isinstance(decision, TurnDecision)
-            and decision.status == "continue"
-            and live_state.kernel == LOCAL_KERNEL
-            and meta.get("source") == "failover"
-            and bool(result.last_message)
-        )
-
-    ok = all(checks.values())
     return {
-        "ok": ok,
+        "ok": all(checks.values()),
         "action": "kernel_circuit_breaker",
         "checks": checks,
-        "passed_count": sum(1 for value in checks.values() if value),
+        "passed_count": sum(checks.values()),
         "used_skill_route_discovery": False,
     }

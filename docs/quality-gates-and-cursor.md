@@ -82,5 +82,18 @@ Login uses the existing CLI session or `CURSOR_API_KEY`; BA does not rewrite
 credentials. Version probes are not auth checks. Mission prompts retain the
 single-agent/no-delegation rule; Cursor has no documented `--no-subagents` flag.
 
+After restoring the controller's login, inspect the current trip and request an
+early trial from the main Blackhole repository. Substitute the reported
+`trip_count` for `9` in this example.
+
+```powershell
+uv run blackhole-unbound retry-login cursor --repo-path .
+uv run blackhole-unbound retry-login cursor --repo-path . --trip 9
+```
+
+The request makes the provider eligible for a single guarded trial on the next
+eligible turn. Overlapping turns use their fallback, and a fresh refusal starts
+a new cooldown. Stale trip numbers and quota cooldowns are rejected.
+
 Official interfaces: [parameters](https://cursor.com/docs/cli/reference/parameters),
 [output format](https://cursor.com/docs/cli/reference/output-format).

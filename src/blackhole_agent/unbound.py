@@ -3821,6 +3821,20 @@ def status(
     console.print_json(data=summary)
 
 
+@app.command(help="Inspect a provider cooldown or request a sign-in trial during the current auth cooldown.")
+def retry_login(
+    kernel: str,
+    trip: int | None = typer.Option(None, "--trip", min=1, help="Authorize an early trial for this exact trip."),
+    repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository containing provider health state."),
+) -> None:
+    from blackhole_agent.kernel_health import kernel_login_retry
+
+    try:
+        console.print_json(data=kernel_login_retry(repo_path.resolve(), kernel, trip=trip))
+    except (OSError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from error
+
+
 def set_mission_status(state_path: Path, status_value: str) -> UnboundMission:
     if status_value not in MISSION_STATUSES:
         raise ValueError(f"Unsupported mission status: {status_value}")
