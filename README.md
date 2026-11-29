@@ -281,13 +281,12 @@ Mission-internal turns still run back-to-back. When a mission completes, the
 loop waits 30 minutes, then creates a new autonomous-genesis mission from the
 latest proven milestone commit. This preserves capability growth across
 missions instead of restarting from `main`. The first mission starts
-immediately by default. Each completed lineage is pushed to `origin/main`
-without force and verified before the next mission is allowed to start. A
-lineage whose diff touches a protected governance path is refused and retried
-on that cadence until an operator restarts the loop with
-`--allow-protected-path-publish`. A failed push is retained as pending state
-and retried on the same 30-minute cadence. Worktree setup has a dedicated
-15-minute timeout; a timeout that nevertheless produced the expected clean
+immediately by default. Each completed lineage is published as a verified
+fast-forward to `origin/main`. Git checks the reviewed tip of each receiving
+branch at push time. A concurrent branch change stops that publication. A
+protected governance change requires `--allow-protected-path-publish`. A
+transport failure remains pending for the next 30-minute interval. Worktree
+setup has a dedicated 15-minute timeout. A timeout that produced the expected clean
 checkout is recovered in place, while a genuine creation failure is recorded
 and retried without stopping the loop.
 

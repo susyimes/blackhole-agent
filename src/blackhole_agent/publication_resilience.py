@@ -13,6 +13,7 @@ import os
 import subprocess
 import tempfile
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -33,6 +34,7 @@ PUBLICATION_FAILED = "publication_failed"
 PUBLICATION_RESILIENCE_ID = "capability.publication-resilience"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REMOTE_HEAD_MISMATCH_PREFIX = "remote-head mismatch"
+STALE_PUBLICATION = "Receiving branch changed during publication"
 RECEIVER_FETCH_ERROR = "Unable to fetch receiver commit"
 # Harvested 2026-08-17..2026-08-22. The same SHA was retried 222 times.
 # The gate still refuses the push; only the hopeless pending retry is dropped.
@@ -83,6 +85,8 @@ def is_terminal_publication_error(error: str) -> bool:
     """
 
     text = str(error or "").lower()
+    if text.startswith(STALE_PUBLICATION.lower()):
+        return True
     if text.startswith(RECEIVER_FETCH_ERROR.lower()):
         return False  # A transport diagnostic cannot establish divergent ancestry.
     return any(marker in text for marker in TERMINAL_PUBLICATION_MARKERS)
@@ -142,14 +146,38 @@ def is_http_transport_abort(error: str) -> bool:
     return any(marker in text for marker in _HTTP_TRANSPORT_ABORT_MARKERS)
 
 
-def publication_read_targets(repo: Path, remote: str, command_runner: Callable[..., Any]) -> tuple[str | None, ...]:
-    """None reads through the original remote. Other entries are resolved push URLs."""
+@dataclass(frozen=True)
+class PublicationReceiver:
+    read_url: str | None  # None reads through the named remote and its upload-pack settings.
+    push_env: dict[str, str] | None = None
+
+
+def _bind_url(url: str, *, push_remote: str = "") -> tuple[str, dict[str, str]]:
+    """Address an expanded URL verbatim. Bind a fan-out write to one URL of the named remote."""
+    alias = f"blackhole-receiver-{uuid.uuid4().hex}:"
+    settings = [(f"url.{url}.insteadOf", alias)]
+    if push_remote:
+        key = f"remote.{push_remote}.pushurl"
+        settings.extend(((key, ""), (key, alias)))
+    env = os.environ.copy()
+    index = int(env.get("GIT_CONFIG_COUNT") or 0)
+    for key, value in settings:
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+        index += 1
+    env["GIT_CONFIG_COUNT"] = str(index)
+    return alias, env
+
+
+def publication_receivers(repo: Path, remote: str, command_runner: Callable[..., Any]) -> list[PublicationReceiver]:
+    """Resolve and preflight all write destinations before sending to the first one."""
     from blackhole_agent.unbound import run_command
 
-    def config(*args: str) -> subprocess.CompletedProcess:
-        return run_command(["git", *args], cwd=repo, command_runner=command_runner, check=False)
+    def config(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        return run_command(["git", *args], cwd=repo, command_runner=command_runner, check=False, env=env)
 
-    push = config("remote", "get-url", "--push", "--all", "--", remote)
+    push_urls = ("remote", "get-url", "--push", "--all", "--", remote)
+    push = config(*push_urls)
     if push.returncode == 2:  # A literal repository argument, outside the named remotes.
         rules = config("config", "--null", "--get-regexp", r"^url\..*\.pushinsteadof$")
         if rules.returncode not in (0, 1):
@@ -160,9 +188,9 @@ def publication_read_targets(repo: Path, remote: str, command_runner: Callable[.
             if sep and remote.startswith(prefix):
                 matches.append((prefix, key[4:-len(".pushinsteadof")]))
         if not matches:
-            return (None,)
+            return [PublicationReceiver(None)]
         prefix, base = max(matches, key=lambda pair: len(pair[0]))
-        return (base + remote[len(prefix):],)
+        return [PublicationReceiver(base + remote[len(prefix):])]
     if push.returncode or not push.stdout.splitlines():
         raise RuntimeError(push.stderr.strip() or "Unable to resolve Git push destinations")
     fetch = config("remote", "get-url", "--", remote)
@@ -170,7 +198,22 @@ def publication_read_targets(repo: Path, remote: str, command_runner: Callable[.
         raise RuntimeError(fetch.stderr.strip() or "Unable to resolve Git fetch URL")
     # Keep remote-specific upload-pack settings when the read and write URLs agree.
     fetch_url = fetch.stdout.rstrip("\r\n")
-    return tuple(dict.fromkeys(None if url == fetch_url else url for url in push.stdout.splitlines()))
+    urls = push.stdout.splitlines()
+    receivers = []
+    for url in dict.fromkeys(urls):
+        env = None
+        if len(urls) > 1:
+            _, env = _bind_url(url, push_remote=remote)
+            selected = config(*push_urls, env=env)
+            if selected.returncode or selected.stdout.splitlines() != [url]:
+                raise RuntimeError("Git could not isolate a single publication destination")
+        receivers.append(PublicationReceiver(None if url == fetch_url else url, env))
+    return receivers
+
+
+def publication_read_targets(repo: Path, remote: str, command_runner: Callable[..., Any]) -> tuple[str | None, ...]:
+    """Read addresses for controllers still running across a checkout update."""
+    return tuple(receiver.read_url for receiver in publication_receivers(repo, remote, command_runner))
 
 
 def read_publication_receiver(
@@ -181,16 +224,7 @@ def read_publication_receiver(
 
     env = None
     if push_url is not None:
-        # Read the expanded push URL verbatim, even if it resembles a remote name
-        # or matches another insteadOf rule. Preserve existing per-command config.
-        remote = f"blackhole-receiver-{uuid.uuid4().hex}:"
-        env = os.environ.copy()
-        index = int(env.get("GIT_CONFIG_COUNT") or 0)
-        env.update({
-            "GIT_CONFIG_COUNT": str(index + 1),
-            f"GIT_CONFIG_KEY_{index}": f"url.{push_url}.insteadOf",
-            f"GIT_CONFIG_VALUE_{index}": remote,
-        })
+        remote, env = _bind_url(push_url)
     return run_command(["git", *args, "--", remote, ref], cwd=repo, env=env, command_runner=command_runner, check=False)
 
 
@@ -222,6 +256,47 @@ def acquire_receiver_head(
     if current != head:
         return f"Receiving branch changed during fetch: expected {head}, observed {current or '(missing)'}"
     return ""
+
+
+def deliver_reviewed_ref(
+    repo: Path, remote: str, branch: str, receiver: PublicationReceiver, expected: str, tip: str,
+    command_runner: Callable[..., Any],
+) -> tuple[tuple[str, ...], str, str]:
+    """Deliver a prechecked fast-forward. Every retry carries the original receiver expectation."""
+    from blackhole_agent.unbound import remote_branch_head, run_command
+
+    ref = f"refs/heads/{branch}"
+    command = ("git", "push", f"--force-with-lease={ref}:{expected}", "--", remote, f"{tip}:{ref}")
+    retried = False
+    while True:
+        try:
+            pushed = run_command(
+                list(command), cwd=repo, env=receiver.push_env, command_runner=command_runner, timeout=300, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            error, retryable = f"git push timed out after {exc.timeout}s", True
+        else:
+            error = ""
+            if pushed.returncode:
+                error = (pushed.stderr or pushed.stdout or "").strip() or f"git push exited {pushed.returncode}"
+            retryable = (
+                is_http_transport_abort(error) or is_schannel_handshake_failure(error) or is_post_buffer_overflow(error)
+            )
+        observed, read_error = remote_branch_head(
+            repo, remote, branch, push_url=receiver.read_url, command_runner=command_runner,
+        )
+        if read_error:
+            return command, "", f"{error}. Unable to verify publication: {read_error}" if error else read_error
+        if observed == tip:
+            return command, tip, ""
+        current = observed or "(missing)"
+        if observed != expected:
+            return command, observed, f"{STALE_PUBLICATION}: expected {expected or '(missing)'}, observed {current}"
+        if not retryable or retried:
+            return command, observed, error or f"Remote verification mismatch: expected {tip}, observed {current}"
+        if is_post_buffer_overflow(error):
+            command = ("git", "-c", f"http.postBuffer={POST_BUFFER_RETRY_BYTES}", *command[1:])
+        retried = True
 
 
 def apply_publication_failure(loop_state: dict[str, Any], error: str) -> dict[str, Any]:

@@ -381,8 +381,15 @@ After a mission reaches `complete`, the CLI publishes to `origin/main` by defaul
 If a collaborator has pushed independent edits, the publisher reads the commit
 from the receiving repository, even when the configured fetch mirror is behind.
 A clean merge retains the collaborator and mission commits as its two parents.
-The publisher uses a normal fast-forward push and verifies the receiving branch
-afterward. A failed transfer keeps `pending_publish_ref` for the next interval.
+The publisher pins the source commit and checks that it fast-forwards each
+receiving branch. Each Git push carries an explicit lease for the reviewed
+branch tip or its observed absence. A verified delivery succeeds even if the
+reply was lost. A transport failure keeps `pending_publish_ref` for the next
+interval. An observed competing branch change clears that pending publication.
+With multiple push URLs, the publisher checks that Git can select each URL
+individually before the first push. Earlier destinations may already have
+accepted the commit when a later destination refuses it. Success requires
+every destination to advertise the published commit.
 
 Before creating a mission branch, the storage budget resolves the target commit
 and prices its full tracked checkout with Git's line-ending, encoding, and ident

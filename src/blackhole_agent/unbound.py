@@ -554,10 +554,10 @@ def remote_head_is_fast_forward(
         return True
     if head == tip:
         return True
-    try:
-        return git_is_ancestor(repo_path, head, tip, command_runner=command_runner)
-    except RuntimeError:
-        return False
+    return run_command(
+        ["git", "--no-replace-objects", "merge-base", "--is-ancestor", head, tip],
+        cwd=repo_path, command_runner=command_runner, check=False,
+    ).returncode == 0
 
 
 def worktree_checkout_is_ready(
@@ -636,20 +636,18 @@ def publish_lineage(
     command_runner: Callable[..., Any] = subprocess.run,
     operator_acknowledged: bool = False,
 ) -> PublicationResult:
-    """Review each receiving branch, publish a fast-forward, and verify delivery after each attempt."""
+    """Pin the proposed commit and publish fast-forwards against the reviewed receiving refs."""
     from blackhole_agent.publication_resilience import (
-        POST_BUFFER_RETRY_BYTES,
         REMOTE_HEAD_MISMATCH_PREFIX,
+        STALE_PUBLICATION,
         acquire_receiver_head,
+        deliver_reviewed_ref,
         integrate_clean_divergence,
-        is_http_transport_abort,
-        is_post_buffer_overflow,
-        is_schannel_handshake_failure,
-        publication_read_targets,
+        publication_receivers,
     )
 
     remote_before = ""
-    command = ("git", "push", remote, f"{commit_sha}:refs/heads/{branch}")
+    command: tuple[str, ...] = ()
 
     def receipt(error: str = "", after: str = "") -> PublicationResult:
         return PublicationResult(
@@ -657,17 +655,24 @@ def publish_lineage(
             remote_before=remote_before, remote_after=after, error=error, command=command,
         )
 
-    if not git_commit_exists(repo_path, commit_sha, command_runner=command_runner):
+    revision = run_command(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{commit_sha.strip()}^{{commit}}"],
+        cwd=repo_path, command_runner=command_runner, check=False,
+    )
+    if not commit_sha.strip() or revision.returncode:
         return receipt(f"Lineage commit does not exist: {commit_sha}")
+    commit_sha = revision.stdout.strip()
     try:
-        targets = publication_read_targets(repo_path, remote, command_runner)
+        receivers = publication_receivers(repo_path, remote, command_runner)
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return receipt(str(exc) or "Unable to resolve Git push destinations")
 
     def read_heads() -> tuple[tuple[str, ...], str]:
         heads = []
-        for target in targets:
-            head, error = remote_branch_head(repo_path, remote, branch, command_runner=command_runner, push_url=target)
+        for receiver in receivers:
+            head, error = remote_branch_head(
+                repo_path, remote, branch, command_runner=command_runner, push_url=receiver.read_url,
+            )
             if error:
                 return (), error
             heads.append(head)
@@ -680,8 +685,8 @@ def publish_lineage(
     publish_sha = commit_sha
     if all(head == publish_sha for head in before):
         return receipt(after=publish_sha)
-    for target, head in zip(targets, before):
-        error = acquire_receiver_head(repo_path, remote, branch, head, target, command_runner)
+    for receiver, head in zip(receivers, before):
+        error = acquire_receiver_head(repo_path, remote, branch, head, receiver.read_url, command_runner)
         if error:
             return receipt(error)
         if remote_head_is_fast_forward(repo_path, head, publish_sha, command_runner=command_runner):
@@ -695,11 +700,10 @@ def publish_lineage(
                 return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: capabilities/ledger.json: {exc}")
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 return receipt(f"Unable to integrate receiving history: {exc}")
-            if merged:
+            if merged and remote_head_is_fast_forward(repo_path, head, merged, command_runner=command_runner):
                 publish_sha = merged
                 continue
         return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: {head} is not a fast-forward ancestor of {publish_sha}")
-    command = ("git", "push", remote, f"{publish_sha}:refs/heads/{branch}")
     for head in dict.fromkeys(before):
         if head and head != publish_sha:
             protected = evaluate_candidate_protected_paths(
@@ -711,36 +715,24 @@ def publish_lineage(
                 detail = f": {', '.join(protected.touched)}" if protected.touched else ""
                 return receipt(protected.reason + detail)
 
-    retried = False
-    while True:
-        try:
-            pushed = run_command(list(command), cwd=repo_path, command_runner=command_runner, timeout=300, check=False)
-        except subprocess.TimeoutExpired as exc:
-            push_error = f"git push timed out after {exc.timeout}s"
-            retryable = True
-        else:
-            push_error = ""
-            if pushed.returncode:
-                push_error = (pushed.stderr or pushed.stdout or "").strip() or f"git push exited {pushed.returncode}"
-            retryable = (
-                is_http_transport_abort(push_error) or is_schannel_handshake_failure(push_error)
-                or is_post_buffer_overflow(push_error)
-            )
-
+    for index, (receiver, head) in enumerate(zip(receivers, before), start=1):
+        if head == publish_sha:
+            continue
+        command, observed, error = deliver_reviewed_ref(
+            repo_path, remote, branch, receiver, head, publish_sha, command_runner,
+        )
+        if error:
+            if len(receivers) > 1:
+                return receipt(f"{error} (destination {index} of {len(receivers)})")
+            return receipt(error, observed)
+    if len(receivers) > 1:
         after, error = read_heads()
         if error:
-            return receipt(f"{push_error}. Unable to verify publication: {error}" if push_error else error)
-        if all(head == publish_sha for head in after):
-            return receipt(after=publish_sha)
-        observed = after[0] if len(set(after)) == 1 else ""
-        if not push_error or after != before:
+            return receipt(error)
+        if any(head != publish_sha for head in after):
             tips = ", ".join(head or "(missing)" for head in after)
-            return receipt(f"Remote verification mismatch: expected {publish_sha}, observed {tips}", observed)
-        if retried or not retryable:
-            return receipt(push_error, observed)
-        if is_post_buffer_overflow(push_error):
-            command = ("git", "-c", f"http.postBuffer={POST_BUFFER_RETRY_BYTES}", *command[1:])
-        retried = True
+            return receipt(f"{STALE_PUBLICATION}: expected {publish_sha}, observed {tips}")
+    return receipt(after=publish_sha)
 
 
 def unbound_kernel_harnesses() -> tuple[ProviderHarness, ...]:
