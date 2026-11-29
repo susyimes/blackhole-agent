@@ -123,10 +123,28 @@ def observe(scratch):
         path.write_text("8")
     recovered = dispatch_acceptance_hygiene(repo, Path(scheduled["hygiene_dir"]))
     checks["recovery_clears_regression"] = recovered["ran"] and recovered["ok"] and not recovered["regressions"]
+    last_green = commit("restore invoice totals")
+    green = dispatch_acceptance_hygiene(repo, output)
+    removed = probes / "test_local.py"
+    script = removed.read_bytes()
+    removed.unlink()
+    commit("publish without local invoice check")
+    lost = subprocess.run(command, cwd=scratch, capture_output=True, timeout=60)
+    missing = json.loads(durable_read_path(Path(green["report_path"])).read_bytes())
+    finding = next((row for row in missing["regressions"] if row["name"] == removed.stem), {})
+    checks["missing_green_check_fails_scheduled_run"] = (
+        green["ok"] and lost.returncode == 1 and not missing["ok"] and missing["sweep"]["met"] == 2
+        and finding.get("verdict") == "missing" and finding.get("last_green_commit") == last_green
+    )
+    checks["missing_check_survives_next_dispatch"] = dispatch_acceptance_hygiene(repo, output)["regressions"] == [finding] and bool(finding)
+    removed.write_bytes(script)
+    commit("restore local invoice check")
+    restored = dispatch_acceptance_hygiene(repo, output)
+    checks["restored_check_clears_finding"] = restored["ok"] and restored["sweep"]["met"] == 3 and not restored["regressions"]
     observed = {"totals": totals, "checks": checks, "expected_first_bad": releases[4],
                 "reported_first_bad": exact.get("first_bad"), "possible_commits": gap.get("candidates", []),
                 "standard_orders_in_execution_order": orders, "dirty_status": dirty.get("status"),
-                "launcher_exit": launched.returncode,
+                "launcher_exit": launched.returncode, "missing_check_exit": lost.returncode, "missing_check": finding,
                 "family": "acceptance-sweep-hygiene", "regressions": sorted(origins),
                 "sentinel": "BH-ACCEPTANCE-HYGIENE-OK" if all(checks.values()) else ""}
     return {"passed": all(checks.values()), "observed": observed}

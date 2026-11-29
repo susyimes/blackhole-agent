@@ -183,11 +183,15 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) ->
     deadline = time.monotonic() + timeout
     regressions: list[dict[str, Any]] = []
     green_now: dict[str, Any] = dict(baseline)
-    for record in sweep.get("probes") or []:
-        path = Path(record["path"]).resolve()
-        name = path.stem
+    records = {Path(record["path"]).stem: record for record in sweep["probes"]}
+    for name in sorted(records.keys() | baseline.keys()):
         previous = baseline.get(name)
         anchor = previous.get("commit") if isinstance(previous, dict) else None
+        if name not in records:
+            regressions.append({"name": name, "verdict": "missing", "exit_code": None, "previously_green": True,
+                                "last_green_commit": anchor, "error": "previously passing probe is missing from the sweep"})
+            continue
+        record = records[name]
         verdict = record["status"]
         if verdict == "met":
             green_now[name] = {"last_green_at": utc_now_iso(), "observed": record["observed"],
@@ -196,9 +200,8 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) ->
         regression = {"name": name, "verdict": verdict, "exit_code": record["exit_code"],
                       "previously_green": name in baseline, "error": record["error"]}
         if verdict == "unmet" and anchor and stable:
-            regression["history"] = bisect_regression(repo, path, anchor, head, timeout=timeout, deadline=deadline)
+            regression["history"] = bisect_regression(repo, record["path"], anchor, head, timeout=timeout, deadline=deadline)
         regressions.append(regression)
-    regressions.sort(key=lambda item: item["name"])
 
     ok = bool(sweep.get("ok")) and not regressions
     report = {
