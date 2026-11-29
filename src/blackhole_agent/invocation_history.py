@@ -12,8 +12,10 @@ import sys
 import time
 from collections import deque
 from datetime import datetime, timezone
+from functools import partial
+from heapq import nsmallest
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Mapping, Sequence
+from typing import Any, BinaryIO, Iterable, Iterator, Mapping, Sequence
 
 from blackhole_agent.file_guard import file_guard
 
@@ -157,11 +159,13 @@ def program_rank_key(
 
 
 def rank_programs(
-    programs: Sequence[Sequence[str]], stats: Mapping[str, Mapping[str, Any]]
+    programs: Iterable[Sequence[str]], stats: Mapping[str, Mapping[str, Any]], *, limit: int | None = None,
 ) -> list[list[str]]:
-    """Order candidate programs best-first under :func:`program_rank_key`."""
-
-    return sorted((list(program) for program in programs), key=lambda p: program_rank_key(p, stats))
+    """Return the best programs from the whole selection, in evidence order."""
+    candidates = map(tuple, programs)
+    key = partial(program_rank_key, stats=stats) if stats else None
+    best = sorted(candidates, key=key) if limit is None else nsmallest(limit, candidates, key=key)
+    return [list(program) for program in best]
 
 
 def plan_evidence(
@@ -190,8 +194,8 @@ def plan_evidence(
     return {
         "schema_version": SCHEMA_VERSION,
         "policy": (
-            "fewest recorded invocation failures, then lowest recorded mean "
-            "duration, then deterministic program order"
+            "shortest programs, then fewest recorded failures, lowest sum of mean step durations, "
+            "most measured steps, and lexicographic program order"
         ),
         "candidates_considered": len(ranked_programs),
         "selected": list(selected) if selected is not None else None,

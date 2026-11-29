@@ -30,10 +30,10 @@ REVERSER = (
 BROKEN = "import sys\nsys.exit(3)\n"
 
 TAINTER = (
-    "import json, sys, time\n"
+    "import json, os, sys, time\n"
     "from pathlib import Path\n"
     "state = json.load(sys.stdin)\n"
-    "Path('ready.txt').write_text('1', encoding='utf-8')\n"
+    "Path(os.environ.get('BLACKHOLE_EFFECT_DIR') or '.', 'ready.txt').write_text('1', encoding='utf-8')\n"
     "time.sleep(float(state.get('hold_seconds') or 1.5))\n"
     "print(json.dumps({'tainted_text': state['start_text']}))\n"
 )
@@ -45,20 +45,11 @@ LATE = (
 )
 
 
-def write_tool(root: Path, slug: str, source: str, provides: str, good_cases: bool) -> str:
+def write_tool(root: Path, slug: str, source: str, provides: str) -> str:
     tool = root / "capabilities" / "absorbed" / slug
     tool.mkdir(parents=True)
     (tool / "tool.py").write_text(source, encoding="utf-8")
-    if good_cases:
-        cases = [
-            {"input": {"raw_text": "ab"}, "expect": {provides: "ba"}},
-            {"input": {"raw_text": "cd"}, "expect": {provides: "dc"}},
-        ]
-    else:
-        cases = [
-            {"input": {"raw_text": "ab"}, "expect": {provides: "ba"}},
-            {"input": {"raw_text": "cd"}, "expect": {provides: "dc"}},
-        ]
+    cases = [{"input": {"raw_text": text}, "expect": {provides: text[::-1]}} for text in ("ab", "cd")]
     (tool / "absorption.json").write_text(json.dumps({
         "schema_version": 1, "slug": slug, "name": slug,
         "command": [sys.executable, "tool.py"],
@@ -69,10 +60,10 @@ def write_tool(root: Path, slug: str, source: str, provides: str, good_cases: bo
 
 def fixture(root: Path) -> dict[str, str]:
     ids = {
-        "healer": write_tool(root, "heal-reverser", REVERSER, "healed_text", True),
-        "broken": write_tool(root, "sick-tool", BROKEN, "broken_text", False),
+        "healer": write_tool(root, "heal-reverser", REVERSER, "healed_text"),
+        "broken": write_tool(root, "sick-tool", BROKEN, "broken_text"),
         "plain": write_tool(root, "plain-reverser", REVERSER.replace(
-            "healed_text", "plain_text"), "plain_text", True),
+            "healed_text", "plain_text"), "plain_text"),
     }
     taint = root / "capabilities" / "absorbed" / "tainter"
     taint.mkdir(parents=True, exist_ok=True)
@@ -257,7 +248,10 @@ def main() -> dict:
             # violation, simulated here by the probe process writing the
             # ledger while the first step holds) is healed inline and the
             # remaining goal replanned.
-            ready = root / "capabilities" / "absorbed" / "tainter" / "ready.txt"
+            def step_started() -> bool:
+                legacy = root / "capabilities" / "absorbed" / "tainter" / "ready.txt"
+                return legacy.is_file() or any((root / ".blackhole-agent/invocation-artifacts").glob("*/ready.txt"))
+
             box: dict[str, object] = {}
 
             def _midexec() -> None:
@@ -269,9 +263,9 @@ def main() -> dict:
             worker = threading.Thread(target=_midexec)
             worker.start()
             deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and not ready.is_file():
+            while time.monotonic() < deadline and not step_started():
                 time.sleep(0.05)
-            if ready.is_file():
+            if step_started():
                 quarantine(root, ids["late"])
             worker.join(timeout=30)
             status = int(box.get("status") or 0)

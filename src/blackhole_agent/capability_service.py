@@ -32,20 +32,12 @@ module turns the ledger into a service:
   proof command fails its step instead of harming the host), and the verdict
   carries per-predicate results, the skill-route attestation, and a contract
   digest binding the done_when text to the evaluated predicates and verdict.
-- ``POST /solve`` answers a *declarative goal* instead of a named capability:
-  the client supplies only an initial state and a list of goal state keys, a
-  BFS planner derives a minimal program over the invocable ledger whose
-  ``requires``/``provides`` chain covers the goal, every step executes for
-  real through the same fail-closed subprocess machinery with threaded
-  state, and the response carries the per-step digests and a plan digest
-  binding initial state, goal, program, and outcome. Goals no proved
-  capability chain covers return an honest ``solved: false`` verdict without
-  spawning a subprocess; goals already satisfied by the initial state solve
-  with an empty plan. ``dry_run: true`` (or ``Prefer: solve=preview``)
-  returns that ranked program, ``plan_evidence``, and a ``dry_run``
-  verdict without starting a subprocess, writing a tool canary, healing
-  quarantines, or occupying an admission slot. A live solve of the same
-  goal still executes. ``GET /health`` reports ``solve_plan_preview``.
+- ``POST /solve`` takes initial state and goal keys. It executes the highest-ranked
+  shortest tool sequence and returns the requested outputs, step digests, and
+  the evidence used to choose the sequence. ``dry_run: true`` or
+  ``Prefer: solve=preview`` returns the plan before any tool runs. The console
+  exposes this option and ``GET /health`` reports ``solve_plan_preview``.
+  The idempotency receipt includes the preview flag in the request digest.
 - ``POST /sessions`` upgrades one-shot solves into durable, interactive goal
   sessions (:mod:`blackhole_agent.capability_sessions`): when the goal needs
   state keys no invocable capability provides, an elicitation planner names
@@ -249,13 +241,6 @@ module turns the ledger into a service:
   waiting for the JSON blob. Default JSON ``POST /invoke`` is
   unchanged. Idempotent invokes keep the saved JSON receipt.
   ``GET /health`` reports ``live_invoke_stream``.
-- ``POST /solve`` with ``dry_run: true`` or ``Prefer: solve=preview`` is
-  a plan preview: the same evidence-ranked planner runs, the response
-  names the program that would execute, and no owned tool tree starts.
-  ``GET /health`` reports ``solve_plan_preview``. The operator console
-  preview control posts that flag. Idempotency receipts bind the
-  preview flag so a later live solve with the same key is a new
-  operation.
 - ``POST /solve`` with a ``forage`` list acquires a missing covering
   tool when the operator has opted in with ``--forage-root`` (or
   ``BLACKHOLE_FORAGE_ROOT``). Names resolve as subdirectories of that
@@ -378,9 +363,8 @@ module turns the ledger into a service:
   frozen cases actually needed under the enforced limit — so policies are
   set from observation, not guesswork.
 
-Determinism contract: listing digests, response digests, plans, and plan
-digests are pure functions of ledger content and request payload; durations
-and timestamps are excluded.
+Listing and response digests exclude timing data. Tool selection also depends
+on the workspace's execution history. Plan digests bind the route and its results.
 """
 
 from __future__ import annotations
@@ -399,7 +383,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections import OrderedDict, deque
+from collections import OrderedDict, defaultdict
 from contextlib import AbstractContextManager, contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -541,9 +525,7 @@ CONTRACT_TIMEOUT_SECONDS = 120
 SOLVE_MAX_STEPS = 8
 CLIENT_DISCONNECTED_STATUS = 499
 DISCONNECT_POLL_SECONDS = 0.05
-# When several minimal programs cover a goal, the planner enumerates at most
-# this many of them and ranks by recorded invocation evidence (failures,
-# then mean duration), keeping selection bounded and deterministic.
+# Number of shortest routes retained in evidence order.
 SOLVE_PLAN_CANDIDATES = 8
 # Self-healing solves re-prove at most this many quarantined blockers per
 # request: supervised re-proof re-executes frozen cases for real, so the
@@ -1803,40 +1785,11 @@ def plan_goal_program(
     *,
     max_steps: int = SOLVE_MAX_STEPS,
 ) -> list[str] | None:
-    """BFS for a minimal invocable-capability program covering the goal keys.
-
-    A step is applicable when every declared ``requires`` key is already
-    available; applying it adds its declared ``provides`` keys. BFS over
-    monotone key-set growth yields shortest programs first, and the sorted
-    capability order makes the derived program deterministic. Returns
-    ``None`` when no program exists — an honest unsolvable, never a
-    fabricated sequence.
-    """
-
-    goal = set(goal_keys)
-    start = frozenset(initial_keys)
-    if goal <= start:
-        return []
-    queue: deque[tuple[frozenset[str], tuple[str, ...]]] = deque([(start, ())])
-    visited = {start}
-    while queue:
-        available, program = queue.popleft()
-        if len(program) >= max_steps:
-            continue
-        for capability_id in sorted(invocable):
-            if capability_id in program:
-                continue
-            item = invocable[capability_id]
-            if not set(item["requires"]) <= available:
-                continue
-            new_available = available | frozenset(item["provides"])
-            new_program = program + (capability_id,)
-            if goal <= new_available:
-                return list(new_program)
-            if new_available not in visited:
-                visited.add(new_available)
-                queue.append((new_available, new_program))
-    return None
+    """Return the lexicographically first shortest route, or None for an unreachable goal."""
+    programs = plan_goal_programs(invocable, initial_keys, goal_keys, max_steps=max_steps, max_candidates=1)
+    if programs is None:
+        return None
+    return programs[0] if programs else []
 
 
 def plan_goal_programs(
@@ -1846,49 +1799,59 @@ def plan_goal_programs(
     *,
     max_steps: int = SOLVE_MAX_STEPS,
     max_candidates: int = SOLVE_PLAN_CANDIDATES,
+    stats: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[list[str]] | None:
-    """Enumerate up to ``max_candidates`` minimal-length programs for a goal.
+    """Work back from unmet goal keys, one tool per layer, to find the best shortest routes.
 
-    Same BFS as :func:`plan_goal_program`, but instead of stopping at the
-    first covering program it collects every covering program at the
-    shallowest depth (up to the cap), in deterministic lexicographic order.
-    The caller ranks these candidates; with one candidate the choice is the
-    same program the single-plan BFS would return. Returns ``None`` when no
-    program exists — an honest unsolvable, never a fabricated sequence.
+    Suffixes with identical prerequisites can all follow the same prefixes. Prepending
+    a common prefix preserves their evidence order, so only the best K suffixes for
+    each prerequisite set can appear in the best K complete routes.
     """
-
-    goal = set(goal_keys)
-    start = frozenset(initial_keys)
-    if goal <= start:
+    goal = frozenset(goal_keys) - initial_keys
+    if not goal:
         return []
-    queue: deque[tuple[frozenset[str], tuple[str, ...]]] = deque([(start, ())])
-    visited = {start}
-    found: list[list[str]] = []
-    found_depth: int | None = None
-    while queue:
-        available, program = queue.popleft()
-        if found_depth is not None and len(program) >= found_depth:
+    producers: dict[str, list[str]] = defaultdict(list)
+    contracts: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+    for name, item in invocable.items():
+        provides = frozenset(item["provides"]) - initial_keys
+        contracts[name] = (frozenset(item["requires"]) - initial_keys, provides)
+        for key in provides:
+            producers[key].append(name)
+
+    # Even parallel execution cannot supply a key earlier than its first reachable layer.
+    reachable = [frozenset()]
+    for _ in range(max_steps):
+        previous = reachable[-1]
+        expanded = previous.union(*(outputs for inputs, outputs in contracts.values() if inputs <= previous))
+        if expanded == previous:
             break
-        if len(program) >= max_steps:
-            continue
-        for capability_id in sorted(invocable):
-            if capability_id in program:
-                continue
-            item = invocable[capability_id]
-            if not set(item["requires"]) <= available:
-                continue
-            new_available = available | frozenset(item["provides"])
-            new_program = program + (capability_id,)
-            if goal <= new_available:
-                found_depth = len(new_program)
-                found.append(list(new_program))
-                if len(found) >= max_candidates:
-                    return found
-                continue
-            if new_available not in visited:
-                visited.add(new_available)
-                queue.append((new_available, new_program))
-    return found or None
+        reachable.append(expanded)
+    if not goal <= reachable[-1]:
+        return None
+
+    def best(options: list[tuple[str, list[list[str]]]]) -> list[list[str]]:
+        programs = ((name, *suffix) for name, suffixes in options for suffix in suffixes)
+        return rank_programs(programs, stats or {}, limit=max(1, max_candidates))
+
+    frontier = {goal: [[]]}
+    visited = {goal}
+    for steps_left in reversed(range(max_steps)):
+        available = reachable[min(steps_left, len(reachable) - 1)]
+        preceding: dict[frozenset[str], list[tuple[str, list[list[str]]]]] = defaultdict(list)
+        for needed, suffixes in frontier.items():
+            for name in {producer for key in needed for producer in producers[key]}:
+                requires, provides = contracts[name]
+                before = (needed - provides) | requires
+                if before in visited or needed <= before or not before <= available:
+                    continue
+                preceding[before].append((name, suffixes))
+        if frozenset() in preceding:
+            return best(preceding[frozenset()])
+        if not preceding:
+            break
+        frontier = {needed: best(options) for needed, options in preceding.items()}
+        visited.update(frontier)
+    return None
 
 
 def heal_quarantined_blockers(
@@ -1900,14 +1863,9 @@ def heal_quarantined_blockers(
     attempted: set[str] | None = None,
     max_healed: int = SOLVE_MAX_HEALED,
 ) -> list[dict[str, Any]]:
-    """Re-proof the quarantined members of ``program`` under governed frozen-case execution.
+    """Re-prove quarantined steps against their frozen cases and return each verdict.
 
-    Shared by one-shot solves and durable sessions: each quarantined blocker
-    goes through the same supervised re-proof ``POST /reproof`` performs.
-    ``attempted`` carries ids already tried within the request/session so a
-    capability is never healed twice on one goal, and the total attempt count
-    stays bounded by ``max_healed``. Every attempt is returned with its case
-    verdicts, reinstated or not.
+    One-shot solves and sessions share a limit on distinct attempts per goal.
     """
 
     tried = attempted if attempted is not None else set()
@@ -1948,37 +1906,22 @@ def _preview_solve_result(
 ) -> dict[str, Any]:
     """Side-effect-free solve verdict: the plan that would run, no subprocess."""
 
-    if program is None:
-        result: dict[str, Any] = {
-            "ok": True,
-            "solved": False,
-            "dry_run": True,
-            "goal": goal_keys,
-            "plan": None,
-            "steps": [],
-            "reason": "no proved capability program covers the goal",
-        }
-        if evidence is not None:
-            result["plan_evidence"] = evidence
-        return result
-    result = {
+    result: dict[str, Any] = {
         "ok": True,
-        "solved": True,
+        "solved": program is not None,
         "dry_run": True,
         "goal": goal_keys,
-        "plan": list(program),
+        "plan": None if program is None else list(program),
         "steps": [],
-        "plan_digest": _digest(
-            {
-                "initial_state": dict(initial_state),
-                "goal": goal_keys,
-                "plan": list(program),
-                "dry_run": True,
-            }
-        ),
     }
     if evidence is not None:
         result["plan_evidence"] = evidence
+    if program is None:
+        result["reason"] = "no proved capability program covers the goal"
+        return result
+    result["plan_digest"] = _digest({
+        "initial_state": dict(initial_state), "goal": goal_keys, "plan": program, "dry_run": True,
+    })
     if not program:
         result["outcome"] = {key: initial_state[key] for key in goal_keys}
     return result
@@ -1995,49 +1938,12 @@ def solve_goal_request(
     step_observer: Any = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Derive and execute a capability program for a declarative goal.
+    """Preview or execute the shortest route preferred by the workspace's invocation history.
 
-    The request names no capability: the planner derives minimal candidate
-    programs from the served ledger's ``requires``/``provides`` contracts and
-    ranks them by the workspace's recorded invocation evidence (fewest
-    recorded failures, then lowest recorded mean duration, then deterministic
-    order — degenerating to plain lexicographic order when no evidence
-    exists). The chosen program executes for real through
-    :func:`invoke_capability` with state threaded from step outputs into
-    downstream inputs, and the response's ``plan_evidence`` trace records
-    every considered candidate with the measured stats that decided.
-    Unsolvable goals return an honest ``solved: false`` verdict without
-    spawning a subprocess; malformed requests are refused before planning.
-
-    Quarantined capabilities are excluded from planning. When the only
-    program for a goal runs through quarantined steps, the solve heals
-    instead of failing: each quarantined blocker (at most
-    :data:`SOLVE_MAX_HEALED`) is re-proved inline through supervised
-    governed re-execution of its frozen absorption cases — the same
-    re-proof ``POST /reproof`` performs — and the goal is replanned against
-    the reloaded ledger. A capability quarantined *mid-execution* (a
-    concurrent violation, or one attributed to the running step) is healed
-    the same way and the remaining goal is replanned from the threaded
-    state. The response's ``healing`` trace records every attempt with its
-    case verdicts; a blocker whose cases genuinely fail keeps its
-    quarantine and yields an honest ``solved: false`` naming it. A step
-    that fails mid-execution with an ordinary tool error (or an unhealable
-    quarantine while alternatives remain) falls back within the same
-    request: the remaining goal is replanned evidence-ranked over the
-    healthy pool minus the failed capabilities, and the response's
-    ``fallbacks`` trace records each failed step and the program that
-    replaced it. A capability is never retried within one request, and the
-    fallback budget is bounded by :data:`SOLVE_MAX_FALLBACKS`.
-
-    ``cancel_event`` terminates the in-flight step's owned process tree
-    (``ProcessCancelled`` propagates). ``step_observer(index, total,
-    capability_id)`` is invoked after each completed step so streaming
-    transports (the MCP capability server) can report per-step progress.
-
-    ``dry_run`` returns the evidence-ranked program without executing,
-    healing, or falling back: no owned tool tree starts. Unsolvable
-    previews stay ``solved: false``; a covering program is ``solved: true``
-    with ``dry_run: true`` and empty ``steps``.
+    Live requests re-prove quarantined blockers and replan from completed outputs
+    after a tool failure. The response records the ranked alternatives, healing
+    attempts and fallbacks. Cancellation reaches the running tool and
+    ``step_observer(index, total, capability_id)`` receives each completed step.
     """
 
     if not isinstance(initial_state, dict) or not all(
@@ -2054,37 +1960,20 @@ def solve_goal_request(
     invocable = scoped_invocable_capabilities(root)
     healing: list[dict[str, Any]] = []
     attempted: set[str] = set()
+    failed_steps: set[str] = set()
 
-    def healthy_subset(pool: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-        return {cid: item for cid, item in pool.items() if not item.get("quarantine")}
-
-    def evidence_ranked_plan(
-        pool: Mapping[str, Mapping[str, Any]], state_keys: set[str], goals: list[str]
-    ) -> tuple[list[str] | None, dict[str, Any] | None]:
-        """Pick the best minimal program by recorded invocation evidence.
-
-        Several proved programs often cover the same goal; a purely syntactic
-        planner cannot tell a route that fails every third run from one that
-        never has. Candidates are ranked by the workspace's invocation
-        journal (fewest recorded failures, then lowest recorded mean
-        duration, then deterministic order); with no journal the choice
-        degenerates to the previous lexicographic order.
-        """
-
-        candidates = plan_goal_programs(pool, state_keys, goals, max_steps=max_steps)
-        if not candidates:
-            return (None, None) if candidates is None else ([], None)
+    def evidence_ranked_plan(state: dict[str, Any]) -> tuple[list[str] | None, dict[str, Any] | None]:
+        if all(key in state for key in goal_keys):
+            return [], None
+        pool = {cid: item for cid, item in invocable.items() if cid not in failed_steps and not item.get("quarantine")}
         stats = load_capability_stats(root)
-        ranked = rank_programs(candidates, stats)
+        ranked = plan_goal_programs(pool, set(state), goal_keys, max_steps=max_steps, stats=stats)
+        if not ranked:
+            return None, None
         return ranked[0], plan_evidence(ranked, stats, selected=ranked[0])
 
-    healthy = healthy_subset(invocable)
-    program, evidence = evidence_ranked_plan(healthy, set(initial_state), goal_keys)
-    if program is None and not dry_run:
-        # No healthy program. When a program exists only through quarantined
-        # capabilities, heal instead of giving up: re-prove exactly the
-        # quarantined blockers under governed re-execution of their frozen
-        # cases, then replan against the reloaded ledger.
+    program, evidence = evidence_ranked_plan(initial_state)
+    if program is None and not dry_run and any(item.get("quarantine") for item in invocable.values()):
         blocked_program = plan_goal_program(
             invocable, set(initial_state), goal_keys, max_steps=max_steps
         )
@@ -2095,8 +1984,7 @@ def solve_goal_request(
             healing.extend(entries)
             if any(entry["reinstated"] for entry in entries):
                 invocable = scoped_invocable_capabilities(root)
-                healthy = healthy_subset(invocable)
-                program, evidence = evidence_ranked_plan(healthy, set(initial_state), goal_keys)
+                program, evidence = evidence_ranked_plan(initial_state)
     if dry_run:
         return _preview_solve_result(initial_state, goal_keys, program, evidence)
     if program is None:
@@ -2120,7 +2008,6 @@ def solve_goal_request(
     steps: list[dict[str, Any]] = []
     executed_program: list[str] = []
     fallbacks: list[dict[str, Any]] = []
-    failed_steps: set[str] = set()
     remaining = list(program)
     while remaining:
         capability_id = remaining[0]
@@ -2134,16 +2021,12 @@ def solve_goal_request(
             raise
         except InvocationError as exc:
             violation = (exc.extra or {}).get("violation")
-            # Mid-execution quarantine (a concurrent request's violation, or a
-            # violation attributed to this step): heal once, then replan the
-            # remaining goal evidence-ranked from the threaded state.
             if (
                 violation in {"resource_quarantined", "resource_limit"}
                 and capability_id not in attempted
                 and len(attempted) < SOLVE_MAX_HEALED
             ):
-                # The quarantine was recorded after this request's planning
-                # snapshot; reload so the healer can see it.
+                # Reload the quarantine recorded since this request began.
                 invocable = scoped_invocable_capabilities(root)
                 entries = heal_quarantined_blockers(
                     root, invocable, [capability_id], timeout=timeout, attempted=attempted
@@ -2151,32 +2034,17 @@ def solve_goal_request(
                 healing.extend(entries)
                 if entries and entries[-1]["reinstated"]:
                     invocable = scoped_invocable_capabilities(root)
-                    replanned, replanned_evidence = evidence_ranked_plan(
-                        healthy_subset(invocable),
-                        set(state),
-                        [key for key in goal_keys if key not in state],
-                    )
+                    replanned, replanned_evidence = evidence_ranked_plan(state)
                     if replanned is not None:
                         if replanned_evidence is not None:
                             evidence = replanned_evidence
                         remaining = replanned
                         continue
-            # Ordinary mid-execution failure (or an unhealable quarantine
-            # with alternatives left): the failed step's provides never
-            # entered the threaded state, so fall back to the next-ranked
-            # viable program for the remaining goal instead of dying.
             if capability_id in failed_steps or len(fallbacks) >= SOLVE_MAX_FALLBACKS:
                 raise
             failed_steps.add(capability_id)
             invocable = scoped_invocable_capabilities(root)
-            pool = {
-                cid: candidate
-                for cid, candidate in healthy_subset(invocable).items()
-                if cid not in failed_steps
-            }
-            replanned, replanned_evidence = evidence_ranked_plan(
-                pool, set(state), [key for key in goal_keys if key not in state]
-            )
+            replanned, replanned_evidence = evidence_ranked_plan(state)
             if replanned is None:
                 raise
             fallbacks.append(

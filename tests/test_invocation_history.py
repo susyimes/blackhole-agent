@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from itertools import permutations
 from pathlib import Path
 
 from blackhole_agent.capability_service import (
@@ -130,6 +131,36 @@ def test_plan_goal_programs_enumerates_all_minimal_routes(tmp_path: Path) -> Non
     assert plan_goal_programs(invocable, {"raw_text"}, ["goal_text"], max_candidates=1) == [[slow]]
     assert plan_goal_programs(invocable, {"goal_text"}, ["goal_text"]) == []
     assert plan_goal_programs(invocable, set(), ["goal_text"]) is None
+
+
+def test_ranked_shortest_routes_match_exhaustive_forward_execution() -> None:
+    contracts = {
+        "decode": ({"raw"}, {"value"}), "parse": ({"raw"}, {"value"}),
+        "print": ({"value"}, {"label"}), "save": ({"value"}, {"saved"}),
+        "validate": ({"value"}, {"checked"}), "publish": ({"checked"}, {"label", "saved"}),
+        "reload": ({"saved"}, {"value"}),
+    }
+    pool = {name: {"requires": inputs, "provides": outputs} for name, (inputs, outputs) in contracts.items()}
+    stats = {"decode": {"failures": 1}, "print": {"mean_duration_ms": 8}, "save": {"mean_duration_ms": 2}}
+    for goal in ({"label"}, {"label", "saved"}, {"saved", "checked"}, {"unreachable"}):
+        routes = []
+        for depth in range(1, 5):
+            for program in permutations(contracts, depth):
+                keys = {"raw"}
+                for tool in program:
+                    inputs, outputs = contracts[tool]
+                    if not inputs <= keys:
+                        break
+                    keys.update(outputs)
+                else:
+                    if goal <= keys:
+                        routes.append(program)
+            if routes:
+                break
+        ordered = rank_programs(routes, stats)
+        for limit in (1, 3, 8):
+            actual = plan_goal_programs(pool, {"raw"}, sorted(goal), max_steps=4, max_candidates=limit, stats=stats)
+            assert actual == (ordered[:limit] or None)
 
 
 def test_solve_prefers_evidence_and_records_execution(tmp_path: Path) -> None:
