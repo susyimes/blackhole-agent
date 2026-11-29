@@ -20,7 +20,7 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
 from blackhole_agent.process_capture import run_captured_process
 from blackhole_agent.revision_checkout import RevisionCheckout
@@ -51,9 +51,9 @@ def outcome_probe_command(implementation: Path, script: Path) -> list[str]:
     return [sys.executable, "-I", "-B", "-X", "utf8", "-c", _PROBE_BOOTSTRAP, str(implementation), str(script)]
 
 
-def _read_probe_output(stream: BinaryIO) -> str:
-    text = stream.read().decode("utf-8", errors="replace")
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+def _diagnostic_tail(text: str | None) -> str:
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    return normalized[-4000:].encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 def _sync_probe_environment(project: Path, scratch: Path, env: dict[str, str], timeout: float) -> Path:
@@ -65,7 +65,7 @@ def _sync_probe_environment(project: Path, scratch: Path, env: dict[str, str], t
     python = venv_python(scratch)
     env["UV_PROJECT_ENVIRONMENT"] = env["VIRTUAL_ENV"] = str(scratch / ".venv")
     setup = run_captured_process(["uv", "sync", "--locked", "--no-install-project"], cwd=project,
-                                 env=env, timeout=timeout, read_output=_read_probe_output)
+                                 env=env, timeout=timeout)
     if setup.returncode or not python.is_file():
         detail = (setup.stderr or setup.stdout).strip()[-1800:]
         raise RuntimeError(f"locked probe setup failed: {detail or 'Python was not installed'}")
@@ -97,15 +97,18 @@ def execute_outcome_probe(
             if timeout <= 0:
                 raise subprocess.TimeoutExpired(command, timeout)
         completed = run_captured_process(
-            command, cwd=cwd or script.parent, env=env, timeout=timeout, read_output=_read_probe_output,
+            command, cwd=cwd or script.parent, env=env, timeout=timeout, stdout_errors="surrogateescape",
         )
     return {"exit_code": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
 
 
 def probe_verdict(stdout: str) -> dict[str, Any] | None:
+    # Frame on physical lines so literal Unicode separators inside JSON survive.
+    line = stdout.rstrip(" \t\r\n").replace("\r", "\n").rpartition("\n")[2]
     try:
-        payload = json.loads(stdout.rstrip().splitlines()[-1])
-    except (IndexError, ValueError):
+        line.encode("utf-8")  # Refuse undecodable bytes carried by surrogateescape.
+        payload = json.loads(line)
+    except ValueError:
         return None
     if isinstance(payload, dict) and type(payload.get("passed")) is bool and payload.get("observed"):
         return payload
@@ -122,18 +125,19 @@ def observe_outcome_probe(
     except subprocess.TimeoutExpired as exc:
         return {
             "status": "timed_out", "exit_code": None, "timed_out": True, "error": f"probe exceeded {timeout}s",
-            "stdout_tail": (exc.stdout or "")[-4000:], "stderr_tail": (exc.stderr or "")[-4000:],
+            "stdout_tail": _diagnostic_tail(exc.stdout), "stderr_tail": _diagnostic_tail(exc.stderr),
         }
     except (OSError, RuntimeError) as exc:
         return {"status": "invalid", "exit_code": None, "error": f"{type(exc).__name__}: {exc}",
                 "stdout_tail": "", "stderr_tail": ""}
     evidence = {
-        "exit_code": run["exit_code"], "stdout_tail": run["stdout"][-4000:], "stderr_tail": run["stderr"][-4000:],
+        "exit_code": run["exit_code"],
+        "stdout_tail": _diagnostic_tail(run["stdout"]), "stderr_tail": _diagnostic_tail(run["stderr"]),
     }
     if run["exit_code"]:
         evidence.update(status="crashed", error=f"probe crashed with exit {run['exit_code']}")
     elif (outcome := probe_verdict(run["stdout"])) is None:
-        evidence.update(status="invalid", error="probe needs boolean passed and nonempty observed")
+        evidence.update(status="invalid", error="probe needs UTF-8 JSON with boolean passed and nonempty observed")
     else:
         evidence.update(status="met" if outcome["passed"] else "unmet", outcome=outcome)
     return evidence
