@@ -1,425 +1,199 @@
-"""Acceptance probe: terminal goal sessions deliver HMAC-signed callbacks.
-
-Durable sessions currently publish status only to connected SSE clients.
-An operator who creates a session and disconnects never receives the
-terminal result. This probe starts the live HTTP invocation plane and
-requires:
-
-1. POST /sessions with notify_url and notify_secret registers a callback
-   and the session still solves with the declared reverse output.
-2. An independent loopback listener receives a POST whose
-   X-Hub-Signature-256 verifies with the shared secret and whose JSON
-   body names the session_id, status solved, session_digest, and
-   declared output.
-3. A listener that answers 503 once then 200 receives a retry and the
-   session record shows delivered.
-4. A wrong-secret signature does not verify.
-5. A session without notify_url does not POST to the listener.
-6. A non-loopback notify_url is refused before any tool runs.
-7. A follow-up REST POST /invoke of the text-reverser still returns the
-   declared reverse output.
-
-On the pre-mission plane POST /sessions ignores notify_url, so no
-outbound callback is delivered and the probe reports passed=false.
-Both outcomes exit 0 with JSON ``passed`` and nonempty ``observed``.
-"""
-
-from __future__ import annotations
+"""Observe signed goal-session callbacks, retry, opt-out and follow-up tool invocation over HTTP."""
 
 import hmac
 import json
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib import request as urlrequest
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
-PROBE_TEXT = "session-notify-1d23b20b"
-EXPECTED = PROBE_TEXT[::-1]
 SECRET = "session-notify-secret"
-SIGNATURE_HEADER = "X-Hub-Signature-256"
-
-_FAST_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
+PROBE_TEXT = "session-notify-1d23b20b"
+EXPECTED = {"reversed_text": PROBE_TEXT[::-1]}
+CAPABILITY = "capability.absorbed-text-reverser"
 
 
-def _ledger_entry(capability_id: str, name: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": name,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
+def write_tool(root):
+    folder = root / "capabilities" / "absorbed" / "text-reverser"
+    folder.mkdir(parents=True)
+    (folder / "tool.py").write_text(
+        "import json, sys\nprint(json.dumps({'reversed_text': json.load(sys.stdin)['raw_text'][::-1]}))\n",
+        encoding="utf-8",
+    )
+    manifest = {
+        "schema_version": 1, "slug": folder.name, "name": "probe text reverser", "command": ["python", "tool.py"],
+        "requires": ["raw_text"], "provides": ["reversed_text"],
+        "cases": [{"input": {"raw_text": s}, "expect": {"reversed_text": s[::-1]}} for s in ("ab", "cd")],
     }
+    (folder / "absorption.json").write_text(json.dumps(manifest), encoding="utf-8")
+    entry = {
+        "id": CAPABILITY, "name": manifest["name"], "kind": "python",
+        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps", "proof_command": 'uv run python -c "pass"',
+        "dependencies": [], "behavior_paths": [], "capability_delta": "", "tags": [],
+        "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        "last_proved_at": "2026-01-01T00:00:00Z", "last_proof_exit_code": 0,
+    }
+    (root / "capabilities" / "ledger.json").write_text(json.dumps({
+        "schema_version": 1, "updated_at": "", "capabilities": {CAPABILITY: entry},
+    }), encoding="utf-8")
 
 
-def _write_tool(root: Path) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / "text-reverser"
-    tool_dir.mkdir(parents=True)
-    (tool_dir / "tool.py").write_text(_FAST_TOOL, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "text-reverser",
-                "name": "probe text reverser",
-                "command": ["python", "tool.py"],
-                "requires": ["raw_text"],
-                "provides": ["reversed_text"],
-                "cases": [
-                    {"input": {"raw_text": "ab"}, "expect": {"reversed_text": "ba"}},
-                    {"input": {"raw_text": "cd"}, "expect": {"reversed_text": "dc"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    cid = "capability.absorbed-text-reverser"
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "updated_at": "",
-                "capabilities": {cid: _ledger_entry(cid, "probe text reverser")},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def _request(
-    method: str,
-    url: str,
-    payload: dict | None = None,
-    *,
-    timeout: int = 30,
-) -> tuple[int, object]:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urlrequest.Request(url, data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    try:
-        with urlrequest.urlopen(req, timeout=timeout) as response:
-            raw = response.read().decode("utf-8")
-            try:
-                parsed: object = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = raw
-            return response.status, parsed
-    except HTTPError as exc:
-        try:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
-        except Exception:
-            return exc.code, None
-    except (URLError, TimeoutError, OSError) as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}
-
-
-def _verify(secret: str, body: bytes, header: str) -> bool:
-    digest = hmac.new(secret.encode("utf-8"), body, "sha256").hexdigest()
-    expected = f"sha256={digest}"
-    try:
-        return bool(header) and hmac.compare_digest(expected, header)
-    except (TypeError, ValueError):
-        return False
-
-
-def _start_listener(*, fail_first: bool = False):
-    box: dict = {"lock": threading.Lock(), "items": [], "fail_first": fail_first}
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A003
-            return
-
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length else b""
-            item = {
-                "path": self.path,
-                "raw": raw,
-                "sig": self.headers.get(SIGNATURE_HEADER) or "",
-            }
-            with box["lock"]:
-                box["items"].append(item)
-                count = len(box["items"])
-            if box["fail_first"] and count == 1:
-                self.send_response(503)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            body = b'{"ok":true}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    port = int(server.server_address[1])
-    url = f"http://127.0.0.1:{port}/hooks/session"
-    return server, thread, url, box
-
-
-def _stop_listener(server: ThreadingHTTPServer, thread: threading.Thread) -> None:
-    try:
-        server.shutdown()
-    except OSError:
-        pass
-    try:
-        server.server_close()
-    except OSError:
-        pass
-    thread.join(timeout=5)
-
-
-def _wait_items(box: dict, count: int, timeout: float = 8.0) -> list[dict]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with box["lock"]:
-            if len(box["items"]) >= count:
-                return list(box["items"])
-        time.sleep(0.02)
-    with box["lock"]:
-        return list(box["items"])
-
-
-def _wait_session(base: str, session_id: str, wanted: set[str], timeout: float = 20.0) -> dict:
-    deadline = time.monotonic() + timeout
-    last: dict = {}
-    while time.monotonic() < deadline:
-        status, body = _request("GET", f"{base}/sessions/{session_id}")
-        if status == 200 and isinstance(body, dict):
-            session = body.get("session") if isinstance(body.get("session"), dict) else {}
-            last = session
-            if session.get("status") in wanted:
-                return session
-        time.sleep(0.05)
-    return last
-
-
-def main() -> dict[str, object]:
-    observed: dict[str, object] = {"family": "session-outcome-webhooks"}
-    try:
-        from blackhole_agent.capability_service import build_server
-    except Exception as error:
-        observed["error"] = f"{type(error).__name__}: {error}"
-        return {"passed": False, "observed": observed}
-
-    listeners: list[tuple[ThreadingHTTPServer, threading.Thread]] = []
-    with tempfile.TemporaryDirectory(prefix="session-notify-probe-") as directory:
-        root = Path(directory) / "repo"
-        _write_tool(root)
-        server = build_server(root, host="127.0.0.1", port=0)
+@contextmanager
+def serving(server):
+    with server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        base = f"http://127.0.0.1:{int(server.server_address[1])}"
         try:
-            happy, happy_thread, happy_url, happy_box = _start_listener()
-            listeners.append((happy, happy_thread))
-            create_status, created = _request(
-                "POST",
-                f"{base}/sessions",
-                {
-                    "initial_state": {"raw_text": PROBE_TEXT},
-                    "goal": ["reversed_text"],
-                    "notify_url": happy_url,
-                    "notify_secret": SECRET,
-                },
-            )
-            session = created.get("session") if isinstance(created, dict) else None
-            session_id = str((session or {}).get("session_id") or "")
-            observed["create_status"] = create_status
-            observed["secret_leaked"] = bool(session and "notify_secret" in session)
-            observed["secret_present"] = bool(session and session.get("notify_secret_present"))
-            final = _wait_session(base, session_id, {"solved"}) if session_id else {}
-            observed["solved_status"] = final.get("status")
-            observed["solved_outcome"] = final.get("outcome")
-            items = _wait_items(happy_box, 1)
-            observed["delivery_count"] = len(items)
-            payload = {}
-            signature_ok = False
-            wrong_secret_rejected = False
-            if items:
-                try:
-                    payload = json.loads(items[0]["raw"].decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError, KeyError):
-                    payload = {}
-                signature_ok = _verify(SECRET, items[0]["raw"], items[0]["sig"])
-                wrong_secret_rejected = not _verify(
-                    "wrong-secret-value", items[0]["raw"], items[0]["sig"]
-                )
-            observed["payload"] = {
-                "event": payload.get("event"),
-                "session_id": payload.get("session_id"),
-                "status": payload.get("status"),
-                "outcome": payload.get("outcome"),
-                "digest_match": payload.get("session_digest") == final.get("session_digest"),
-            }
-            observed["signature_ok"] = signature_ok
-            observed["wrong_secret_rejected"] = wrong_secret_rejected
-            delivered_flag = False
-            if session_id:
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    refreshed = _wait_session(base, session_id, {"solved"}, timeout=0.5)
-                    if (refreshed.get("notify") or {}).get("delivered"):
-                        delivered_flag = True
-                        break
-            observed["delivered_flag"] = delivered_flag
-            happy_ok = (
-                create_status == 200
-                and bool(session_id)
-                and not (session and "notify_secret" in session)
-                and bool(session and session.get("notify_secret_present"))
-                and final.get("status") == "solved"
-                and final.get("outcome") == {"reversed_text": EXPECTED}
-                and len(items) >= 1
-                and payload.get("event") == "session.terminal"
-                and payload.get("session_id") == session_id
-                and payload.get("status") == "solved"
-                and payload.get("outcome") == {"reversed_text": EXPECTED}
-                and payload.get("session_digest") == final.get("session_digest")
-                and signature_ok
-                and wrong_secret_rejected
-                and delivered_flag
-            )
-
-            retry, retry_thread, retry_url, retry_box = _start_listener(fail_first=True)
-            listeners.append((retry, retry_thread))
-            retry_status, retry_created = _request(
-                "POST",
-                f"{base}/sessions",
-                {
-                    "initial_state": {"raw_text": PROBE_TEXT},
-                    "goal": ["reversed_text"],
-                    "notify_url": retry_url,
-                    "notify_secret": SECRET,
-                },
-            )
-            retry_session = retry_created.get("session") if isinstance(retry_created, dict) else None
-            retry_id = str((retry_session or {}).get("session_id") or "")
-            _wait_session(base, retry_id, {"solved"}) if retry_id else {}
-            retry_items = _wait_items(retry_box, 2)
-            retry_delivered = False
-            if retry_id:
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    refreshed = _wait_session(base, retry_id, {"solved"}, timeout=0.5)
-                    if (refreshed.get("notify") or {}).get("delivered"):
-                        retry_delivered = True
-                        break
-            observed["retry_status"] = retry_status
-            observed["retry_delivery_count"] = len(retry_items)
-            observed["retry_delivered"] = retry_delivered
-            retry_ok = (
-                retry_status == 200
-                and len(retry_items) >= 2
-                and retry_delivered
-            )
-
-            quiet, quiet_thread, quiet_url, quiet_box = _start_listener()
-            listeners.append((quiet, quiet_thread))
-            quiet_status, quiet_created = _request(
-                "POST",
-                f"{base}/sessions",
-                {"initial_state": {"raw_text": PROBE_TEXT}, "goal": ["reversed_text"]},
-            )
-            quiet_session = quiet_created.get("session") if isinstance(quiet_created, dict) else None
-            quiet_id = str((quiet_session or {}).get("session_id") or "")
-            quiet_final = _wait_session(base, quiet_id, {"solved"}) if quiet_id else {}
-            time.sleep(0.4)
-            with quiet_box["lock"]:
-                quiet_count = len(quiet_box["items"])
-            observed["quiet_status"] = quiet_status
-            observed["quiet_solved"] = quiet_final.get("status")
-            observed["quiet_deliveries"] = quiet_count
-            quiet_ok = (
-                quiet_status == 200
-                and quiet_final.get("status") == "solved"
-                and quiet_final.get("outcome") == {"reversed_text": EXPECTED}
-                and quiet_count == 0
-                and not (quiet_session or {}).get("notify_url")
-            )
-
-            refuse_status, refuse_body = _request(
-                "POST",
-                f"{base}/sessions",
-                {
-                    "initial_state": {"raw_text": PROBE_TEXT},
-                    "goal": ["reversed_text"],
-                    "notify_url": "http://8.8.8.8/hooks/session",
-                    "notify_secret": SECRET,
-                },
-            )
-            listed_status, listed = _request("GET", f"{base}/sessions")
-            listed_count = listed.get("count") if isinstance(listed, dict) else None
-            observed["refuse_status"] = refuse_status
-            observed["refuse_error"] = (
-                refuse_body.get("error") if isinstance(refuse_body, dict) else refuse_body
-            )
-            observed["listed_count_after_refuse"] = listed_count
-            refuse_ok = refuse_status == 422 and listed_status == 200 and listed_count == 3
-
-            follow_status, follow = _request(
-                "POST",
-                f"{base}/invoke",
-                {
-                    "capability_id": "capability.absorbed-text-reverser",
-                    "input": {"raw_text": PROBE_TEXT},
-                },
-            )
-            output = follow.get("output") if isinstance(follow, dict) else None
-            observed["follow_status"] = follow_status
-            observed["follow_output"] = output
-            follow_ok = (
-                follow_status == 200
-                and isinstance(output, dict)
-                and output.get("reversed_text") == EXPECTED
-            )
-
-            checks = {
-                "signed_terminal_callback": happy_ok,
-                "retry_after_503": retry_ok,
-                "no_notify_stays_silent": quiet_ok,
-                "non_loopback_refused": refuse_ok,
-                "follow_up_invoke_ok": follow_ok,
-            }
-            observed["checks"] = checks
-            return {"passed": bool(all(checks.values())), "observed": observed}
+            yield f"http://127.0.0.1:{server.server_port}"
         finally:
-            for listener, listener_thread in listeners:
-                _stop_listener(listener, listener_thread)
             server.shutdown()
-            server.server_close()
             thread.join(timeout=10)
+
+
+def request(method, url, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = Request(url, data, {"Content-Type": "application/json"}, method=method)
+    try:
+        response = urlopen(req, timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        return response.status, json.load(response)
+
+
+def create(base, url=None, *, text=PROBE_TEXT, secret=SECRET):
+    payload = {"initial_state": {"raw_text": text}, "goal": ["reversed_text"]}
+    if url:
+        payload.update(notify_url=url, notify_secret=secret)
+    return request("POST", base + "/sessions", payload)
+
+
+def wait_session(base, session_id, *, delivered=False, timeout=10):
+    deadline = time.monotonic() + timeout
+    while True:
+        status, body = request("GET", f"{base}/sessions/{session_id}")
+        if status != 200:
+            return {}
+        record = body["session"]
+        if record["status"] == "solved" and (not delivered or record.get("notify", {}).get("delivered")):
+            return record
+        if time.monotonic() >= deadline:
+            return record
+        time.sleep(0.04)
+
+
+@contextmanager
+def receiver(*, fail_first=False, acknowledge=None):
+    arrivals, changed = [], threading.Condition()
+
+    def items(count=0, timeout=5):
+        with changed:
+            changed.wait_for(lambda: len(arrivals) >= count, timeout=timeout)
+            return list(arrivals)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            with changed:
+                arrivals.append((raw, self.headers.get("X-Hub-Signature-256", "")))
+                status = 503 if fail_first and len(arrivals) == 1 else 200
+                changed.notify_all()
+            if acknowledge is not None:
+                acknowledge.wait(timeout=5)
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), Handler)) as base:
+        try:
+            yield base + "/hooks/session", items
+        finally:
+            if acknowledge is not None:
+                acknowledge.set()
+
+
+def verifies(secret, body, signature):
+    expected = "sha256=" + hmac.digest(secret.encode(), body, "sha256").hex()
+    return hmac.compare_digest(expected, signature)
+
+
+def main():
+    from blackhole_agent.capability_service import build_server
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        write_tool(root)
+        with serving(build_server(root, port=0)) as base:
+            with receiver() as (url, items):
+                status, body = create(base, url)
+                created = body.get("session", {})
+                sid = created.get("session_id")
+                final = wait_session(base, sid, delivered=True)
+                received = items()
+                raw, signature = received[0] if received else (b"{}", "")
+                payload = json.loads(raw)
+                signature_ok = verifies(SECRET, raw, signature)
+                wrong_rejected = bool(received) and not verifies("wrong-secret-value", raw, signature)
+                delivered = bool(final.get("notify", {}).get("delivered"))
+                digest_match = bool(final.get("session_digest")) and payload.get("session_digest") == final["session_digest"]
+                outcome = {key: payload.get(key) for key in ("event", "session_id", "status", "outcome")}
+                happy = (
+                    status == 200 and bool(sid) and "notify_secret" not in created and created.get("notify_secret_present")
+                    and final.get("status") == "solved" and final.get("outcome") == EXPECTED
+                    and outcome == {"event": "session.terminal", "session_id": sid, "status": "solved", "outcome": EXPECTED}
+                    and digest_match and signature_ok and wrong_rejected and delivered
+                )
+
+            with receiver(fail_first=True) as (url, items):
+                retry_status, body = create(base, url)
+                retry = wait_session(base, body.get("session", {}).get("session_id"), delivered=True)
+                retry_count = len(items())
+                retry_delivered = bool(retry.get("notify", {}).get("delivered"))
+
+            with receiver() as (_, items):
+                quiet_status, body = create(base)
+                quiet_session = body.get("session", {})
+                quiet = wait_session(base, quiet_session.get("session_id"))
+                quiet_count = len(items(1, timeout=0.4))
+
+            refused, error = create(base, "http://8.8.8.8/hooks/session")
+            listed_status, listed = request("GET", base + "/sessions")
+            follow_status, follow = request("POST", base + "/invoke", {
+                "capability_id": CAPABILITY, "input": {"raw_text": PROBE_TEXT},
+            })
+    checks = {
+        "signed_terminal_callback": bool(happy),
+        "retry_after_503": retry_status == 200 and retry_count >= 2 and retry_delivered,
+        "no_notify_stays_silent": (
+            quiet_status == 200 and quiet.get("status") == "solved" and quiet.get("outcome") == EXPECTED
+            and not quiet_session.get("notify_url") and quiet_count == 0
+        ),
+        "non_loopback_refused": refused == 422 and listed_status == 200 and listed.get("count") == 3,
+        "follow_up_invoke_ok": follow_status == 200 and follow.get("output") == EXPECTED,
+    }
+    return {"passed": all(checks.values()), "observed": {
+        "family": "session-outcome-webhooks", "checks": checks, "create_status": status,
+        "secret_leaked": "notify_secret" in created, "secret_present": bool(created.get("notify_secret_present")),
+        "solved_status": final.get("status"), "solved_outcome": final.get("outcome"), "delivery_count": len(received),
+        "payload": {**outcome, "digest_match": digest_match},
+        "signature_ok": signature_ok, "wrong_secret_rejected": wrong_rejected, "delivered_flag": delivered,
+        "retry_status": retry_status, "retry_delivery_count": retry_count, "retry_delivered": retry_delivered,
+        "quiet_status": quiet_status, "quiet_solved": quiet.get("status"), "quiet_deliveries": quiet_count,
+        "refuse_status": refused, "refuse_error": error.get("error"), "listed_count_after_refuse": listed.get("count"),
+        "follow_status": follow_status, "follow_output": follow.get("output"),
+    }}
 
 
 if __name__ == "__main__":
     try:
         verdict = main()
-    except Exception as error:  # never crash the sweep: unmet, not crashed
-        verdict = {
-            "passed": False,
-            "observed": {
-                "family": "session-outcome-webhooks",
-                "fatal": f"{type(error).__name__}: {error}",
-            },
-        }
+    except Exception as error:
+        verdict = {"passed": False, "observed": {"family": "session-outcome-webhooks", "fatal": str(error)}}
     print(json.dumps(verdict))
-    raise SystemExit(0)

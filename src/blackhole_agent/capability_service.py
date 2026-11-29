@@ -74,11 +74,11 @@ module turns the ledger into a service:
   When the session reaches a terminal status the plane POSTs a
   GitHub-style HMAC-signed JSON body (``X-Hub-Signature-256``) to that
   URL so a disconnected operator still receives the outcome. Only
-  loopback http(s) URLs are accepted; redirects are not followed; 5xx
-  and transport failures retry a bounded number of times. The secret
-  is stored on the session record and redacted from every HTTP
-  response. A session without ``notify_url`` does not POST. REST
-  ``POST /invoke`` is unchanged.
+  loopback http(s) URLs are accepted. A 429, 5xx or transport failure
+  can retry up to three times. The session saves the receiver's
+  Retry-After deadline and the attempt count across service restarts.
+  A sender that exits during a POST leaves its attempt marked ``response_unconfirmed``.
+  HTTP responses redact the secret. The callback sender disables redirects.
 - Dropped HTTP clients do not leak tool processes: ``POST /invoke`` and
   ``POST /solve`` watch the request socket while the owned command tree
   runs. A hang-up, reset, or aborted curl sets the same cancel event
@@ -2461,7 +2461,6 @@ def build_server(
     )
 
     sessions = SessionManager(service_root)
-    sessions.recover()
     receipts = InvocationReceipts(service_root)
     hooks = webhook_config if webhook_config is not None else DISABLED_WEBHOOKS
     webhook_plane = WebhookPlane(service_root, hooks, invoke=invoke_capability)
@@ -3392,14 +3391,21 @@ def build_server(
     def _close_with_watcher() -> None:
         catalog_watcher.stop()
         schedule_plane.stop()
+        sessions.outbox.close()
         configure_mcp_plugin_plane(None)
         configure_forage_root(None)
         original_close()
 
     server.server_close = _close_with_watcher  # type: ignore[method-assign]
     # A failed bind must not leave an owner running without an HTTP server.
-    catalog_watcher.start()
-    schedule_plane.start()
+    try:
+        sessions.recover()
+        sessions.outbox.wake(watch=True)
+        catalog_watcher.start()
+        schedule_plane.start()
+    except BaseException:
+        server.server_close()
+        raise
     return server
 
 

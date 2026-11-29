@@ -38,13 +38,15 @@ from blackhole_agent.durable_state import durable_read_path, durable_write_path
 from blackhole_agent.file_guard import file_guard, try_file_guard
 from blackhole_agent.process_capture import ProcessCancelled
 from blackhole_agent.session_notify import (
+    MAX_NOTIFY_ATTEMPTS,
     RETRY_DELAYS_SECONDS,
     NotifyTargetError,
-    deliver_session_notify,
     normalize_notify_spec,
+    post_session_notify,
     public_session_record,
     should_retry_notify,
 )
+from blackhole_agent.session_outbox import CallbackOutbox
 
 SESSION_SCHEMA_VERSION = 1
 SESSIONS_DIR_NAME = "capability-service-sessions"
@@ -53,6 +55,19 @@ MAX_ELICITED_KEYS = 4
 MAX_PLANNER_EXPANSIONS = 20000
 
 TERMINAL_STATUSES = frozenset({"solved", "unsolvable", "cancelled", "failed"})
+
+
+def _notify_at(record: Mapping[str, Any]) -> float | None:
+    """Legacy receipts also contain enough information to recognize a final response or exhausted budget."""
+    if record["status"] not in TERMINAL_STATUSES or not record.get("notify_url") or not record.get("notify_secret"):
+        return None
+    receipt = record.get("notify") or {}
+    if receipt.get("delivered") or int(receipt.get("attempts") or 0) >= MAX_NOTIFY_ATTEMPTS:
+        return None
+    status = receipt.get("last_status")
+    if status is not None and not should_retry_notify(status, receipt.get("last_error") or ""):
+        return None
+    return receipt.get("next_attempt_at") or 0.0
 
 
 def sessions_dir(root: Path) -> Path:
@@ -227,6 +242,7 @@ class SessionManager:
         self.root = Path(root).resolve()
         self._listeners_lock = threading.Lock()
         self._event_listeners: dict[str, list[queue.Queue]] = {}
+        self.outbox = CallbackOutbox(durable_write_path(sessions_dir(self.root)), self._deliver_notify)
 
     # -- persistence ------------------------------------------------------
 
@@ -246,6 +262,11 @@ class SessionManager:
     def _persist(self, record: dict[str, Any], *, notify: bool = True) -> dict[str, Any]:
         record["updated_at"] = utc_now_iso()
         record["session_digest"] = _compute_session_digest(record)
+        pending = notify and _notify_at(record) is not None
+        if pending:
+            # The caller holds the record lock. A surviving sender can discover this checkpoint even
+            # if the process exits immediately after replacing the JSON.
+            self.outbox.mark(record["session_id"])
         atomic_write_json(_session_path(self.root, record["session_id"]), record)
         with self._listeners_lock:
             listeners = tuple(self._event_listeners.get(record["session_id"], ()))
@@ -256,8 +277,8 @@ class SessionManager:
                     listener.put_nowait(event)
                 except queue.Full:
                     pass  # A durable reader already has a wakeup pending.
-        if notify:
-            self._maybe_notify(record)
+        if pending:
+            self.outbox.wake()
         return record
 
     def subscribe_events(self, session_id: str, *, coalesce: bool = False) -> queue.Queue:
@@ -362,8 +383,13 @@ class SessionManager:
     def recover(self) -> list[str]:
         """Reconcile abandoned workers and retry pending terminal notifications."""
         recovered: list[str] = []
+        pending = False
         for record in self._records(recovered):
-            self._maybe_notify(record)
+            if _notify_at(record) is not None:
+                self.outbox.mark(record["session_id"])
+                pending = True
+        if pending:
+            self.outbox.wake()
         return recovered
 
     # -- API --------------------------------------------------------------
@@ -497,56 +523,39 @@ class SessionManager:
 
     # -- outbound notify --------------------------------------------------
 
-    def _maybe_notify(self, record: Mapping[str, Any]) -> None:
-        if (
-            record["status"] not in TERMINAL_STATUSES or not record.get("notify_url")
-            or not record.get("notify_secret") or (record.get("notify") or {}).get("delivered")
-        ):
-            return
-        session_id = record["session_id"]
+    def _deliver_notify(self, session_id: str) -> None:
+        """Make one due attempt while the outbox holds the cross-process delivery lease."""
         path = durable_write_path(_session_path(self.root, session_id))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lease = try_file_guard(path.with_suffix(".delivery"))
-        if lease is not None:
+        with file_guard(path):
             try:
-                threading.Thread(
-                    target=self._deliver_notify, args=(session_id, lease), daemon=True, name=f"session-notify-{session_id}"
-                ).start()
-            except BaseException:
-                lease.close()
+                record = self._load(session_id)
+            except InvocationError as error:
+                if error.status == 404:
+                    self.outbox.reschedule(session_id, None)
+                    return  # The creator exited between marking the intent and saving its first record.
                 raise
-
-    def _deliver_notify(self, session_id: str, lease: ExitStack) -> None:
-        try:
-            for delay in (0.0, *RETRY_DELAYS_SECONDS):
-                if delay:
-                    time.sleep(delay)
-                record = self._current(session_id)
-                if str(record.get("status") or "") not in TERMINAL_STATUSES:
-                    return
-                if (record.get("notify") or {}).get("delivered"):
-                    return
-                url = str(record.get("notify_url") or "")
-                secret = str(record.get("notify_secret") or "")
-                if not url or not secret:
-                    return
-                status, error = deliver_session_notify(url, secret, record)
-                with self._edit(session_id) as current:
-                    notify = dict(current.get("notify") or {})
-                    notify["attempts"] = int(notify.get("attempts") or 0) + 1
-                    notify["last_status"] = status
-                    notify["last_error"] = error or None
-                    if 200 <= status < 300:
-                        notify["delivered"] = True
-                        notify["delivered_at"] = utc_now_iso()
-                    current["notify"] = notify
-                    self._persist(current, notify=False)
-                if not should_retry_notify(status, error):
-                    return
-        except Exception:
-            return
-        finally:
-            lease.close()
+            due = _notify_at(record)
+            if due is None or due > time.time():
+                self.outbox.reschedule(session_id, due)
+                return
+            # A process can exit while the receiver is handling the POST. Charge the attempt
+            # before sending it, so even an unacknowledged delivery consumes its retry budget.
+            receipt = record.setdefault("notify", {})
+            attempts = int(receipt.get("attempts") or 0) + 1
+            receipt.update(attempts=attempts, last_status=None, last_error="response_unconfirmed", next_attempt_at=None)
+            if attempts < MAX_NOTIFY_ATTEMPTS:
+                receipt["next_attempt_at"] = time.time() + RETRY_DELAYS_SECONDS[attempts - 1]
+            self._persist(record, notify=False)
+        status, error, retry_at = post_session_notify(record["notify_url"], record["notify_secret"], record)
+        with self._edit(session_id) as current:
+            receipt = current["notify"]
+            receipt.update(last_status=status, last_error=error or None, next_attempt_at=None)
+            if 200 <= status < 300:
+                receipt.update(delivered=True, delivered_at=utc_now_iso())
+            elif _notify_at(current) is not None:
+                receipt["next_attempt_at"] = max(time.time() + RETRY_DELAYS_SECONDS[attempts - 1], retry_at or 0.0)
+            self._persist(current, notify=False)
+            self.outbox.reschedule(session_id, receipt["next_attempt_at"])
 
     # -- execution --------------------------------------------------------
 

@@ -79,7 +79,7 @@ def evaluate_http_preconditions(
         if not condition:
             return _finish(412, applied="if-match", condition=False)
     elif unmodified is not None and modified is not None:
-        stamp = _one_date(unmodified)
+        stamp = parse_http_date(unmodified)
         if stamp is not None and _seconds(modified) > _seconds(stamp):
             return _finish(412, applied="if-unmodified-since", condition=False)
 
@@ -89,7 +89,7 @@ def evaluate_http_preconditions(
             status = 304 if method in {"GET", "HEAD"} else 412
             return _finish(status, applied="if-none-match", condition=False)
     elif method in {"GET", "HEAD"} and modified_since is not None and modified is not None:
-        stamp = _one_date(modified_since)
+        stamp = parse_http_date(modified_since)
         if stamp is not None and _seconds(modified) <= _seconds(stamp):
             return _finish(304, applied="if-modified-since", condition=False)
 
@@ -236,7 +236,7 @@ def _range_matches(
     text = value.strip(_OWS)
     if text.startswith('"') or text.startswith('W/"'):
         return _strong(_one_tag(text), selected)
-    stamp = _one_date(text)
+    stamp = parse_http_date(text)
     if stamp is None or modified is None or changed_twice:
         return False
     return _seconds(stamp) == _seconds(modified)
@@ -308,7 +308,8 @@ def _weak(left: tuple[bool, str] | None, right: tuple[bool, str] | None) -> bool
     return left is not None and right is not None and left[1] == right[1]
 
 
-def _one_date(value: str) -> datetime | None:
+def parse_http_date(value: str) -> datetime | None:
+    """Read one HTTP date as UTC at whole-second precision."""
     text = value.strip(_OWS)
     if not text or text.count(",") > 1 or len(_TIME.findall(text)) != 1:
         return None
@@ -316,13 +317,13 @@ def _one_date(value: str) -> datetime | None:
         return None
     try:
         parsed = parsedate_to_datetime(text)
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).replace(microsecond=0)
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
-    if parsed is None:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).replace(microsecond=0)
 
 
 def _modified(value: datetime | str | None) -> datetime | None:
@@ -333,7 +334,7 @@ def _modified(value: datetime | str | None) -> datetime | None:
             value = value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc).replace(microsecond=0)
     if isinstance(value, str):
-        return _one_date(value)
+        return parse_http_date(value)
     raise TypeError("last modified must be a datetime or HTTP-date")
 
 

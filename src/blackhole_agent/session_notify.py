@@ -1,17 +1,4 @@
-"""HMAC-signed outbound callbacks for terminal goal-session outcomes.
-
-Durable sessions persist status on disk and stream it to connected SSE
-clients, but an operator who creates a session and disconnects has no
-delivery path: the terminal result sits on disk until someone polls.
-This module posts a GitHub-style HMAC-signed JSON payload to an operator
-callback URL when a session reaches a terminal status.
-
-Fail-closed targeting: only loopback http(s) URLs are accepted so a
-stolen bearer token cannot turn ``POST /sessions`` into an SSRF trampoline.
-Redirects are not followed. The shared secret never appears in API
-responses. Deliveries are at-least-once with bounded retries on 5xx and
-transport failures.
-"""
+"""Send signed terminal outcomes to loopback receivers and read their retry deadlines."""
 
 from __future__ import annotations
 
@@ -22,8 +9,11 @@ import json
 import socket
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 from urllib.parse import urlparse
+
+from blackhole_agent.http_preconditions import parse_http_date
 
 SIGNATURE_HEADER = "X-Hub-Signature-256"
 NOTIFY_EVENT = "session.terminal"
@@ -32,6 +22,7 @@ MIN_SECRET_CHARS = 8
 MAX_SECRET_CHARS = 128
 ALLOWED_SCHEMES = frozenset({"http", "https"})
 RETRY_DELAYS_SECONDS = (0.05, 0.15, 0.4)
+MAX_NOTIFY_ATTEMPTS = 1 + len(RETRY_DELAYS_SECONDS)
 DELIVERY_TIMEOUT_SECONDS = 5.0
 
 
@@ -165,26 +156,36 @@ def _opener() -> urllib.request.OpenerDirector:
     )
 
 
-def deliver_session_notify(
+def retry_after_deadline(value: str, now: datetime) -> datetime | None:
+    """Resolve a delay or HTTP date when the response arrives. Keep very long valid delays in the future."""
+    text = value.strip()
+    if text.isascii() and text.isdecimal():
+        digits = text.lstrip("0")
+        if len(digits) <= 12:
+            try:
+                return now + timedelta(seconds=int(digits or "0"))
+            except OverflowError:
+                pass
+        return datetime.max.replace(tzinfo=timezone.utc)
+    return parse_http_date(text)
+
+
+def post_session_notify(
     url: str,
     secret: str,
     record: Mapping[str, Any],
     *,
     timeout: float = DELIVERY_TIMEOUT_SECONDS,
-) -> tuple[int, str]:
-    """POST one signed payload. Returns ``(status, error)``; status 0 on transport failure.
-
-    Re-checks loopback resolution immediately before connecting so a DNS
-    rebinding between admission and delivery cannot reach a non-loopback host.
-    """
+) -> tuple[int, str, float | None]:
+    """POST one signed outcome and capture the receiver's earliest retry time."""
 
     try:
         target = validate_notify_url(url)
     except NotifyTargetError as exc:
-        return 0, str(exc)
+        return 0, str(exc), None
     parsed = urlparse(target)
     if not parsed.hostname or not _host_is_loopback(parsed.hostname):
-        return 0, "notify_url host must resolve only to loopback"
+        return 0, "notify_url host must resolve only to loopback", None
     body = _canonical(session_notify_payload(record)).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -196,23 +197,27 @@ def deliver_session_notify(
     try:
         with _opener().open(request, timeout=timeout) as response:
             status = int(response.status)
-            response.read()
     except urllib.error.HTTPError as error:
-        try:
-            error.read()
-        except OSError:
-            pass
-        return int(error.code), f"http_error:{error.code}"
+        with error:
+            status = int(error.code)
+            deadline = None
+            if should_retry_notify(status, ""):
+                deadline = retry_after_deadline(error.headers.get("Retry-After", ""), datetime.now(timezone.utc))
+            return status, f"http_error:{status}", deadline.timestamp() if deadline else None
     except urllib.error.URLError as error:
-        return 0, f"unreachable:{error.reason}"
+        return 0, f"unreachable:{error.reason}", None
     except (TimeoutError, OSError) as error:
-        return 0, f"{type(error).__name__}:{error}"
-    if 200 <= status < 300:
-        return status, ""
-    return status, f"http_status:{status}"
+        return 0, f"{type(error).__name__}:{error}", None
+    return status, "" if 200 <= status < 300 else f"http_status:{status}", None
+
+
+def deliver_session_notify(
+    url: str, secret: str, record: Mapping[str, Any], *, timeout: float = DELIVERY_TIMEOUT_SECONDS,
+) -> tuple[int, str]:
+    """Send one outcome and return the status and error to an in-process caller."""
+    status, error, _ = post_session_notify(url, secret, record, timeout=timeout)
+    return status, error
 
 
 def should_retry_notify(status: int, error: str) -> bool:
-    if status == 429 or status >= 500 or status == 0:
-        return True
-    return False
+    return status in (0, 429) or status >= 500
