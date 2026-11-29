@@ -1,15 +1,4 @@
-"""Local Grok CLI kernel used by blackhole-agent growth passes.
-
-Windows controller launches leave ``HOME`` and ``GROK_HOME`` unset. Grok then
-logs ``auto worktree gc failed`` because it does not read ``USERPROFILE``, and
-its own session worktrees are never collected. The launch environment fills
-``HOME`` from an existing profile directory unless a home is already set.
-
-The same launches inherit the controller ``PYTHONHOME``. Plugin commands such
-as ``uvx --python 3.12`` then load that prefix's standard library and die
-before they can answer an MCP initialize request. The launch environment
-drops ``PYTHONHOME`` so each plugin interpreter keeps its own prefix.
-"""
+"""Local Grok CLI kernel and workspace-scoped session recovery."""
 
 from __future__ import annotations
 
@@ -21,6 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import quote
+from uuid import UUID
 
 from blackhole_agent.kernels.run_receipt import CliRunResult, record_preflight, reserve_run_paths, tail_text, timeout_text
 from blackhole_agent.process_capture import run_captured_process
@@ -75,7 +66,7 @@ class GrokCliKernel:
     ) -> GrokCliRunResult:
         output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        task_path, last_message_path, result_path = allocate_run_artifact_paths(output_dir, timestamp)
+        task_path, last_message_path, result_path = reserve_run_paths("grok", output_dir, timestamp)
         task_path.write_text(task, encoding="utf-8")
 
         provider_preflight = build_grok_provider_preflight(self.config)
@@ -127,15 +118,11 @@ class GrokCliKernel:
             stderr_tail=tail_text(stderr),
             last_message=last_message,
         )
-        result.save("grok", serialize_run_result(result, cwd=cwd))
+        result.save("grok", result.receipt(cwd, provider="grok_cli"))
         result.check_exit("Grok", timeout_seconds)
         if not result.last_message:
             raise RuntimeError(f"Grok CLI returned no final message; result details were written to {result_path}.")
         return result
-
-
-def allocate_run_artifact_paths(output_dir: Path, timestamp: str) -> tuple[Path, Path, Path]:
-    return reserve_run_paths("grok", output_dir, timestamp)
 
 
 def normalize_grok_sandbox(value: str) -> str:
@@ -164,42 +151,46 @@ def _delete_env_key(environment: dict[str, str], name: str) -> None:
 def grok_launch_environment(
     environment: Mapping[str, str | None] | None = None,
 ) -> dict[str, str]:
-    """Return the environment used to start the Grok CLI.
-
-    Harvested runs log ``auto worktree gc failed`` with ``neither $GROK_HOME
-    nor $HOME is set``. Grok does not consult ``USERPROFILE``. When both home
-    variables are blank, ``HOME`` is set to an existing ``USERPROFILE``
-    directory so the CLI can collect its session worktrees. An explicit
-    ``HOME`` or ``GROK_HOME`` is preserved. A profile path that is not a
-    directory is not copied into ``HOME``.
-
-    ``PYTHONHOME`` is always removed. Harvested browser-use MCP servers exit
-    before initialize: the controller prefix is CPython 3.13, the plugin
-    command is ``uvx --python 3.12``, and 3.12 then imports 3.13 ``typing.py``
-    and crashes on ``NoDefault``. Grok itself does not read ``PYTHONHOME``.
-    ``PYTHONPATH`` is left in place.
-    """
-
+    """Supply a home for session storage and let plugins use their own Python prefix."""
     source = os.environ if environment is None else environment
     env = {str(key): str(value) for key, value in source.items() if value is not None}
     _delete_env_key(env, "PYTHONHOME")
     if _env_lookup(env, "HOME") or _env_lookup(env, "GROK_HOME"):
         return env
     profile = _env_lookup(env, "USERPROFILE")
-    if profile and Path(profile).is_dir():
-        _delete_env_key(env, "HOME")
-        env["HOME"] = profile
-        return env
-    if environment is not None:
-        return env
     try:
-        home = Path.home()
+        if profile and Path(profile).is_dir():
+            home = profile
+        else:
+            home = str(Path.home()) if environment is None else ""
     except (RuntimeError, OSError):
         return env
-    if home.is_dir():
+    if home and Path(home).is_dir():
         _delete_env_key(env, "HOME")
-        env["HOME"] = str(home)
+        env["HOME"] = home
     return env
+
+
+def has_grok_transcript(workspace: Path, session_id: str) -> bool:
+    """Check Grok's own session files after an interrupted first launch."""
+    env = grok_launch_environment()
+    try:
+        if str(UUID(session_id)) != session_id:
+            return False
+        override, home = _env_lookup(env, "GROK_HOME"), _env_lookup(env, "HOME")
+        if not (override or home):
+            return False
+        root = Path(override) if override else Path(home) / ".grok"
+        workspace = workspace.resolve()
+        session = workspace / root / "sessions" / quote(str(workspace), safe="") / session_id
+        info = json.loads((session / "summary.json").read_text(encoding="utf-8"))["info"]
+        if info["id"] != session_id or Path(info["cwd"]) != workspace:
+            return False
+        with (session / "updates.jsonl").open(encoding="utf-8") as updates:
+            first = json.loads(updates.readline())
+        return first["method"] == "session/update" and first["params"]["sessionId"] == session_id
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return False
 
 
 def build_grok_command(config: GrokCliConfig, *, cwd: Path, prompt_file: Path) -> list[str]:
@@ -284,7 +275,3 @@ def extract_grok_last_message(stdout: str) -> str:
             if isinstance(message, str) and message.strip():
                 return message.strip()
     return ""
-
-
-def serialize_run_result(result: GrokCliRunResult, *, cwd: Path) -> dict[str, Any]:
-    return result.receipt(cwd, provider="grok_cli")

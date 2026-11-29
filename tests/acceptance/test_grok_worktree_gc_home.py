@@ -15,22 +15,14 @@ import json
 import os
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
-
-
-def _restore(saved: dict[str, str | None]) -> None:
-    for key, value in saved.items():
-        if value is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = value
+from unittest.mock import patch
 
 
 def _launch(cwd: Path, output_dir: Path, **overrides: str | None) -> dict | None:
     from blackhole_agent.kernels.grok_cli import GrokCliKernel
-    import blackhole_agent.kernels.grok_cli as grok_cli
 
-    grok_cli.shutil.which = lambda _name: "C:/tools/grok.exe"
     seen: dict[str, dict | None] = {}
 
     def runner(command, **kwargs):
@@ -42,9 +34,8 @@ def _launch(cwd: Path, output_dir: Path, **overrides: str | None) -> dict | None
             stderr="",
         )
 
-    saved = {key: os.environ.get(key) for key in ("HOME", "GROK_HOME", "USERPROFILE")}
-    try:
-        for key in saved:
+    with patch.dict(os.environ), patch("blackhole_agent.kernels.grok_cli.shutil.which", return_value="grok"):
+        for key in ("HOME", "GROK_HOME", "USERPROFILE"):
             os.environ.pop(key, None)
         for key, value in overrides.items():
             if value is not None:
@@ -55,23 +46,12 @@ def _launch(cwd: Path, output_dir: Path, **overrides: str | None) -> dict | None
             output_dir=output_dir,
             timeout_seconds=30,
         )
-    finally:
-        _restore(saved)
     env = seen.get("env")
     return env if isinstance(env, dict) else None
 
 
-def _home_of(env: dict | None) -> str:
-    if not isinstance(env, dict):
-        return ""
-    for key, value in env.items():
-        if str(key).casefold() == "home":
-            return str(value or "").strip()
-    return ""
-
-
-def _named(env: dict | None, name: str) -> str:
-    if not isinstance(env, dict):
+def _named(env: Mapping[str, str] | None, name: str) -> str:
+    if env is None:
         return ""
     for key, value in env.items():
         if str(key).casefold() == name.casefold():
@@ -89,7 +69,7 @@ def observe() -> tuple[bool, dict]:
         profile.mkdir()
         preset.mkdir()
         grok_home.mkdir()
-        filled = _launch(root, root / "filled", USERPROFILE=str(profile))
+        filled = _launch(root, root / "filled", USERPROFILE=str(profile), HOME="")
         preserved = _launch(
             root,
             root / "preserved",
@@ -102,15 +82,18 @@ def observe() -> tuple[bool, dict]:
             USERPROFILE=str(profile),
             GROK_HOME=str(grok_home),
         )
-        absent = _launch(root, root / "absent", USERPROFILE=str(missing))
+        with patch.object(Path, "home", return_value=missing):
+            absent = _launch(root, root / "absent", USERPROFILE=str(missing))
 
-    filled_home = _home_of(filled)
-    preserved_home = _home_of(preserved)
-    explicit_home = _home_of(explicit)
+    filled_home = _named(filled, "HOME")
+    preserved_home = _named(preserved, "HOME")
+    explicit_home = _named(explicit, "HOME")
     explicit_grok_home = _named(explicit, "GROK_HOME")
-    absent_home = _home_of(absent)
-    copied_process_env = isinstance(filled, dict) and len(filled) > 3
-    profile_home_filled = filled_home == str(profile) and not _named(filled, "GROK_HOME")
+    absent_home = _named(absent, "HOME")
+    copied_process_env = _named(filled, "PATH") == _named(os.environ, "PATH")
+    profile_home_filled = (
+        filled_home == _named(filled, "USERPROFILE") == str(profile) and not _named(filled, "GROK_HOME")
+    )
     explicit_home_preserved = preserved_home == str(preset)
     grok_home_preserved = explicit_grok_home == str(grok_home) and explicit_home == ""
     missing_profile_not_used = absent_home == ""

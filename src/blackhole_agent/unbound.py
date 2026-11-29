@@ -119,7 +119,7 @@ from blackhole_agent.kernel_salvage import (
 )
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.capability_repair import run_repair_plane
-from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel
+from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel, has_grok_transcript
 from blackhole_agent.kernels.kimi_cli import KimiCliConfig, KimiCliKernel
 from blackhole_agent.kernels.cursor_cli import CursorCliConfig, CursorCliKernel
 from blackhole_agent.tool_routing import (
@@ -1222,23 +1222,19 @@ Return only one JSON object with exactly this shape:
 
 
 def grok_launch_plan(state: Any) -> dict[str, Any]:
-    """Choose the session id and flag for the next Grok process.
-
-    A released or missing session mints a new id and uses ``--session-id``.
-    A session that already started uses ``--resume`` with the existing id.
-    This does not mark the session started; the launcher does that only when
-    it actually starts the process.
-    """
-
+    """Resume a known session, including one Grok saved before the controller did."""
     current = str(getattr(state, "session_id", "") or "").strip()
     if not current:
         state.session_id = str(uuid.uuid4())
         current = str(state.session_id)
-    starting = not bool(getattr(state, "session_started", False))
+    workspace = getattr(state, "workspace_path", "")
+    resumed = getattr(state, "session_started", False) or (
+        workspace and has_grok_transcript(Path(workspace), current)
+    )
     return {
         "session_id": current,
-        "starting_session": starting,
-        "session_flag": "--session-id" if starting else "--resume",
+        "starting_session": not resumed,
+        "session_flag": "--resume" if resumed else "--session-id",
     }
 
 
