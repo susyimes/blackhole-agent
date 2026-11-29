@@ -15,8 +15,11 @@ from typing import Any, BinaryIO
 from blackhole_agent.process_capture import run_captured_process
 
 
+_SUMMARY_ROW = re.compile(r"(?P<kind>FAILED|ERROR) (?P<file>[^:]+\.py)(?P<case>::.+)?(?: - .*)?")
+
+
 def _failed_tests(checks: list[dict]) -> list[str]:
-    """Read pytest's own result section, including when the recorded command was a wrapper."""
+    """Select failed test calls and module collection errors from pytest's short summary."""
     summaries = []
     for check in checks:
         if not check.get("returncode"):
@@ -27,13 +30,14 @@ def _failed_tests(checks: list[dict]) -> list[str]:
             for line in output.splitlines():
                 if line.startswith("==="):
                     in_summary = bool(re.fullmatch(r"=+ short test summary info =+", line.strip()))
-                if not in_summary or not line.startswith("FAILED "):
+                if not in_summary or not (match := _SUMMARY_ROW.fullmatch(line)):
                     continue
-                file, sep, case = line[7:].partition("::")
-                file = file.replace("\\", "/")
-                if (sep and case and file.endswith(".py") and not file.startswith(("-", "@"))
-                        and ":" not in file and not {"", ".", "..", ".git"}.intersection(file.lower().split("/"))):
-                    summaries.append(file + "::" + case)
+                file, case = match["file"].replace("\\", "/"), match["case"] or ""
+                if (match["kind"] == "FAILED") != bool(case):
+                    continue  # A named setup or teardown ERROR is not a module collection failure.
+                if (not file.startswith(("-", "@")) and ":" not in file and "\0" not in file
+                        and not {"", ".", "..", ".git"}.intersection(file.lower().split("/"))):
+                    summaries.append(file + case)
     return list(dict.fromkeys(summaries))
 
 
@@ -100,15 +104,16 @@ def _attribution(target: dict, candidate: dict) -> str:
 def _case_observation(run: dict, row: str) -> dict:
     if row in run["cases"]:
         return run["cases"][row]
-    file = row.partition("::")[0]
+    file, sep, _ = row.partition("::")
+    context = {} if sep else {"phase": "collection", "nodeid": file}
     for path, detail in run.get("collection_errors", {}).items():
         if not path or file == path or file.startswith(path + "/"):
-            return {"status": "collection_error", "detail": detail}
-    return {"status": "unavailable" if "error" in run else "not_collected"}
+            return {**context, "status": "collection_error", "detail": detail}
+    return {**context, "status": "unavailable" if "error" in run else "not_collected"}
 
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict[str, Any]:
-    """Compare real test calls in two private checkouts, using the recorded Git object IDs."""
+    """Compare pytest observations in two private checkouts of the recorded commits."""
     repo = repo.resolve()
     try:
         record = json.loads(receipt.read_text(encoding="utf-8-sig"))

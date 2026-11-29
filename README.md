@@ -715,14 +715,17 @@ To investigate a rejected promotion after its worktree has been removed, replay 
 uv run --extra dev python -m blackhole_agent.suite_shards --repo . --replay-promotion path/to/supervisor-pass.json
 ```
 
-The command reads named failures from the pre-merge pytest summary. It checks out the recorded
-target and candidate commits in two temporary local clones. It invokes pytest directly for a serial
-replay of the matching cases using the current Python test dependencies. Both Git objects must still be available.
+The command reads failed test cases and module collection errors from the pre-merge pytest summary.
+It checks out the recorded target and candidate commits in temporary local clones and uses the
+current Python test dependencies. Both Git objects must still be available. A module-only receipt
+uses pytest collection without running test bodies. A mixed receipt also runs the named failed cases.
 Each result includes both observations. A passing target and failing candidate yields `introduced`.
 Two failures with the same source location and diagnostic yield `inherited`. A difference in either
 yields `changed_failure`. A candidate that now passes yields `not_reproduced` when the target
-also ran. Missing tests, skips, setup errors and timeouts yield `inconclusive`. The command exits
-zero when it can classify every named case. `--shard-timeout` limits each pytest run.
+also ran. Collection observations set `phase` to `collection` and compare diagnostics after
+normalizing temporary checkout paths. Missing modules or tests, skips, setup errors and timeouts
+yield `inconclusive`. The command exits zero when it can classify every entry. `--shard-timeout`
+limits each pytest run.
 
 Run lint:
 

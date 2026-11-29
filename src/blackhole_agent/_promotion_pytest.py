@@ -8,17 +8,31 @@ from pathlib import Path
 
 class RecordedCases:
     def __init__(self, rows):
-        self.rows = rows
+        self.rows = [row for row in rows if "::" in row]
+        self.modules = dict.fromkeys(row for row in rows if "::" not in row)
         self.selected = {}
         self.outcomes = {}
         self.finished = set()
         self.collection_errors = {}
+        self.module_failures = {}
 
     def pytest_collectreport(self, report):
+        if report.nodeid in self.modules:
+            self.modules[report.nodeid] = report.outcome
         if report.failed:
-            self.collection_errors[report.nodeid] = str(report.longrepr)[-1000:]
+            tree = Path.cwd()
+            detail = str(report.longrepr)
+            for spelling in (str(tree), tree.as_posix(), str(tree).replace("\\", "\\\\")):
+                detail = detail.replace(spelling, "<checkout>")
+            self.collection_errors[report.nodeid] = detail[-1000:]
+            module = report.nodeid.partition("::")[0]
+            if module in self.modules:
+                failures = self.module_failures.setdefault(module, {})
+                failures[report.nodeid] = hashlib.sha256(detail.encode("utf-8")).hexdigest()
 
     def pytest_collection_finish(self, session):
+        if not self.rows:  # Pytest's collect-only mode already suppresses all test bodies.
+            return
         # A summary can include " - <exception>", and that delimiter can also
         # occur inside a parameter ID. Match against the real collected IDs.
         items = session.items
@@ -57,6 +71,24 @@ class RecordedCases:
     def pytest_runtest_logfinish(self, nodeid):
         self.finished.add(nodeid)
 
+    def results(self):
+        cases = {row: self.outcomes[node] for row, node in self.selected.items()
+                 if node in self.finished and node in self.outcomes}
+        for module, status in self.modules.items():
+            if status is None and module not in self.module_failures:
+                continue
+            observation = {"phase": "collection", "nodeid": module, "status": status}
+            # The module collector can succeed before a class inside it fails collection.
+            if failures := self.module_failures.get(module):
+                diagnostic = json.dumps(failures, sort_keys=True).encode("utf-8")
+                observation.update(status="failed", failure=hashlib.sha256(diagnostic).hexdigest(),
+                                   message=self.collection_errors[min(failures)])
+            cases[module] = observation
+        report = {"cases": cases}
+        if self.collection_errors:
+            report["collection_errors"] = self.collection_errors
+        return report
+
 
 def main():
     selection = Path(sys.argv[1])
@@ -69,14 +101,11 @@ def main():
     tree = Path.cwd()
     sys.path[:0] = [str(tree / "src"), str(tree)]
     cases = RecordedCases(request["rows"])
+    mode = [] if cases.rows else ["--collect-only"]
     code = pytest.main(["--rootdir", str(tree), "--color=no", "-q", "--tb=line", "-p", "no:cacheprovider",
-                        "--continue-on-collection-errors", "-o", "addopts=", "--", *request["files"]], plugins=[cases])
-    results = {row: cases.outcomes[node] for row, node in cases.selected.items()
-               if node in cases.finished and node in cases.outcomes}
-    report = {"cases": results}
-    if cases.collection_errors:
-        report["collection_errors"] = cases.collection_errors
-    selection.with_name("results.json").write_text(json.dumps(report), encoding="ascii")
+                        "--continue-on-collection-errors", *mode, "-o", "addopts=", "--", *request["files"]],
+                       plugins=[cases])
+    selection.with_name("results.json").write_text(json.dumps(cases.results()), encoding="ascii")
     return code
 
 

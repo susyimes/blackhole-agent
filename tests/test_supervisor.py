@@ -3,6 +3,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -497,84 +498,45 @@ def test_promote_candidate_rolls_back_when_post_merge_health_fails(tmp_path):
     assert ["git", "push", "origin", "main"] not in [call[0] for call in calls]
 
 
-def test_run_health_checks_isolates_candidate_import_environment(tmp_path, monkeypatch):
+@pytest.fixture
+def health_config(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
+    return SupervisorConfig(repo_path=repo, output_dir=repo / ".blackhole-agent" / "supervisor",
+                            health_commands=("uv run pytest",))
+
+
+def _health_environment(config, checkout):
+    runner = Mock(return_value=subprocess.CompletedProcess(["uv", "run", "pytest"], 0, "ok\n", ""))
+    check, = run_health_checks(config, checkout, command_runner=runner)
+    assert check.returncode == 0
+    assert runner.call_args.args == (["uv", "run", "pytest"],)
+    assert runner.call_args.kwargs["cwd"] == checkout
+    return runner.call_args.kwargs["env"]
+
+
+def test_run_health_checks_isolates_candidate_import_environment(health_config, monkeypatch):
+    repo = health_config.repo_path
     (repo / "src").mkdir()
-    output_dir = repo / ".blackhole-agent" / "supervisor"
-    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "outer" / ".venv"))
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "outer" / "src"))
-    seen = {}
-
-    def runner(command, **kwargs):
-        seen["command"] = command
-        seen["cwd"] = Path(kwargs["cwd"])
-        seen["env"] = kwargs["env"]
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
-
-    config = SupervisorConfig(
-        repo_path=repo,
-        output_dir=repo / ".blackhole-agent" / "supervisor",
-        health_commands=("uv run pytest",),
-    )
-    results = run_health_checks(config, repo, command_runner=runner)
-
-    assert results[0].returncode == 0
-    assert seen["command"] == ["uv", "run", "pytest"]
-    assert seen["cwd"] == repo
-    assert "VIRTUAL_ENV" not in seen["env"]
-    assert seen["env"]["PYTHONPATH"] == str(repo / "src")
-    assert seen["env"]["UV_PROJECT_ENVIRONMENT"] == str(output_dir / "health-venv")
+    outer = repo.parent / "outer"
+    monkeypatch.setenv("VIRTUAL_ENV", str(outer / ".venv"))
+    monkeypatch.setenv("PYTHONPATH", str(outer / "src"))
+    env = _health_environment(health_config, repo)
+    assert "VIRTUAL_ENV" not in env
+    assert env["PYTHONPATH"] == str(repo / "src")
+    assert env["UV_PROJECT_ENVIRONMENT"] == str(health_config.output_dir / "health-venv")
 
 
-def test_run_health_checks_keeps_candidate_worktree_on_its_own_uv_environment(tmp_path, monkeypatch):
-    repo = tmp_path / "repo"
-    candidate = tmp_path / "candidate"
-    repo.mkdir()
+def test_run_health_checks_keeps_candidate_worktree_on_its_own_uv_environment(health_config, monkeypatch):
+    candidate = health_config.repo_path.parent / "candidate"
     candidate.mkdir()
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "inherited-health-venv")
-    seen = {}
-
-    def runner(command, **kwargs):
-        seen["command"] = command
-        seen["cwd"] = Path(kwargs["cwd"])
-        seen["env"] = kwargs["env"]
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
-
-    config = SupervisorConfig(
-        repo_path=repo,
-        output_dir=repo / ".blackhole-agent" / "supervisor",
-        health_commands=("uv run pytest",),
-    )
-    results = run_health_checks(config, candidate, command_runner=runner)
-
-    assert results[0].returncode == 0
-    assert seen["command"] == ["uv", "run", "pytest"]
-    assert seen["cwd"] == candidate
-    assert "UV_PROJECT_ENVIRONMENT" not in seen["env"]
+    assert "UV_PROJECT_ENVIRONMENT" not in _health_environment(health_config, candidate)
 
 
-def test_run_health_checks_uses_dedicated_main_worktree_health_venv(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    output_dir = repo / ".blackhole-agent" / "supervisor"
-    seen = {}
-
-    def runner(command, **kwargs):
-        seen["command"] = command
-        seen["env"] = kwargs["env"]
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
-
-    config = SupervisorConfig(
-        repo_path=repo,
-        output_dir=output_dir,
-        health_commands=("uv run pytest",),
-    )
-    results = run_health_checks(config, repo, command_runner=runner)
-
-    assert results[0].returncode == 0
-    assert seen["command"] == ["uv", "run", "pytest"]
-    assert seen["env"]["UV_PROJECT_ENVIRONMENT"] == str(output_dir / "health-venv")
+def test_run_health_checks_uses_dedicated_main_worktree_health_venv(health_config):
+    env = _health_environment(health_config, health_config.repo_path)
+    assert env["UV_PROJECT_ENVIRONMENT"] == str(health_config.output_dir / "health-venv")
 
 
 def test_provider_config_preflight_reports_missing_required_token_without_value(tmp_path, monkeypatch):
@@ -967,163 +929,59 @@ def test_upgrade_version_preflight_blocks_dev_versions_by_default():
     assert preflight["diagnostics"] == ["development or preview versions require explicit opt-in before upgrade"]
 
 
-def test_startup_health_success_records_manual_activation_baseline(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    output_dir = repo / ".blackhole-agent" / "supervisor"
-    output_dir.mkdir(parents=True)
-    (output_dir / "latest-activation.json").write_text(
-        json.dumps(
-            {
-                "current_branch": "main",
-                "current_head": "stable123",
-                "previous_branch": "main",
-                "previous_head": "older123",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+def _startup_from_receipt(config, name, receipt, *, head, health_exit):
+    config.output_dir.mkdir(parents=True)
+    (config.output_dir / name).write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+    calls = []
 
     def runner(command, **kwargs):
-        if command[:2] == ["uv", "run"]:
-            return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
-        if command == ["git", "rev-parse", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="hotfix123\n", stderr="")
-        if command == ["git", "branch", "--show-current"]:
-            return subprocess.CompletedProcess(command, 0, stdout="main\n", stderr="")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        calls.append((command, kwargs["cwd"]))
+        if command == ["uv", "run", "pytest"]:
+            return subprocess.CompletedProcess(command, health_exit, "", "broken startup" if health_exit else "")
+        output = {("git", "rev-parse", "HEAD"): head, ("git", "branch", "--show-current"): "main"}
+        return subprocess.CompletedProcess(command, 0, output.get(tuple(command), ""), "")
 
-    config = SupervisorConfig(
-        repo_path=repo,
-        output_dir=output_dir,
-        health_commands=("uv run pytest",),
-    )
-    record = run_startup_health_check(config, command_runner=runner)
+    return run_startup_health_check(config, command_runner=runner), calls
 
+
+def _check_activation(config, name, receipt):
+    record, _ = _startup_from_receipt(config, name, receipt, head="hotfix123", health_exit=0)
     assert record.returncode == 0
-    activation = json.loads((output_dir / "latest-activation.json").read_text(encoding="utf-8"))
+    activation = json.loads((config.output_dir / "latest-activation.json").read_bytes())
     assert activation["reason"] == "startup_health_passed"
     assert activation["current_head"] == "hotfix123"
     assert activation["previous_head"] == "stable123"
 
 
-def test_startup_health_success_bootstraps_activation_from_latest_promotion(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    output_dir = repo / ".blackhole-agent" / "supervisor"
-    output_dir.mkdir(parents=True)
-    (output_dir / "latest-supervisor-pass.json").write_text(
-        json.dumps(
-            {
-                "promotion_result": {
-                    "target_before": "older123",
-                    "target_after": "stable123",
-                }
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    def runner(command, **kwargs):
-        if command[:2] == ["uv", "run"]:
-            return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
-        if command == ["git", "rev-parse", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="hotfix123\n", stderr="")
-        if command == ["git", "branch", "--show-current"]:
-            return subprocess.CompletedProcess(command, 0, stdout="main\n", stderr="")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    config = SupervisorConfig(
-        repo_path=repo,
-        output_dir=output_dir,
-        health_commands=("uv run pytest",),
-    )
-    record = run_startup_health_check(config, command_runner=runner)
-
-    assert record.returncode == 0
-    activation = json.loads((output_dir / "latest-activation.json").read_text(encoding="utf-8"))
-    assert activation["current_head"] == "hotfix123"
-    assert activation["previous_head"] == "stable123"
+def test_startup_health_success_records_manual_activation_baseline(health_config):
+    receipt = dict(current_branch="main", current_head="stable123", previous_branch="main", previous_head="older123")
+    _check_activation(health_config, "latest-activation.json", receipt)
 
 
-def test_startup_health_failure_rolls_back_to_activation_previous_head(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    output_dir = repo / ".blackhole-agent" / "supervisor"
-    output_dir.mkdir(parents=True)
-    (output_dir / "latest-activation.json").write_text(
-        json.dumps(
-            {
-                "current_branch": "main",
-                "current_head": "bad123",
-                "previous_branch": "main",
-                "previous_head": "stable123",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    calls = []
+def test_startup_health_success_bootstraps_activation_from_latest_promotion(health_config):
+    _check_activation(health_config, "latest-supervisor-pass.json",
+                      {"promotion_result": {"target_before": "older123", "target_after": "stable123"}})
 
-    def runner(command, **kwargs):
-        calls.append((command, Path(kwargs["cwd"])))
-        if command[:2] == ["uv", "run"]:
-            return subprocess.CompletedProcess(command, 9, stdout="", stderr="broken startup")
-        if command == ["git", "rev-parse", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="bad123\n", stderr="")
-        if command == ["git", "reset", "--hard", "stable123"]:
-            return subprocess.CompletedProcess(command, 0, stdout="reset\n", stderr="")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
-    config = SupervisorConfig(
-        repo_path=repo,
-        output_dir=output_dir,
-        health_commands=("uv run pytest",),
-    )
-    record = run_startup_health_check(config, command_runner=runner)
-
+def _check_startup_rollback(config, name, receipt, *, head, rollback):
+    record, calls = _startup_from_receipt(config, name, receipt, head=head, health_exit=9)
     assert record.returncode == 0
     assert record.rollback_attempted is True
     assert record.rollback_succeeded is True
-    assert record.rollback_target == "stable123"
-    assert ["git", "reset", "--hard", "stable123"] in [call[0] for call in calls]
-
-
-def test_startup_health_failure_rolls_back_to_previous_promotion(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    output_dir = repo / ".blackhole-agent" / "supervisor"
-    output_dir.mkdir(parents=True)
-    (output_dir / "latest-supervisor-pass.json").write_text(
-        json.dumps({"promotion_result": {"target_before": "base123"}}) + "\n",
-        encoding="utf-8",
-    )
-    calls = []
-
-    def runner(command, **kwargs):
-        calls.append((command, Path(kwargs["cwd"])))
-        if command[:2] == ["uv", "run"]:
-            return subprocess.CompletedProcess(command, 9, stdout="", stderr="broken startup")
-        if command == ["git", "reset", "--hard", "base123"]:
-            return subprocess.CompletedProcess(command, 0, stdout="reset\n", stderr="")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    config = SupervisorConfig(
-        repo_path=repo,
-        output_dir=output_dir,
-        health_commands=("uv run pytest",),
-    )
-    record = run_startup_health_check(config, command_runner=runner)
-
-    assert record.returncode == 0
-    assert record.rollback_attempted is True
-    assert record.rollback_succeeded is True
-    assert record.rollback_target == "base123"
-    assert ["git", "reset", "--hard", "base123"] in [call[0] for call in calls]
-    latest = json.loads((output_dir / "latest-startup-health.json").read_text(encoding="utf-8"))
+    assert record.rollback_target == rollback
+    assert (["git", "reset", "--hard", rollback], config.repo_path) in calls
+    latest = json.loads((config.output_dir / "latest-startup-health.json").read_bytes())
     assert latest["rollback_succeeded"] is True
+
+
+def test_startup_health_failure_rolls_back_to_activation_previous_head(health_config):
+    receipt = dict(current_branch="main", current_head="bad123", previous_branch="main", previous_head="stable123")
+    _check_startup_rollback(health_config, "latest-activation.json", receipt, head="bad123", rollback="stable123")
+
+
+def test_startup_health_failure_rolls_back_to_previous_promotion(health_config):
+    _check_startup_rollback(health_config, "latest-supervisor-pass.json",
+                            {"promotion_result": {"target_before": "base123"}}, head="", rollback="base123")
 
 
 def test_run_wake_once_does_not_commit_or_promote_failed_pass(tmp_path):

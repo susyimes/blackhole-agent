@@ -391,7 +391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the unit suite in bounded, resumable shards.")
     parser.add_argument("--repo", default=".", help="repository root containing tests/")
     parser.add_argument("--replay-promotion", type=Path, metavar="PASS.json",
-                        help="re-run named pytest failures on the two commits in a supervisor pass")
+                        help="replay failed pytest cases and module collection errors at both promotion commits")
     parser.add_argument("--shards", type=int, default=DEFAULT_SHARD_COUNT, help="number of shards")
     parser.add_argument("--shard-timeout", type=int, default=DEFAULT_SHARD_TIMEOUT, help="per-shard timeout in seconds")
     parser.add_argument("--case-timeout", type=float, default=os.environ.get("BLACKHOLE_PYTEST_CASE_TIMEOUT"),
