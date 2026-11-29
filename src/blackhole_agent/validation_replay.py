@@ -1,26 +1,10 @@
-"""Class-level repair for recurring ``validation_replay_failed`` timeouts.
-
-The harvested rejection was a true milestone whose reported validation was a
-long ``capability_application_growth *-proof`` CLI. Controller replay re-ran
-that unbounded command, hit the 300s budget, and refused the increment.
-
-An instance patch shortens one named proof, or tells the agent to "report a
-shorter command". A later depth with the same CLI shape fails the same way.
-
-This module:
-
-- rewrites growth ``*-proof`` CLIs to the matching ``*-verify`` witness
-  before replay, so the controller never re-enters the unbounded proof
-- ignores unbound witness strings (a bare ``python -c pass`` cannot launder
-  a hang)
-- still fails closed when a command hangs and no derived witness exists
-- closes ``validation_replay_failed`` once the resilience capability is proved
-"""
+"""Replay standalone growth proofs with bounded witnesses and run other checks as reported."""
 
 from __future__ import annotations
 
 import inspect
 import json
+import re
 import subprocess
 import tempfile
 import time
@@ -35,6 +19,12 @@ SCHEMA_VERSION = 1
 VALIDATION_REPLAY_FAILED = "validation_replay_failed"
 VALIDATION_REPLAY_RESILIENCE_ID = "capability.validation-replay-resilience"
 GROWTH_MODULE_MARKER = "blackhole_agent.capability_application_growth"
+_GROWTH_PROOF_INVOCATION = re.compile(
+    r"[ \t]*(?:uv(?:\.exe)?[ \t]+run[ \t]+)?"
+    r"(?:[A-Za-z]:)?[/\\]?(?:[A-Za-z0-9_.-]+[/\\])*python(?:3(?:\.[0-9]+)?)?(?:\.exe)?"
+    rf"[ \t]+-m[ \t]+{re.escape(GROWTH_MODULE_MARKER)}[ \t]+"
+    r"[a-z0-9]+(?:-[a-z0-9]+)*(?P<suffix>-proof)[ \t]*",
+)
 WITNESS_TIMEOUT_SECONDS = 30
 # Keep the old five-command runtime allowance, without a command count cutoff.
 BATCH_TIMEOUT_MULTIPLIER = 5
@@ -67,69 +57,34 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _tokens(command: str) -> list[str]:
-    return str(command or "").split()
-
-
 def is_growth_proof_command(command: str) -> bool:
-    """True for application-growth CLI invocations whose subcommand is a proof."""
-
-    if GROWTH_MODULE_MARKER not in str(command or ""):
-        return False
-    return any(token.endswith("-proof") and not token.startswith("-") for token in _tokens(command))
+    return bool(derived_witness_command(command))
 
 
 def derived_witness_command(command: str) -> str:
-    """Rewrite a growth ``*-proof`` CLI to the matching ``*-verify``.
+    """Replace only the subcommand suffix in an unambiguous standalone invocation."""
 
-    The rewrite is suffix-generic: every depth uses the same proof→verify
-    shape. A later named proof is covered without listing it.
-    """
-
-    raw = " ".join(str(command or "").split())
-    if GROWTH_MODULE_MARKER not in raw:
+    command = str(command or "")
+    match = _GROWTH_PROOF_INVOCATION.fullmatch(command)
+    if match is None:
         return ""
-    rewritten = False
-    out: list[str] = []
-    for token in raw.split():
-        if (not rewritten) and token.endswith("-proof") and not token.startswith("-"):
-            out.append(token[: -len("-proof")] + "-verify")
-            rewritten = True
-        else:
-            out.append(token)
-    if not rewritten:
-        return ""
-    witness = " ".join(out)
-    return witness if witness != raw else ""
+    start, end = match.span("suffix")
+    return command[:start] + "-verify" + command[end:]
 
 
 def trusted_witness_command(item: dict[str, Any]) -> str:
-    """Return a replay-safe derived witness, or empty when none is trusted.
-
-    A bare passing command is not a witness. Only the proof→verify rewrite
-    of a growth CLI is trusted.
-    """
-
-    command = str(item.get("command") or "").strip()
-    derived = derived_witness_command(command)
-    if derived:
-        return derived
-    return ""
+    """Derive the witness from the claim itself."""
+    return derived_witness_command(str(item.get("command") or ""))
 
 
 def poison_unbounded_proof_runner() -> Callable[..., Any]:
     """Simulate the harvested class: growth proofs hang, matching verifies pass."""
 
     def runner(command: str, **kwargs: Any) -> subprocess.CompletedProcess:
-        text = command if isinstance(command, str) else " ".join(str(part) for part in command)
-        timeout = kwargs.get("timeout") or 1
-        if is_growth_proof_command(text):
-            raise subprocess.TimeoutExpired(command, timeout)
-        if GROWTH_MODULE_MARKER in text and any(
-            token.endswith("-verify") and not token.startswith("-") for token in _tokens(text)
-        ):
+        text = (command if isinstance(command, str) else " ".join(command)).rstrip(" \t")
+        if text.endswith("-verify") and is_growth_proof_command(text.removesuffix("-verify") + "-proof"):
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        raise subprocess.TimeoutExpired(command, timeout)
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout") or 1)
 
     return runner
 
@@ -159,8 +114,8 @@ def reproduce_resilient(
 
     replays = []
     for item in validation:
-        command = str(item.get("command") or "").strip()
-        if not command or item.get("exit_code") != 0:
+        command = str(item.get("command") or "")
+        if not command.strip() or item.get("exit_code") != 0:
             continue
         witness = trusted_witness_command(item)
         if witness:
