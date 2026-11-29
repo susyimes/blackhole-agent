@@ -6,7 +6,8 @@ first consumer. Supplying the keys to ``/sessions/{id}/input`` starts execution.
 Transitions are saved under ``artifacts/capability-service-sessions/`` and
 streamed on ``/sessions/{id}/events``. Servers sharing a root serialize edits
 per session. The executing worker holds an OS lock until its final checkpoint.
-After owner loss, explicit resume continues from completed steps. Workers
+After owner loss, explicit resume also recovers a successful step whose
+result was saved before its session checkpoint. Workers
 support process-tree cancellation, bounded reproof of quarantined steps, and
 signed terminal notifications. The final plan digest matches a one-shot solve of the same steps.
 """
@@ -20,7 +21,7 @@ import re
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -35,6 +36,7 @@ from blackhole_agent.capability_service import (
     load_invocable_capabilities,
 )
 from blackhole_agent.durable_state import durable_read_path, durable_write_path
+from blackhole_agent.file_guard import atomic_write_json as write_step_receipt
 from blackhole_agent.file_guard import file_guard, try_file_guard
 from blackhole_agent.process_capture import ProcessCancelled
 from blackhole_agent.session_notify import (
@@ -581,6 +583,7 @@ class SessionManager:
 
     def _execute(self, session_id: str, path: Path, lease: ExitStack) -> None:
         cancel_event = _CancelRequest(path)
+        receipt_path = durable_write_path(self.root / ".blackhole-agent" / "session-step-receipts" / path.name)
 
         def checkpoint() -> None:
             with file_guard(path):
@@ -593,17 +596,26 @@ class SessionManager:
             invocable = load_invocable_capabilities(self.root)
             state = dict(record["state"])
             program = list(record["plan"] or [])
-            for capability_id in program[len(record["steps"]):]:
-                if cancel_event.is_set():
-                    raise ProcessCancelled()
+            start = len(record["steps"])
+            try:
+                receipt = json.loads(receipt_path.read_bytes())
+            except FileNotFoundError:
+                receipt = {"index": -1}
+            if receipt["index"] > start:
+                raise ValueError("step receipt is ahead of the session checkpoint")
+
+            def run_step(capability_id: str) -> dict[str, Any]:
+                nonlocal invocable
                 item = invocable.get(capability_id)
                 if item is None:
                     raise InvocationError(502, f"planned capability is no longer invocable: {capability_id}")
                 step_input = {key: state[key] for key in item["requires"]}
+
+                def invoke() -> dict[str, Any]:
+                    return invoke_capability(self.root, capability_id, step_input, cancel_event=cancel_event)
+
                 try:
-                    result = invoke_capability(
-                        self.root, capability_id, step_input, cancel_event=cancel_event
-                    )
+                    result = invoke()
                 except InvocationError as exc:
                     # Quarantined between planning and execution (a concurrent
                     # violation, or one attributed to this step): heal once
@@ -628,25 +640,34 @@ class SessionManager:
                     if not entries or not entries[-1]["reinstated"]:
                         raise
                     invocable = load_invocable_capabilities(self.root)
-                    result = invoke_capability(
-                        self.root, capability_id, step_input, cancel_event=cancel_event
-                    )
-                state.update(result["output"])
+                    result = invoke()
+                return {
+                    "capability_id": capability_id, "input": step_input,
+                    "output": result["output"], "response_digest": result["response_digest"],
+                }
+
+            for index, capability_id in enumerate(program[start:], start):
+                if cancel_event.is_set():
+                    raise ProcessCancelled()
+                if receipt["index"] == index:
+                    step = receipt["step"]
+                    if step["capability_id"] != capability_id:
+                        raise ValueError("step receipt does not match the session plan")
+                else:
+                    step = run_step(capability_id)
+                    write_step_receipt(receipt_path, {"index": index, "step": step})
+                state.update(step["output"])
                 record["state"] = state
-                record["steps"].append(
-                    {
-                        "capability_id": capability_id,
-                        "input": step_input,
-                        "output": result["output"],
-                        "response_digest": result["response_digest"],
-                    }
-                )
+                record["steps"].append(step)
                 self._transition(
                     record,
                     "step_completed",
-                    {"capability_id": capability_id, "response_digest": result["response_digest"]},
+                    {"capability_id": capability_id, "response_digest": step["response_digest"]},
                 )
                 checkpoint()
+                # A crash before cleanup leaves an older index that resume skips.
+                with suppress(OSError):
+                    receipt_path.unlink(missing_ok=True)
             outcome = {key: state[key] for key in record["goal"]}
             record["outcome"] = outcome
             record["status"] = "solved"
@@ -665,5 +686,7 @@ class SessionManager:
                     self._transition(record, "failed", {"error": record["error"]})
                 self._persist(record)
                 cancel_event.path.unlink(missing_ok=True)
+                with suppress(OSError):
+                    receipt_path.unlink(missing_ok=True)
         finally:
             lease.close()

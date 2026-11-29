@@ -49,9 +49,10 @@ and an honest `solved: false` when a blocker's cases genuinely fail.
 Goal sessions share execution ownership across servers using the same root.
 Clients can follow `GET /sessions/{id}/events` or cancel a running tool with
 `DELETE /sessions/{id}` through either server. If the worker process exits,
-a surviving server reports the session as `interrupted`. Inspect any effects
-from the unfinished step before calling `POST /sessions/{id}/resume`. Resume
-skips saved steps and can repeat a step whose result had yet to be saved.
+a surviving server reports the session as `interrupted`. Resume reuses results
+saved by the tool worker, including a result saved before the session step
+checkpoint. Inspect effects from unfinished tools before calling
+`POST /sessions/{id}/resume` because a step without a saved result can run again.
 Drain sessions on older servers before adding the first server with execution locks.
 
 To resume a session watch, use `Accept: text/event-stream`. Apply the ordered
