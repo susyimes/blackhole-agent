@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 from uuid import uuid4
@@ -98,6 +99,13 @@ def _shared_slots(root: Path, requested: int, owner: ExitStack | None = None) ->
         raise AdmissionError("admission_store_unavailable") from exc
 
 
+@dataclass
+class _Sequence:
+    root: Path
+    lifetime: ExitStack
+    reserved: bool = False
+
+
 class AdmissionLimiter:
     """Thread-safe counting semaphore that never queues: full means refuse."""
 
@@ -105,6 +113,7 @@ class AdmissionLimiter:
         self._lock = threading.Lock()
         self._inflight = 0
         self._configured: int | None = None
+        self._local = threading.local()
 
     def configure(self, max_inflight: int | None) -> None:
         """Pin the cap (or clear the pin so the process env is read)."""
@@ -153,13 +162,41 @@ class AdmissionLimiter:
             self._configured = None
 
     @contextmanager
-    def slot(self, root: Path | None = None) -> Iterator[None]:
+    def _slot(self, root: Path | None) -> Iterator[None]:
         with ExitStack() as owner:
             self._reserve(root, owner)
             try:
                 yield
             finally:
                 self.release()
+
+    @contextmanager
+    def sequence(self, root: Path) -> Iterator[None]:
+        """Keep the first tool's slot until a sequential request settles. Planning alone takes no slot."""
+        previous = getattr(self._local, "sequence", None)
+        with ExitStack() as lifetime:
+            self._local.sequence = _Sequence(Path(root).resolve(), lifetime)
+            try:
+                yield
+            finally:
+                self._local.sequence = previous
+
+    @contextmanager
+    def slot(self, root: Path | None = None) -> Iterator[None]:
+        sequence = getattr(self._local, "sequence", None)
+        if sequence is None or root is None or Path(root).resolve() != sequence.root:
+            with self._slot(root):
+                yield
+            return
+        if not sequence.reserved:
+            sequence.lifetime.enter_context(self._slot(root))
+            sequence.reserved = True
+        # An overlapping nested tool still needs its own slot.
+        self._local.sequence = None
+        try:
+            yield
+        finally:
+            self._local.sequence = sequence
 
 
 ADMISSION = AdmissionLimiter()

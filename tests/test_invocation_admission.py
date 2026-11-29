@@ -128,6 +128,40 @@ def test_unavailable_store_refuses_before_spending_a_slot(tmp_path) -> None:
     assert limiter.snapshot()["inflight"] == 0
 
 
+def test_sequence_takes_one_slot_on_first_use_and_releases_it_on_error(tmp_path) -> None:
+    owner, peer = AdmissionLimiter(), AdmissionLimiter()
+    owner.configure(1)
+    with pytest.raises(RuntimeError, match="end request"), owner.sequence(tmp_path):
+        assert peer.snapshot(tmp_path)["inflight"] == 0
+        with owner.slot(tmp_path):
+            with pytest.raises(AdmissionLimited), owner.slot(tmp_path):
+                pytest.fail("overlapping tool borrowed the occupied slot")
+        assert peer.snapshot(tmp_path)["inflight"] == 1
+        with owner.slot(tmp_path):
+            assert owner.snapshot()["inflight"] == 1
+        with pytest.raises(AdmissionLimited), peer.slot(tmp_path):
+            pytest.fail("peer took the reserved slot")
+        raise RuntimeError("end request")
+    assert owner.snapshot()["inflight"] == peer.snapshot(tmp_path)["inflight"] == 0
+
+
+def test_sequence_reservation_is_specific_to_the_thread_and_root(tmp_path) -> None:
+    owner = AdmissionLimiter()
+    owner.configure(1)
+    with owner.sequence(tmp_path):
+        with owner.slot(tmp_path):
+            pass
+        with pytest.raises(AdmissionLimited), owner.slot(tmp_path / "other"):
+            pytest.fail("another root borrowed the reserved slot")
+
+        def concurrent_tool():
+            with owner.slot(tmp_path):
+                pytest.fail("another thread borrowed the reserved slot")
+
+        with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(AdmissionLimited):
+            pool.submit(concurrent_tool).result(timeout=5)
+
+
 def test_receipts_drop_429_reservation(tmp_path) -> None:
     store = InvocationReceipts(tmp_path)
 

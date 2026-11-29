@@ -755,43 +755,38 @@ def test_unknown_tool_with_idempotency_key_does_not_reserve(tmp_path: Path) -> N
     assert caught.value.status == 404
 
 
-def test_admission_429_drops_mcp_receipt_so_key_can_be_reused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_admission_429_drops_mcp_receipt_so_key_can_be_reused(tmp_path: Path) -> None:
     catalog = CapabilityCatalog(_fixture_root(tmp_path))
-    calls = {"n": 0}
-
-    def refuse(*_args, **_kwargs):
-        calls["n"] += 1
-        return {
-            "content": [{"type": "text", "text": "invocation refused (429): too many"}],
-            "isError": True,
-        }
-
-    monkeypatch.setattr(catalog, "call", refuse)
-    first, replayed = run_governed_tools_call(
-        catalog, "text-reverser", {"raw_text": "ab"}, idempotency_key="retry-after"
-    )
+    peer = AdmissionLimiter()
+    peer.configure(1)
+    args = (catalog, "text-reverser", {"raw_text": "ab"})
+    with peer.slot(catalog.root):
+        first, replayed = run_governed_tools_call(*args, idempotency_key="retry-after")
     assert first["isError"] is True and replayed is False
+    assert first["_meta"]["admission"]["status"] == 429
+    assert first["_meta"]["admission"]["retry_after"] == 1
     with pytest.raises(ReceiptError) as missing:
         InvocationReceipts(catalog.root).lookup("retry-after")
     assert missing.value.status == 404
 
-    def succeed(*_args, **_kwargs):
-        calls["n"] += 1
-        return {
-            "content": [{"type": "text", "text": '{"reversed_text": "ba"}'}],
-            "structuredContent": {"reversed_text": "ba"},
-            "isError": False,
-        }
-
-    monkeypatch.setattr(catalog, "call", succeed)
-    second, replayed = run_governed_tools_call(
-        catalog, "text-reverser", {"raw_text": "ab"}, idempotency_key="retry-after"
-    )
+    second, replayed = run_governed_tools_call(*args, idempotency_key="retry-after")
     assert second["isError"] is False and replayed is False
     assert second["structuredContent"] == {"reversed_text": "ba"}
-    assert calls["n"] == 2
+
+
+def test_keyed_tool_failure_quoting_admission_error_is_replayed(tmp_path: Path) -> None:
+    body = (
+        "import os, sys\nfrom pathlib import Path\n"
+        "(Path(os.environ['BLACKHOLE_EFFECT_DIR']) / 'attempt').touch()\n"
+        "sys.exit('upstream refused (429) after accepting the job')\n"
+    )
+    catalog = CapabilityCatalog(_fixture_root(tmp_path, body=body))
+    args = (catalog, "text-reverser", {"raw_text": "once"})
+    first, replayed = run_governed_tools_call(*args, idempotency_key="upstream-error")
+    assert first["isError"] and "refused (502)" in first["content"][0]["text"] and not replayed
+    repeated, replayed = run_governed_tools_call(*args, idempotency_key="upstream-error")
+    assert replayed and repeated["content"] == first["content"]
+    assert len(list(catalog.root.glob(".blackhole-agent/invocation-artifacts/*/attempt"))) == 1
 
 
 def test_handle_http_rpc_publishes_progress_on_session(tmp_path: Path) -> None:

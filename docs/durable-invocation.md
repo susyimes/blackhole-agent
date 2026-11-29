@@ -43,6 +43,12 @@ result includes `_meta.idempotencyReplayed: true`. Sending the header to
 another POST route returns 400 instead of implying retry protection.
 Unkeyed requests retain their existing behavior.
 
+A keyed HTTP or MCP solve reserves one execution slot when its first tool
+starts and holds it across the remaining steps. If the service is already
+full, retry the same key after the HTTP `Retry-After` delay or the number
+of seconds in the MCP result's `_meta.admission.retry_after`. Previews,
+goals already satisfied by the input, and saved responses consume no slot.
+
 Reservations and results are stored in
 `<root>/.blackhole-agent/invocation-receipts.sqlite3`. SQLite transactions
 with full synchronization commit each reservation before execution and

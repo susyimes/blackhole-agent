@@ -115,17 +115,20 @@ import re
 import sys
 import threading
 from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
 
 from blackhole_agent.capability_service import (
     InvocationError,
+    ToolAdmissionError,
     invoke_capability,
     load_invocable_capabilities,
     parse_solve_dry_run,
     solve_goal_request,
 )
+from blackhole_agent.invocation_admission import ADMISSION
 from blackhole_agent.invocation_receipts import (
     InvocationReceipts,
     ReceiptError,
@@ -960,10 +963,7 @@ class CapabilityCatalog:
                 output_listener=output_listener,
             )
         except InvocationError as exc:
-            return {
-                "content": [{"type": "text", "text": f"invocation refused ({exc.status}): {exc.error}"}],
-                "isError": True,
-            }
+            return _call_refusal("invocation", exc)
         output = result["output"]
         return {
             "content": [
@@ -994,10 +994,7 @@ class CapabilityCatalog:
                 dry_run=parse_solve_dry_run(arguments.get("dry_run")),
             )
         except InvocationError as exc:
-            return {
-                "content": [{"type": "text", "text": f"solve refused ({exc.status}): {exc.error}"}],
-                "isError": True,
-            }
+            return _call_refusal("solve", exc)
         return {
             "content": [
                 {"type": "text", "text": json.dumps(result, sort_keys=True, ensure_ascii=True)}
@@ -1243,17 +1240,14 @@ def extract_idempotency_key(params: Mapping[str, Any] | None) -> str | None:
     return raw
 
 
-def _mcp_result_http_status(result: Mapping[str, Any]) -> int:
-    """Map an MCP isError admission refusal to HTTP 429 so receipts drop it."""
-
-    if not result.get("isError"):
-        return 200
-    content = result.get("content")
-    if isinstance(content, list):
-        for item in content:
-            if isinstance(item, Mapping) and "refused (429)" in str(item.get("text") or ""):
-                return 429
-    return 200
+def _call_refusal(action: str, error: InvocationError) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "content": [{"type": "text", "text": f"{action} refused ({error.status}): {error.error}"}],
+        "isError": True,
+    }
+    if isinstance(error, ToolAdmissionError):
+        result["_meta"] = {"admission": {**error.extra, "status": error.status}}
+    return result
 
 
 def run_governed_tools_call(
@@ -1298,8 +1292,10 @@ def run_governed_tools_call(
     payload = arguments if isinstance(arguments, Mapping) else {}
 
     def operation() -> tuple[int, dict[str, Any]]:
-        result = body()
-        return _mcp_result_http_status(result), result
+        with ADMISSION.sequence(catalog.root) if name == SOLVE_TOOL_NAME else nullcontext():
+            result = body()
+        admission = result.get("_meta", {}).get("admission", {})
+        return (429 if result.get("isError") and admission.get("status") == 429 else 200), result
 
     _status, result, replayed = receipts.execute_digest(
         idempotency_key, mcp_call_digest(name, payload), operation

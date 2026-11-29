@@ -3347,12 +3347,10 @@ def build_server(
                     def operation() -> tuple[int, dict[str, Any]]:
                         try:
                             if path == "/solve":
-                                return 200, _solve_http_request(
-                                    service_root,
-                                    body,
-                                    cancel_event=cancel_event,
-                                    dry_run=dry_run,
-                                )
+                                with ADMISSION.sequence(service_root):
+                                    return 200, _solve_http_request(
+                                        service_root, body, cancel_event=cancel_event, dry_run=dry_run,
+                                    )
                             return 200, invoke_capability(
                                 service_root,
                                 body.get("capability_id"),

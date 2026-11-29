@@ -22,7 +22,7 @@ from urllib.request import Request, urlopen
 TOOL = '''import json, os, sys, time, uuid
 from pathlib import Path
 s = json.load(sys.stdin)
-with open(s['events'], 'a', encoding='utf-8') as f:
+with (Path(os.environ.get('BLACKHOLE_EFFECT_DIR', '.')) / 'effects.txt').open('a', encoding='utf-8') as f:
     f.write(s['label'] + '\\n')
     f.flush()
     os.fsync(f.fileno())
@@ -43,10 +43,9 @@ def fixture(root: Path) -> None:
     (tool / "absorption.json").write_text(json.dumps({
         "schema_version": 1, "slug": "append-event", "name": "append event",
         "command": [sys.executable, "tool.py"],
-        "requires": ["events", "label", "gate", "mode"], "provides": ["saved", "token"],
+        "requires": ["label", "gate", "mode"], "provides": ["saved", "token"],
         "cases": [{"input": {
-            "events": str(root / "unused-proof-events.txt"), "label": label,
-            "gate": "", "mode": "ok",
+            "label": label, "gate": "", "mode": "ok",
         }, "expect": {"saved": label}} for label in ("a", "b")],
     }), encoding="utf-8")
     cid = "capability.absorbed-append-event"
@@ -104,10 +103,6 @@ class Server:
             self.process.stdout.close()
 
 
-def counts(events: Path, label: str) -> int:
-    return events.read_text(encoding="utf-8").splitlines().count(label) if events.exists() else 0
-
-
 def wait_for(predicate, seconds=5) -> bool:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -128,11 +123,14 @@ def main() -> dict:
             root = Path(directory)
             fixture(root)
             tool_dir = root / "capabilities" / "absorbed" / "append-event"
-            events = tool_dir / "effects.txt"
+
+            def counts(label):
+                files = [*root.glob(".blackhole-agent/invocation-artifacts/*/effects.txt"), tool_dir / "effects.txt"]
+                return sum(file.read_text(encoding="utf-8").splitlines().count(label) for file in files if file.is_file())
 
             def payload(label, mode="ok"):
                 return {"capability_id": "capability.absorbed-append-event", "input": {
-                    "events": str(events), "label": label,
+                    "label": label,
                     "gate": str(tool_dir / (label + ".release")), "mode": mode,
                 }}
 
@@ -144,7 +142,7 @@ def main() -> dict:
             with ThreadPoolExecutor(max_workers=9) as clients:
                 held = payload("concurrent", "hold")
                 first = clients.submit(request, server.base, "POST", "/invoke", held, "shared-key")
-                started = wait_for(lambda: counts(events, "concurrent") >= 1)
+                started = wait_for(lambda: counts("concurrent") >= 1)
                 duplicates = [clients.submit(
                     request, server.base if i % 2 else peer.base, "POST", "/invoke", held, "shared-key"
                 ) for i in range(6)]
@@ -156,20 +154,20 @@ def main() -> dict:
                 duplicates = [f.result(15) for f in duplicates]
                 replay = request(peer.base, "POST", "/invoke", held, "shared-key")
                 checks["concurrent_admission"] = (
-                    started and early and original[0] == 200 and counts(events, "concurrent") == 1
+                    started and early and original[0] == 200 and counts("concurrent") == 1
                     and all(r[0] == 409 and r[1].get("code") in {"in_progress", "outcome_unknown"}
                             for r in duplicates)
                     and active[1].get("state") == "in_progress"
                 )
-                checks["independent_key_progress"] = independent[0] == 200 and counts(events, "independent") == 1
+                checks["independent_key_progress"] = independent[0] == 200 and counts("independent") == 1
                 checks["cross_process_replay"] = replay[:2] == original[:2]
-                observed["concurrent_append_count"] = counts(events, "concurrent")
+                observed["concurrent_append_count"] = counts("concurrent")
                 observed["duplicate_statuses"] = [r[0] for r in duplicates]
 
                 conflict = request(server.base, "POST", "/invoke", payload("conflict"), "shared-key")
                 checks["payload_conflict"] = (
                     conflict[0] == 409 and conflict[1].get("code") == "idempotency_conflict"
-                    and counts(events, "conflict") == 0
+                    and counts("conflict") == 0
                 )
 
                 # Abandon the HTTP response entirely; recover by key alone.
@@ -177,15 +175,14 @@ def main() -> dict:
                 connection.request("POST", "/invoke", json.dumps(payload("lost")), {
                     "Content-Type": "application/json", "Idempotency-Key": "lost-key",
                 })
+                # Let the operation settle before abandoning the unread response.
+                # An earlier disconnect explicitly cancels the tool.
+                wait_for(lambda: request(server.base, "GET", "/invocations/lost-key")[1].get("state") == "completed")
                 connection.close()
-                wait_for(lambda: counts(events, "lost") >= 1)
                 receipt = request(server.base, "GET", "/invocations/lost-key")
-                if receipt[0] == 200:
-                    wait_for(lambda: request(server.base, "GET", "/invocations/lost-key")[1].get("state") == "completed")
-                    receipt = request(server.base, "GET", "/invocations/lost-key")
                 recovered = request(server.base, "POST", "/invoke", payload("lost"), "lost-key")
                 checks["lost_response_recovery"] = (
-                    counts(events, "lost") == 1 and recovered[0] == 200
+                    counts("lost") == 1 and recovered[0] == 200
                     and receipt[1].get("response") == recovered[1]
                     and recovered[2].get("Idempotency-Replayed") == "true"
                 )
@@ -193,12 +190,12 @@ def main() -> dict:
                 failure = request(server.base, "POST", "/invoke", payload("failed", "fail"), "failed-key")
                 failed_replay = request(peer.base, "POST", "/invoke", payload("failed", "fail"), "failed-key")
                 checks["failed_effect_not_retried"] = (
-                    failure[0] == 502 and failure[:2] == failed_replay[:2] and counts(events, "failed") == 1
+                    failure[0] == 502 and failure[:2] == failed_replay[:2] and counts("failed") == 1
                 )
 
                 crashing = payload("crash", "hold")
                 pending = clients.submit(request, server.base, "POST", "/invoke", crashing, "crash-key")
-                crash_started = wait_for(lambda: counts(events, "crash") >= 1)
+                crash_started = wait_for(lambda: counts("crash") >= 1)
                 server.stop()
                 peer.stop()
                 (tool_dir / "crash.release").touch()
@@ -208,22 +205,22 @@ def main() -> dict:
                 unknown = request(server.base, "GET", "/invocations/crash-key")
                 refused = request(server.base, "POST", "/invoke", crashing, "crash-key")
                 restarted = request(server.base, "POST", "/invoke", held, "shared-key")
-                checks["restart_response_replay"] = restarted[:2] == original[:2] and counts(events, "concurrent") == 1
+                checks["restart_response_replay"] = restarted[:2] == original[:2] and counts("concurrent") == 1
                 restarted_failure = request(server.base, "POST", "/invoke", payload("failed", "fail"), "failed-key")
-                checks["restart_error_replay"] = restarted_failure[:2] == failure[:2] and counts(events, "failed") == 1
+                checks["restart_error_replay"] = restarted_failure[:2] == failure[:2] and counts("failed") == 1
                 checks["crash_outcome_reconciliation"] = (
                     crash_started and unknown[1].get("state") == "outcome_unknown"
                     and refused[0] == 409 and refused[1].get("code") == "outcome_unknown"
-                    and counts(events, "crash") == 1
+                    and counts("crash") == 1
                 )
-                observed["crash_append_count"] = counts(events, "crash")
+                observed["crash_append_count"] = counts("crash")
                 observed["crash_retry"] = {"status": refused[0], "code": refused[1].get("code")}
                 # Distinct new work still executes after the interrupted call.
                 healthy = request(server.base, "POST", "/invoke", payload("after-crash"), "new-key")
-                checks["post_crash_progress"] = healthy[0] == 200 and counts(events, "after-crash") == 1
+                checks["post_crash_progress"] = healthy[0] == 200 and counts("after-crash") == 1
 
                 invalid = request(server.base, "POST", "/invoke", payload("invalid"), "../invalid")
-                checks["invalid_key_refusal"] = invalid[0] == 400 and counts(events, "invalid") == 0
+                checks["invalid_key_refusal"] = invalid[0] == 400 and counts("invalid") == 0
                 keyed_solve = request(server.base, "POST", "/solve", {
                     "initial_state": {"saved": "already"}, "goal": ["saved"],
                 }, "solve-already-key")
@@ -245,11 +242,11 @@ def main() -> dict:
                 connection.putheader("Idempotency-Key", "second-key")
                 connection.endheaders(raw)
                 response = connection.getresponse()
-                checks["multiple_key_refusal"] = response.status == 400 and counts(events, "multiple-keys") == 0
+                checks["multiple_key_refusal"] = response.status == 400 and counts("multiple-keys") == 0
                 response.read()
                 connection.close()
                 unkeyed = [request(server.base, "POST", "/invoke", payload("unkeyed")) for _ in range(2)]
-                checks["unkeyed_compatibility"] = all(r[0] == 200 for r in unkeyed) and counts(events, "unkeyed") == 2
+                checks["unkeyed_compatibility"] = all(r[0] == 200 for r in unkeyed) and counts("unkeyed") == 2
 
             observed["checks"] = checks
             return {"passed": all(checks.values()), "observed": observed}
