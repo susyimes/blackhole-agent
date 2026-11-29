@@ -493,6 +493,7 @@ def _run_shell(
 
 
 ACTIVE_CAPABILITY_ENV = "BLACKHOLE_CAPABILITY_ID"
+REPO_ROOT_ENV = "BLACKHOLE_REPO_ROOT"
 COMPOSED_ENTRY = "blackhole_agent.capability_compounder:builtin_execute_composed_capability"
 # Tags that mark combinatorial stack growth rather than primitive behavior units.
 STACK_GROWTH_TAGS = frozenset({"composed", "promoted", "hierarchical", "meta", "superstack", "dynamic", "synthesized"})
@@ -13744,7 +13745,7 @@ def run_capability(
             cwd=cwd,
             command_runner=command_runner,
             timeout=timeout,
-            env=active_env,
+            env={**active_env, REPO_ROOT_ENV: str(cwd.resolve())},
         )
         command_tuple = ("shell", command_text)
         kind = "proof"

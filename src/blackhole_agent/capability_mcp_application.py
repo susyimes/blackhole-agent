@@ -163,11 +163,11 @@ def make_mcp_step(
     )
 
 
-def mcp_application_steps() -> dict[str, ApplicationStep]:
+def mcp_application_steps(path: Path | None = None) -> dict[str, ApplicationStep]:
     """Canonical live MCP steps plus any persisted extras."""
 
     steps = {MCP_SHA256_ID: make_mcp_step()}
-    for record in load_persisted_mcp_step_records():
+    for record in load_persisted_mcp_step_records(path):
         capability_id = str(record.get("capability_id") or "").strip()
         tool_name = str(record.get("tool_name") or "").strip()
         requires = [str(key) for key in (record.get("requires") or ()) if str(key).strip()]

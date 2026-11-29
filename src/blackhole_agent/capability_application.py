@@ -444,94 +444,50 @@ def plan_member_is_sound(ledger: CapabilityLedger, capability_id: str) -> bool:
 def build_application_registry(
     ledger: CapabilityLedger,
     *,
+    repo_root: Path | None = None,
     hide: Sequence[str] = (),
     include_synthesized: bool = False,
     include_absorbed: bool = False,
 ) -> dict[str, ApplicationStep]:
-    """The planning surface: registered steps whose capability is proved live.
-
-    A capability that is absent from the ledger or whose proof stamp is red is
-    excluded — the planner may never plan over unproved behavior. ``hide``
-    additionally removes proved capabilities; this is how planner honesty is
-    falsified (a hidden capability must make dependent tasks unplannable).
-
-    ``include_synthesized=True`` additionally folds in the durably persisted
-    synthesized steps (``capabilities/synthesized-steps.json``) whose
-    capability is proved in the ledger — the grown frontier after generative
-    growth. ``include_absorbed=True`` likewise folds in durably persisted
-    absorbed steps (``capabilities/absorbed-steps.json``) vendored from
-    external tools, typed key-bridges whose producer and consumer are both
-    proved, and live MCP application steps plus MCP key-bridges whose
-    endpoints are proved. Default watchdog, recovery, and fragility calls
-    stay on the base registry so pre-growth proofs keep their exact
-    semantics; the absorbed reliability plane watches absorbed composition
-    goals separately, the MCP reliability plane watches mixed MCP+absorbed
-    goals so a hidden MCP hop is named drift, the absorbed recovery plane
-    heals a red producer or consumer on the absorbed surface, the MCP
-    recovery plane heals a red MCP hop so the mixed composition re-solves,
-    the MCP fragility plane scores that hop as a SPOF in blast radius, the
-    MCP stack-health plane fails the mixed stack grade when that hop is
-    red, the MCP stack-repair plane restores that grade after a healable
-    hop, the absorbed stack-health plane fails the mixed absorbed stack
-    grade when a producer is red, and the absorbed stack-repair plane
-    restores that grade after a healable producer.
-    """
-
+    """Load proved steps from the selected workspace. Hiding an endpoint also hides its bridges."""
     hidden = set(hide)
-    registry = {
-        capability_id: step
-        for capability_id, step in APPLICATION_STEPS.items()
-        if capability_id not in hidden and _capability_proved(ledger, capability_id)
-    }
+    registry: dict[str, ApplicationStep] = {}
+
+    def visible(capability_id: str) -> bool:
+        return capability_id not in hidden and _capability_proved(ledger, capability_id)
+
+    def add_steps(steps: Mapping[str, ApplicationStep]) -> None:
+        registry.update((name, step) for name, step in steps.items() if visible(name))
+
+    add_steps(APPLICATION_STEPS)
+    if not (include_synthesized or include_absorbed):
+        return registry
+
+    from blackhole_agent.capability_absorption import load_persisted_absorbed_steps, resolve_repo_root
+
+    root = resolve_repo_root(repo_root)
+    catalog = root / "capabilities"
     if include_synthesized:
         from blackhole_agent.capability_synthesis import load_persisted_synthesized_steps
 
-        for capability_id, step in load_persisted_synthesized_steps().items():
-            if capability_id not in hidden and _capability_proved(ledger, capability_id):
-                registry[capability_id] = step
+        add_steps(load_persisted_synthesized_steps(catalog / "synthesized-steps.json"))
     if include_absorbed:
-        from blackhole_agent.capability_absorption import load_persisted_absorbed_steps
-        from blackhole_agent.capability_absorbed_composition import (
-            load_persisted_bridge_records,
-            load_persisted_bridge_steps,
-        )
+        from blackhole_agent.capability_absorbed_composition import load_persisted_bridge_records, make_bridge_step
 
-        for capability_id, step in load_persisted_absorbed_steps().items():
-            if capability_id not in hidden and _capability_proved(ledger, capability_id):
-                registry[capability_id] = step
-        bridge_records = {
-            str(item.get("bridge_id") or ""): item for item in load_persisted_bridge_records()
-        }
-        for capability_id, step in load_persisted_bridge_steps().items():
-            record = bridge_records.get(capability_id) or {}
-            producer_id = str(record.get("producer_id") or "")
-            consumer_id = str(record.get("consumer_id") or "")
-            if capability_id in hidden or producer_id in hidden or consumer_id in hidden:
-                continue
-            if _capability_proved(ledger, producer_id) and _capability_proved(ledger, consumer_id):
-                registry[capability_id] = step
+        def add_bridges(records: Sequence[Mapping[str, Any]]) -> None:
+            by_id = {str(row["bridge_id"]): row for row in records if row.get("bridge_id")}
+            for name, row in by_id.items():
+                if name not in hidden and visible(row.get("producer_id", "")) and visible(row.get("consumer_id", "")):
+                    registry[name] = make_bridge_step(row)
+
+        add_steps(load_persisted_absorbed_steps(repo_root=root))
+        add_bridges(load_persisted_bridge_records(catalog / "absorbed-bridges.json"))
         try:
-            from blackhole_agent.capability_mcp_application import (
-                load_persisted_mcp_bridge_records,
-                load_persisted_mcp_bridge_steps,
-                mcp_application_steps,
-            )
-        except Exception:  # noqa: BLE001 - MCP surface is optional until registered
+            from blackhole_agent.capability_mcp_application import load_persisted_mcp_bridge_records, mcp_application_steps
+        except Exception:  # noqa: BLE001 - MCP is optional.
             return registry
-        for capability_id, step in mcp_application_steps().items():
-            if capability_id not in hidden and _capability_proved(ledger, capability_id):
-                registry[capability_id] = step
-        mcp_bridge_records = {
-            str(item.get("bridge_id") or ""): item for item in load_persisted_mcp_bridge_records()
-        }
-        for capability_id, step in load_persisted_mcp_bridge_steps().items():
-            record = mcp_bridge_records.get(capability_id) or {}
-            producer_id = str(record.get("producer_id") or "")
-            consumer_id = str(record.get("consumer_id") or "")
-            if capability_id in hidden or producer_id in hidden or consumer_id in hidden:
-                continue
-            if _capability_proved(ledger, producer_id) and _capability_proved(ledger, consumer_id):
-                registry[capability_id] = step
+        add_steps(mcp_application_steps(catalog / "mcp-application-steps.json"))
+        add_bridges(load_persisted_mcp_bridge_records(catalog / "mcp-bridges.json"))
     return registry
 
 

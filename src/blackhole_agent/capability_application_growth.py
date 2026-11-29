@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 
 from blackhole_agent.capability_absorption import (
     _digest,
+    default_persist_path,
     load_persisted_records,
     prove_absorbed_capability,
 )
@@ -917,6 +918,7 @@ def _live_registry(repo_root: Path, *, hide: Sequence[str] = ()) -> dict[str, An
     ledger = load_ledger(default_ledger_path(repo_root))
     return build_application_registry(
         ledger,
+        repo_root=repo_root,
         hide=hide,
         include_synthesized=True,
         include_absorbed=True,
@@ -1030,7 +1032,7 @@ def _covering_hide(repo_root: Path) -> tuple[str, ...]:
     ledger = load_ledger(default_ledger_path(repo_root))
     if WINNER_CAPABILITY_ID in ledger.capabilities:
         return (WINNER_CAPABILITY_ID,)
-    records = {str(item.get("slug")): item for item in load_persisted_records()}
+    records = {str(item.get("slug")): item for item in load_persisted_records(default_persist_path(repo_root))}
     capability_id = str((records.get(WINNER_SLUG) or {}).get("capability_id") or "")
     return (capability_id,) if capability_id else ()
 
@@ -1268,7 +1270,7 @@ def verify_application_growth_plane(report_dir: Path, *, repo_root: Path = REPO_
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == WINNER_SLUG
-    live_proof = prove_absorbed_capability(WINNER_SLUG)
+    live_proof = prove_absorbed_capability(WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     ok = digest_ok and catalog_ok and grade_ok and winner_ok and live_ok
     return {
@@ -1645,7 +1647,7 @@ def verify_application_live_growth_plane(report_dir: Path, *, repo_root: Path = 
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == WINNER_SLUG
-    live_proof = prove_absorbed_capability(WINNER_SLUG)
+    live_proof = prove_absorbed_capability(WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_live_growth_plane"
     ok = digest_ok and catalog_ok and grade_ok and winner_ok and live_ok and kind_ok
@@ -2060,7 +2062,7 @@ def verify_application_registry_growth_plane(report_dir: Path, *, repo_root: Pat
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == REGISTRY_WINNER_SLUG
-    live_proof = prove_absorbed_capability(REGISTRY_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(REGISTRY_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_registry_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -2514,7 +2516,7 @@ def verify_application_live_fetch_growth_plane(report_dir: Path, *, repo_root: P
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == LIVE_FETCH_WINNER_SLUG
-    live_proof = prove_absorbed_capability(LIVE_FETCH_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(LIVE_FETCH_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_live_fetch_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -3072,7 +3074,7 @@ def verify_application_runtime_deps_growth_plane(report_dir: Path, *, repo_root:
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == RUNTIME_DEPS_WINNER_SLUG
-    live_proof = prove_absorbed_capability(RUNTIME_DEPS_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(RUNTIME_DEPS_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_runtime_deps_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -3549,7 +3551,7 @@ def verify_application_node_runtime_deps_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == NODE_RUNTIME_DEPS_WINNER_SLUG
-    live_proof = prove_absorbed_capability(NODE_RUNTIME_DEPS_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(NODE_RUNTIME_DEPS_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_node_runtime_deps_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -4222,7 +4224,7 @@ def _verify_node_export_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == spec["winner_slug"]
-    live_proof = prove_absorbed_capability(str(spec["winner_slug"]))
+    live_proof = prove_absorbed_capability(str(spec["winner_slug"]), repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == f"capability_application_{spec['stem']}_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -4808,7 +4810,7 @@ def verify_application_node_class_static_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == NODE_CLASS_STATIC_WINNER_SLUG
-    live_proof = prove_absorbed_capability(NODE_CLASS_STATIC_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(NODE_CLASS_STATIC_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_node_class_static_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -5314,7 +5316,7 @@ def verify_application_node_named_class_static_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == NODE_NAMED_CLASS_STATIC_WINNER_SLUG
-    live_proof = prove_absorbed_capability(NODE_NAMED_CLASS_STATIC_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(NODE_NAMED_CLASS_STATIC_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_node_named_class_static_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -5820,7 +5822,7 @@ def verify_application_node_named_class_instance_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == NODE_NAMED_CLASS_INSTANCE_WINNER_SLUG
-    live_proof = prove_absorbed_capability(NODE_NAMED_CLASS_INSTANCE_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(NODE_NAMED_CLASS_INSTANCE_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_node_named_class_instance_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -6353,7 +6355,7 @@ def verify_application_node_named_class_construct_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == NODE_NAMED_CLASS_CONSTRUCT_WINNER_SLUG
-    live_proof = prove_absorbed_capability(NODE_NAMED_CLASS_CONSTRUCT_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(NODE_NAMED_CLASS_CONSTRUCT_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_node_named_class_construct_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -6885,7 +6887,7 @@ def verify_application_python_class_instance_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == PYTHON_CLASS_INSTANCE_WINNER_SLUG
-    live_proof = prove_absorbed_capability(PYTHON_CLASS_INSTANCE_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(PYTHON_CLASS_INSTANCE_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_python_class_instance_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -7412,7 +7414,7 @@ def verify_application_python_class_static_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == PYTHON_CLASS_STATIC_WINNER_SLUG
-    live_proof = prove_absorbed_capability(PYTHON_CLASS_STATIC_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(PYTHON_CLASS_STATIC_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_python_class_static_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -7964,7 +7966,7 @@ def verify_application_python_nested_namespace_class_static_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == PYTHON_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG
-    live_proof = prove_absorbed_capability(PYTHON_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(PYTHON_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_python_nested_namespace_class_static_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -8533,7 +8535,7 @@ def verify_application_python_nested_namespace_class_instance_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG
-    live_proof = prove_absorbed_capability(PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_python_nested_namespace_class_instance_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -9110,7 +9112,7 @@ def verify_application_python_deep_nested_namespace_class_instance_growth_plane(
     winner_ok = (report.get("grown") or {}).get(
         "winner_slug"
     ) == PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG
-    live_proof = prove_absorbed_capability(PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = (
         report.get("kind") == "capability_application_python_deep_nested_namespace_class_instance_growth_plane"
@@ -9716,7 +9718,7 @@ def verify_application_python_nested_namespace_function_growth_plane(
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = (report.get("grown") or {}).get("winner_slug") == PYTHON_NESTED_NAMESPACE_FUNCTION_WINNER_SLUG
-    live_proof = prove_absorbed_capability(PYTHON_NESTED_NAMESPACE_FUNCTION_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(PYTHON_NESTED_NAMESPACE_FUNCTION_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_python_nested_namespace_function_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -10329,7 +10331,7 @@ def verify_application_python_deep_nested_namespace_function_growth_plane(
     winner_ok = (
         (report.get("grown") or {}).get("winner_slug") == PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_WINNER_SLUG
     )
-    live_proof = prove_absorbed_capability(PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_python_deep_nested_namespace_function_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -10951,7 +10953,7 @@ def verify_application_python_deep_nested_namespace_class_static_growth_plane(
     winner_ok = (
         (report.get("grown") or {}).get("winner_slug") == PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG
     )
-    live_proof = prove_absorbed_capability(PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_python_deep_nested_namespace_class_static_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -11587,7 +11589,7 @@ def verify_application_python_triple_nested_namespace_class_static_growth_plane(
     winner_ok = (
         (report.get("grown") or {}).get("winner_slug") == PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG
     )
-    live_proof = prove_absorbed_capability(PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_python_triple_nested_namespace_class_static_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
@@ -12238,7 +12240,9 @@ def verify_application_python_quadruple_nested_namespace_class_static_growth_pla
         (report.get("grown") or {}).get("winner_slug")
         == PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG
     )
-    live_proof = prove_absorbed_capability(PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(
+        PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG, repo_root=repo_root,
+    )
     live_ok = bool(live_proof.get("ok"))
     kind_ok = (
         report.get("kind") == "capability_application_python_quadruple_nested_namespace_class_static_growth_plane"
@@ -12901,7 +12905,9 @@ def verify_application_python_quintuple_nested_namespace_class_instance_growth_p
         (report.get("grown") or {}).get("winner_slug")
         == PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG
     )
-    live_proof = prove_absorbed_capability(PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(
+        PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG, repo_root=repo_root,
+    )
     live_ok = bool(live_proof.get("ok"))
     kind_ok = (
         report.get("kind") == "capability_application_python_quintuple_nested_namespace_class_instance_growth_plane"
@@ -13566,7 +13572,9 @@ def verify_application_python_quintuple_nested_namespace_class_static_growth_pla
         (report.get("grown") or {}).get("winner_slug")
         == PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG
     )
-    live_proof = prove_absorbed_capability(PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(
+        PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG, repo_root=repo_root,
+    )
     live_ok = bool(live_proof.get("ok"))
     kind_ok = (
         report.get("kind") == "capability_application_python_quintuple_nested_namespace_class_static_growth_plane"
@@ -14232,7 +14240,9 @@ def verify_application_python_sextuple_nested_namespace_class_static_growth_plan
         (report.get("grown") or {}).get("winner_slug")
         == PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG
     )
-    live_proof = prove_absorbed_capability(PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(
+        PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_SLUG, repo_root=repo_root,
+    )
     live_ok = bool(live_proof.get("ok"))
     kind_ok = (
         report.get("kind") == "capability_application_python_sextuple_nested_namespace_class_static_growth_plane"
@@ -14867,7 +14877,9 @@ def verify_application_python_sextuple_nested_namespace_class_instance_growth_pl
         (report.get("grown") or {}).get("winner_slug")
         == PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG
     )
-    live_proof = prove_absorbed_capability(PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG)
+    live_proof = prove_absorbed_capability(
+        PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_SLUG, repo_root=repo_root,
+    )
     live_ok = bool(live_proof.get("ok"))
     kind_ok = (
         report.get("kind") == "capability_application_python_sextuple_nested_namespace_class_instance_growth_plane"

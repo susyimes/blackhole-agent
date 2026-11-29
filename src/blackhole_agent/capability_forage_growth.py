@@ -37,14 +37,8 @@ from typing import Any, Mapping, Sequence
 
 from blackhole_agent.capability_absorption import (
     _digest,
-    load_persisted_records,
+    check_absorbed_goal,
     prove_absorbed_capability,
-)
-from blackhole_agent.capability_application import (
-    ApplicationTask,
-    build_application_registry,
-    plan_application_task,
-    run_application_task,
 )
 from blackhole_agent.capability_compounder import (
     Capability,
@@ -290,51 +284,6 @@ def match_forage_goal(
     return result
 
 
-def _goal_task(record: Mapping[str, Any]) -> ApplicationTask:
-    case = (record.get("cases") or [{}])[0]
-    return ApplicationTask(
-        id=f"forage-growth-{record.get('slug')}",
-        description=f"Goal requiring foraged '{record.get('slug')}' output.",
-        initial_state=dict(case.get("input") or {}),
-        goal=tuple(str(key) for key in record.get("provides") or ()),
-        oracle=dict(case.get("expect") or {}),
-    )
-
-
-def _honesty(slug: str, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
-    records = {str(item.get("slug")): item for item in load_persisted_records()}
-    record = records.get(slug)
-    if record is None:
-        return {
-            "ok": False,
-            "unplannable_before": False,
-            "grown_plan_solved": False,
-            "ablation_unplannable": False,
-            "error": f"no absorbed record: {slug}",
-        }
-    capability_id = str(record["capability_id"])
-    task = _goal_task(record)
-    ledger = load_ledger(default_ledger_path(repo_root))
-    hidden = build_application_registry(
-        ledger, hide=[capability_id], include_synthesized=True, include_absorbed=True
-    )
-    grown = build_application_registry(ledger, include_synthesized=True, include_absorbed=True)
-    unplannable_before = plan_application_task(task, hidden) is None
-    grown_result = run_application_task(task, grown)
-    grown_plan_solved = bool(
-        grown_result.get("ok") and grown_result.get("plan") and capability_id in (grown_result.get("plan") or [])
-    )
-    ablation_unplannable = plan_application_task(task, hidden) is None
-    return {
-        "ok": unplannable_before and grown_plan_solved and ablation_unplannable,
-        "unplannable_before": unplannable_before,
-        "grown_plan_solved": grown_plan_solved,
-        "ablation_unplannable": ablation_unplannable,
-        "capability_id": capability_id,
-        "plan": grown_result.get("plan"),
-    }
-
-
 def _scenario_grades(catalog: Mapping[str, Any], *, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     items = list(catalog.get("items") or [])
     absorbed = sorted(HERMETIC_ABSORBED_SLUGS)
@@ -417,7 +366,7 @@ def run_forage_growth_plane(
         )
         forage_result = dict(selected.get("forage") or {"ok": False})
         if forage_result.get("ok"):
-            honesty = _honesty(WINNER_SLUG, repo_root)
+            honesty = check_absorbed_goal(WINNER_SLUG, repo_root)
     grade = {
         "trend_decoy_wins": bool(scenarios["trend_decoy_wins"]),
         "lying_catalog_picks_decoy": bool(scenarios["lying_catalog_picks_decoy"]),
@@ -504,7 +453,7 @@ def verify_forage_growth_plane(report_dir: Path, *, repo_root: Path = REPO_ROOT)
     recorded_grade = dict(report.get("grade") or {})
     grade_ok = recorded_grade == expected_grade and bool(recorded_grade.get("ok"))
     winner_ok = ((report.get("scenarios") or {}).get("matched") or {}).get("winner") == WINNER_SLUG
-    live_proof = prove_absorbed_capability(WINNER_SLUG)
+    live_proof = prove_absorbed_capability(WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     ok = digest_ok and catalog_ok and grade_ok and winner_ok and live_ok
     return {

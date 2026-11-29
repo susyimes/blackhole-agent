@@ -52,6 +52,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -63,6 +64,7 @@ from blackhole_agent.capability_application import (
     run_application_task,
 )
 from blackhole_agent.capability_compounder import (
+    REPO_ROOT_ENV,
     Capability,
     CapabilityLedger,
     CapabilityRunResult,
@@ -87,27 +89,19 @@ PERSIST_PATH = REPO_ROOT / "capabilities" / "absorbed-steps.json"
 MANIFEST_NAME = "absorption.json"
 FIXTURE_TOOL = REPO_ROOT / "tests" / "fixtures" / "external_tools" / "text-reverser"
 
-REPO_ROOT_ENV = "BLACKHOLE_REPO_ROOT"
+def resolve_repo_root(repo_root: Path | None = None) -> Path:
+    """An explicit workspace takes precedence over the operator's process default."""
+    if repo_root is None:
+        repo_root = Path(os.environ.get(REPO_ROOT_ENV, "").strip() or REPO_ROOT)
+    return Path(repo_root).resolve()
 
 
-def _default_repo_root() -> Path:
-    """Root for default absorbed-state paths.
-
-    Goal-driven foraging absorbs into a caller-chosen workspace; proof
-    subprocesses (``uv run python -c ...``) re-import this module fresh, so
-    the root travels through the environment instead of call arguments.
-    """
-
-    override = os.environ.get(REPO_ROOT_ENV, "").strip()
-    return Path(override) if override else REPO_ROOT
+def default_absorbed_root(repo_root: Path | None = None) -> Path:
+    return resolve_repo_root(repo_root) / "capabilities" / "absorbed"
 
 
-def default_absorbed_root() -> Path:
-    return _default_repo_root() / "capabilities" / "absorbed"
-
-
-def default_persist_path() -> Path:
-    return _default_repo_root() / "capabilities" / "absorbed-steps.json"
+def default_persist_path(repo_root: Path | None = None) -> Path:
+    return resolve_repo_root(repo_root) / "capabilities" / "absorbed-steps.json"
 
 
 SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
@@ -596,6 +590,13 @@ def load_persisted_records(path: Path | None = None) -> list[dict[str, Any]]:
     return [dict(record) for record in records]
 
 
+def _persisted_record(slug: str, path: Path) -> dict[str, Any] | None:
+    for record in reversed(load_persisted_records(path)):
+        if record.get("slug") == slug:
+            return record
+    return None
+
+
 def _write_persisted_records(records: Sequence[Mapping[str, Any]], path: Path | None = None) -> bool:
     """Idempotently persist absorbed-step records. Returns True when rewritten."""
 
@@ -692,13 +693,14 @@ def _prove_record(
 def prove_absorbed_capability(
     slug: str,
     *,
+    repo_root: Path | None = None,
     persist_path: Path | None = None,
     vendored_root: Path | None = None,
 ) -> dict[str, Any]:
     """Re-prove one absorbed capability from its durable record and vendored tree."""
 
-    records = {str(record.get("slug")): record for record in load_persisted_records(persist_path)}
-    record = records.get(slug)
+    root = resolve_repo_root(repo_root)
+    record = _persisted_record(slug, persist_path or default_persist_path(root))
     if record is None:
         return {
             "ok": False,
@@ -708,7 +710,7 @@ def prove_absorbed_capability(
             "tree_digest_match": False,
             "cases_pass": False,
         }
-    vendored_dir = durable_read_path((vendored_root or default_absorbed_root()) / slug)
+    vendored_dir = durable_read_path((vendored_root or default_absorbed_root(root)) / slug)
     return _prove_record(record, vendored_dir)
 
 
@@ -726,8 +728,7 @@ def _prove_registered_absorbed(
     capability_id: str,
     slug: str,
     *,
-    persist_path: Path,
-    vendored_root: Path,
+    repo_root: Path,
 ) -> tuple[CapabilityLedger, CapabilityRunResult]:
     """Stamp an absorbed ledger entry from an in-process vendored proof.
 
@@ -738,9 +739,7 @@ def _prove_registered_absorbed(
     creating a throwaway environment.
     """
 
-    proof = prove_absorbed_capability(
-        slug, persist_path=persist_path, vendored_root=vendored_root
-    )
+    proof = prove_absorbed_capability(slug, repo_root=repo_root)
     ok = bool(
         proof.get("ok")
         and proof.get("record_digest_match")
@@ -759,25 +758,8 @@ def _prove_registered_absorbed(
         )
     )
     now = utc_now_iso()
-    capability = ledger.capabilities[capability_id]
-    ledger.capabilities[capability_id] = Capability(
-        id=capability.id,
-        name=capability.name,
-        description=capability.description,
-        kind=capability.kind,
-        entry=capability.entry,
-        proof_command=capability.proof_command,
-        dependencies=capability.dependencies,
-        behavior_paths=capability.behavior_paths,
-        capability_delta=capability.capability_delta,
-        tags=capability.tags,
-        created_at=capability.created_at,
-        updated_at=now,
-        source_mission_id=capability.source_mission_id,
-        source_milestone=capability.source_milestone,
-        last_proved_at=now,
-        last_proof_exit_code=exit_code,
-        resource_quarantine=capability.resource_quarantine,
+    ledger.capabilities[capability_id] = replace(
+        ledger.capabilities[capability_id], updated_at=now, last_proved_at=now, last_proof_exit_code=exit_code,
     )
     ledger.updated_at = now
     return ledger, CapabilityRunResult(
@@ -892,7 +874,7 @@ def reseal_absorbed_records(
 
 def sync_green_absorbed_capabilities(
     *,
-    repo_root: Path = REPO_ROOT,
+    repo_root: Path | None = None,
     persist_path: Path | None = None,
 ) -> dict[str, Any]:
     """Register every absorbed record whose live proof is green onto the ledger.
@@ -902,6 +884,8 @@ def sync_green_absorbed_capabilities(
     invocable instead of sitting only in ``absorbed-steps.json``.
     """
 
+    repo_root = resolve_repo_root(repo_root)
+    persist_path = persist_path or default_persist_path(repo_root)
     ledger_path = default_ledger_path(repo_root)
     ledger = load_ledger(ledger_path)
     restored: list[str] = []
@@ -909,7 +893,7 @@ def sync_green_absorbed_capabilities(
     now = utc_now_iso()
     for record in load_persisted_records(persist_path):
         slug = str(record.get("slug") or "")
-        proof = prove_absorbed_capability(slug, persist_path=persist_path)
+        proof = prove_absorbed_capability(slug, repo_root=repo_root, persist_path=persist_path)
         if not proof.get("ok"):
             skipped.append(slug)
             continue
@@ -969,7 +953,7 @@ def sync_green_absorbed_capabilities(
 def absorb_external_capability(
     source_path: Path,
     *,
-    repo_root: Path = REPO_ROOT,
+    repo_root: Path | None = None,
     origin: Mapping[str, Any] | None = None,
     ledger_path: Path | None = None,
     timeout: int = 120,
@@ -983,6 +967,7 @@ def absorb_external_capability(
     live ledger. Idempotent: re-absorbing an unchanged tool rewrites nothing.
     """
 
+    repo_root = resolve_repo_root(repo_root)
     manifest = load_manifest(source_path)
     slug = str(manifest["slug"])
     capability_id = capability_id_for_slug(slug)
@@ -1063,13 +1048,7 @@ def absorb_external_capability(
     ledger = register_capability(ledger, capability, replace=True)
     save_ledger(resolved_ledger_path, ledger)
     _ = timeout  # public signature; in-process proof is bounded by CASE_TIMEOUT_SECONDS
-    ledger, proof = _prove_registered_absorbed(
-        ledger,
-        capability_id,
-        slug,
-        persist_path=persist_path,
-        vendored_root=Path(repo_root) / "capabilities" / "absorbed",
-    )
+    ledger, proof = _prove_registered_absorbed(ledger, capability_id, slug, repo_root=repo_root)
     save_ledger(resolved_ledger_path, ledger)
     return {
         "ok": proof.ok,
@@ -1088,7 +1067,9 @@ def absorb_external_capability(
 # ---------------------------------------------------------------------------
 
 
-def load_persisted_absorbed_steps(path: Path | None = None) -> dict[str, ApplicationStep]:
+def load_persisted_absorbed_steps(
+    path: Path | None = None, *, repo_root: Path | None = None,
+) -> dict[str, ApplicationStep]:
     """Rebuild invocable application steps from the persisted absorbed records.
 
     The persisted record plus the vendored tree *is* the capability; honesty
@@ -1096,13 +1077,15 @@ def load_persisted_absorbed_steps(path: Path | None = None) -> dict[str, Applica
     against the digest-checked vendored snapshot.
     """
 
+    root = resolve_repo_root(repo_root)
+    vendored_root = default_absorbed_root(root)
     steps: dict[str, ApplicationStep] = {}
-    for record in load_persisted_records(path):
+    for record in load_persisted_records(path or default_persist_path(root)):
         slug = str(record["slug"])
         command = [str(part) for part in record["command"]]
         requires = tuple(str(key) for key in record["requires"])
         provides = tuple(str(key) for key in record["provides"])
-        vendored_dir = durable_read_path(default_absorbed_root() / slug)
+        vendored_dir = durable_read_path(vendored_root / slug)
 
         def invoke(
             state: Mapping[str, Any],
@@ -1169,71 +1152,61 @@ def _first_vendored_file(vendored_dir: Path) -> Path:
     raise ValueError(f"vendored tree has no files: {vendored_dir}")
 
 
-def run_absorption_scenario(slug: str, output_dir: Path | None = None) -> dict[str, Any]:
-    """Run the sealed end-to-end honesty scenario for one absorbed capability.
+def _check_absorption_plan(
+    root: Path, task: ApplicationTask, capability_id: str,
+) -> tuple[list[str] | None, dict[str, bool]]:
+    ledger = load_ledger(default_ledger_path(root))
 
-    Honesty chain: the absorbed goal is honestly unplannable with the
-    capability hidden (pre-absorption), plans and executes to the oracle with
-    it visible (post-absorption), is unplannable again under ablation, a
-    tampered vendored tree fails its proof, and a hand-edited persistence
-    record fails its record digest. Works for any persisted absorbed record —
-    fixture or live-cloned external repository alike.
-    """
+    def registry(hide: Sequence[str] = ()) -> dict[str, ApplicationStep]:
+        return build_application_registry(
+            ledger, repo_root=root, hide=hide, include_synthesized=True, include_absorbed=True,
+        )
 
-    records = {str(item.get("slug")): item for item in load_persisted_records()}
-    record = records.get(slug)
+    before = plan_application_task(task, registry([capability_id]))
+    result = run_application_task(task, registry())
+    after = plan_application_task(task, registry([capability_id]))
+    return result["plan"], {
+        "unplannable_before": before is None,
+        "grown_plan_solved": bool(result["ok"] and capability_id in (result["plan"] or [])),
+        "ablation_unplannable": after is None,
+    }
+
+
+def check_absorbed_goal(slug: str, repo_root: Path) -> dict[str, Any]:
+    """Replay the first frozen goal with and without this workspace's installed package."""
+    record = _persisted_record(slug, default_persist_path(repo_root))
+    if record is None:
+        return {
+            "ok": False, "unplannable_before": False, "grown_plan_solved": False,
+            "ablation_unplannable": False, "error": f"no absorbed record: {slug}",
+        }
+    capability_id = str(record["capability_id"])
+    plan, checks = _check_absorption_plan(repo_root, _absorption_task(record), capability_id)
+    return {"ok": all(checks.values()), "capability_id": capability_id, "plan": plan, **checks}
+
+
+def run_absorption_scenario(
+    slug: str, output_dir: Path | None = None, *, repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Execute the workspace's installed tool and repeat the checks with its step hidden and its files altered."""
+    root = resolve_repo_root(repo_root)
+    record = _persisted_record(slug, default_persist_path(root))
     if record is None:
         return {"ok": False, "stage": "record", "error": f"no persisted absorption record: {slug}"}
     capability_id = str(record["capability_id"])
     task = _absorption_task(record)
-
-    ledger = load_ledger(default_ledger_path(_default_repo_root()))
-
-    # Pre-absorption honesty: with the absorbed capability hidden, no plan exists.
-    base_registry = build_application_registry(
-        ledger, hide=[capability_id], include_synthesized=True, include_absorbed=True
-    )
-    before_plan = plan_application_task(task, base_registry)
-    unplannable_before = before_plan is None
-
-    # Post-absorption: the grown registry plans and executes to the oracle.
-    grown_registry = build_application_registry(ledger, include_synthesized=True, include_absorbed=True)
-    grown_result = run_application_task(task, grown_registry)
-    grown_plan_solved = bool(
-        grown_result["ok"] and grown_result["plan"] and capability_id in grown_result["plan"]
-    )
-
-    # Ablation: hiding the absorbed capability makes the goal unplannable again.
-    ablated_registry = build_application_registry(
-        ledger, hide=[capability_id], include_synthesized=True, include_absorbed=True
-    )
-    ablation_unplannable = plan_application_task(task, ablated_registry) is None
-
-    # Tamper: corrupt a copy of the vendored tree; the proof must fail.
+    grown_plan, verdicts = _check_absorption_plan(root, task, capability_id)
     with tempfile.TemporaryDirectory(prefix="blackhole-absorption-tamper-") as tmp:
         tampered_root = Path(tmp) / "absorbed"
-        shutil.copytree(durable_read_path(default_absorbed_root() / slug), tampered_root / slug)
+        shutil.copytree(durable_read_path(default_absorbed_root(root) / slug), tampered_root / slug)
         victim = _first_vendored_file(tampered_root / slug)
         victim.write_bytes(victim.read_bytes() + b"\n# tampered\n")
-        tamper_proof = prove_absorbed_capability(slug, vendored_root=tampered_root)
-    tamper_rejected = not tamper_proof["ok"]
+        verdicts["tamper_rejected"] = not _prove_record(record, tampered_root / slug)["ok"]
 
-    # Forgery: hand-edit the persisted record; the record digest must fail.
     forged = dict(record)
     forged["name"] = "hand-edited forgery"
-    forgery_rejected = record_digest(forged) != str(forged["record_digest"])
-
-    proof = prove_absorbed_capability(slug)
-    live_proof_ok = bool(proof["ok"])
-
-    verdicts = {
-        "unplannable_before": unplannable_before,
-        "grown_plan_solved": grown_plan_solved,
-        "ablation_unplannable": ablation_unplannable,
-        "tamper_rejected": tamper_rejected,
-        "forgery_rejected": forgery_rejected,
-        "live_proof_ok": live_proof_ok,
-    }
+    verdicts["forgery_rejected"] = record_digest(forged) != str(forged["record_digest"])
+    verdicts["live_proof_ok"] = bool(prove_absorbed_capability(slug, repo_root=root)["ok"])
     grade = {
         "verdict_count": len(verdicts),
         "verdicts_passed": sum(1 for verdict in verdicts.values() if verdict),
@@ -1254,7 +1227,7 @@ def run_absorption_scenario(slug: str, output_dir: Path | None = None) -> dict[s
             "initial_state": dict(task.initial_state),
             "oracle": dict(task.oracle),
         },
-        "grown_plan": grown_result["plan"],
+        "grown_plan": grown_plan,
         "verdicts": verdicts,
         "grade": grade,
     }
@@ -1262,12 +1235,12 @@ def run_absorption_scenario(slug: str, output_dir: Path | None = None) -> dict[s
         {key: value for key, value in report.items() if key not in {"generated_at", "report_digest"}}
     )
 
-    target_dir = output_dir or DEFAULT_ARTIFACT_DIR
-    target_dir.mkdir(parents=True, exist_ok=True)
+    artifact_dir = root / "artifacts" / "capability-absorption"
+    target_dir = output_dir or artifact_dir
     report_name = scenario_report_name(slug)
     atomic_write_json(target_dir / report_name, report)
     atomic_write_json(
-        LATEST_POINTER,
+        artifact_dir / LATEST_POINTER.name,
         {"report": report_name, "report_digest": report["report_digest"], "ok": grade["ok"]},
     )
     return {"ok": grade["ok"], "report_dir": str(target_dir), **verdicts, "grade": grade}
@@ -1289,14 +1262,18 @@ def run_absorption_plane(output_dir: Path | None = None) -> dict[str, Any]:
     return run_absorption_scenario(str(absorption["slug"]), output_dir)
 
 
-def verify_absorption_plane(report_dir: Path, *, slug: str | None = None) -> dict[str, Any]:
+def verify_absorption_plane(
+    report_dir: Path, *, slug: str | None = None, repo_root: Path | None = None,
+) -> dict[str, Any]:
     """Re-grade a sealed absorption report; any forgery or drift fails."""
 
+    root = resolve_repo_root(repo_root)
     if slug:
-        report_path = report_dir / scenario_report_name(slug)
+        report_path = durable_read_path(report_dir / scenario_report_name(slug))
     else:
-        candidates = sorted(report_dir.glob("*-report.json"))
-        report_path = candidates[0] if candidates else report_dir / "<none>"
+        names = {p.name for folder in {report_dir, durable_read_path(report_dir)} for p in folder.glob("*-report.json")}
+        candidates = (durable_read_path(report_dir / name) for name in sorted(names))
+        report_path = next((path for path in candidates if path.is_file()), report_dir / "<none>")
     if not report_path.is_file():
         return {"ok": False, "error": f"report not found: {report_path}"}
     report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -1315,27 +1292,14 @@ def verify_absorption_plane(report_dir: Path, *, slug: str | None = None) -> dic
 
     slug = str(report.get("slug") or "")
     capability_id = str(report.get("capability_id") or "")
-    live_proof = prove_absorbed_capability(slug) if slug else {"ok": False}
+    live_proof = prove_absorbed_capability(slug, repo_root=root) if slug else {"ok": False}
     live_proof_ok = bool(live_proof["ok"])
 
     live_honesty_ok = False
-    records = {str(item.get("slug")): item for item in load_persisted_records()}
-    record = records.get(slug)
+    record = _persisted_record(slug, default_persist_path(root))
     if record is not None and record_digest(record) == report.get("record_digest"):
-        ledger = load_ledger(default_ledger_path(_default_repo_root()))
-        task = _absorption_task(record)
-        grown_registry = build_application_registry(
-            ledger, include_synthesized=True, include_absorbed=True
-        )
-        grown_result = run_application_task(task, grown_registry)
-        ablated_registry = build_application_registry(
-            ledger, hide=[capability_id], include_synthesized=True, include_absorbed=True
-        )
-        live_honesty_ok = bool(
-            grown_result["ok"]
-            and capability_id in (grown_result["plan"] or [])
-            and plan_application_task(task, ablated_registry) is None
-        )
+        _, checks = _check_absorption_plan(root, _absorption_task(record), capability_id)
+        live_honesty_ok = all(checks.values())
 
     ok = digest_ok and grade_ok and live_proof_ok and live_honesty_ok
     return {
@@ -1409,8 +1373,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     scenario_parser.add_argument("--output-dir", type=Path, default=None)
 
     verify_parser = sub.add_parser("verify", help="verify a sealed absorption report")
-    verify_parser.add_argument("--report-dir", type=Path, default=DEFAULT_ARTIFACT_DIR)
+    verify_parser.add_argument("--report-dir", type=Path)
     verify_parser.add_argument("--slug", default=None)
+    for scoped in (absorb_parser, prove_parser, scenario_parser, verify_parser):
+        scoped.add_argument("--root", type=Path, help="workspace holding the installed capabilities")
 
     share_parser = sub.add_parser(
         "share-payloads",
@@ -1429,17 +1395,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             }.items()
             if value
         }
-        result = absorb_external_capability(args.source, origin=origin or None)
+        result = absorb_external_capability(args.source, origin=origin or None, repo_root=args.root)
     elif args.command_name == "prove":
-        result = prove_absorbed_capability(args.slug)
+        result = prove_absorbed_capability(args.slug, repo_root=args.root)
     elif args.command_name == "demo":
         result = run_absorption_plane()
     elif args.command_name == "scenario":
-        result = run_absorption_scenario(args.slug, args.output_dir)
+        result = run_absorption_scenario(args.slug, args.output_dir, repo_root=args.root)
     elif args.command_name == "share-payloads":
         result = collapse_duplicate_package_payloads(args.root)
     else:
-        result = verify_absorption_plane(args.report_dir, slug=args.slug)
+        root = resolve_repo_root(args.root)
+        report_dir = args.report_dir or root / "artifacts" / DEFAULT_ARTIFACT_DIR.name
+        result = verify_absorption_plane(report_dir, slug=args.slug, repo_root=root)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result.get("ok") else 1
 

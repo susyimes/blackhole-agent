@@ -40,6 +40,7 @@ from blackhole_agent.capability_absorption import (
     _file_digest,
     capability_id_for_slug,
     prove_absorbed_capability,
+    resolve_repo_root,
 )
 from blackhole_agent.capability_acquisition import (
     STEWARDSHIP_ROOT,
@@ -63,6 +64,7 @@ from blackhole_agent.capability_compounder import (
     slugify_capability_id,
     utc_now_iso,
 )
+from blackhole_agent.durable_state import durable_read_path
 from blackhole_agent.file_guard import file_guard, replace_file
 
 SCHEMA_VERSION = 1
@@ -2991,7 +2993,7 @@ def fetch_npm_tarball(
 def forage_package(
     request: Mapping[str, Any],
     *,
-    repo_root: Path = REPO_ROOT,
+    repo_root: Path | None = None,
     output_dir: Path | None = None,
     scenario: bool = True,
 ) -> dict[str, Any]:
@@ -3002,6 +3004,7 @@ def forage_package(
     either plans and executes post-acquisition or it does not).
     """
 
+    repo_root = resolve_repo_root(repo_root)
     name = str(request["name"])
     slug = str(request.get("slug") or slugify_capability_id(name))
     fetch_record: dict[str, Any] | None = None
@@ -3066,7 +3069,7 @@ def forage_package(
     specs = [inference["spec"], *list(inference.get("bundle_specs") or [])]
     acquisitions: list[dict[str, Any]] = []
     for index, spec in enumerate(specs):
-        already = prove_absorbed_capability(spec.slug)
+        already = prove_absorbed_capability(spec.slug, repo_root=repo_root)
         if already.get("ok"):
             acquisition = {
                 "ok": True,
@@ -3196,10 +3199,11 @@ def run_foraging_plane(
     *,
     live: bool = False,
     live_targets: Sequence[str] = _DEFAULT_LIVE_TARGETS,
-    repo_root: Path = REPO_ROOT,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Forage every hermetic target (plus live registry targets) and seal it."""
 
+    repo_root = resolve_repo_root(repo_root)
     requests = hermetic_forage_requests()
     if live:
         requests = requests + [
@@ -3227,8 +3231,7 @@ def run_foraging_plane(
     }
     report["report_digest"] = _report_digest(report)
 
-    target_dir = output_dir or DEFAULT_ARTIFACT_DIR
-    target_dir.mkdir(parents=True, exist_ok=True)
+    target_dir = output_dir or repo_root / "artifacts" / "capability-foraging"
     atomic_write_json(target_dir / "plane-report.json", report)
     return {
         "ok": grade["ok"],
@@ -3238,10 +3241,10 @@ def run_foraging_plane(
     }
 
 
-def verify_foraging_plane(report_dir: Path) -> dict[str, Any]:
+def verify_foraging_plane(report_dir: Path, *, repo_root: Path | None = None) -> dict[str, Any]:
     """Re-grade a sealed foraging report; re-prove every foraged capability."""
 
-    report_path = report_dir / "plane-report.json"
+    report_path = durable_read_path(report_dir / "plane-report.json")
     if not report_path.is_file():
         return {"ok": False, "error": f"report not found: {report_path}"}
     report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -3255,7 +3258,8 @@ def verify_foraging_plane(report_dir: Path) -> dict[str, Any]:
     }
     grade_ok = expected_grade == report.get("grade")
 
-    live_proofs = {slug: prove_absorbed_capability(slug) for slug in report.get("slugs") or []}
+    repo_root = resolve_repo_root(repo_root)
+    live_proofs = {slug: prove_absorbed_capability(slug, repo_root=repo_root) for slug in report.get("slugs") or []}
     live_ok = bool(live_proofs) and all(proof.get("ok") for proof in live_proofs.values())
 
     ok = digest_ok and grade_ok and live_ok
@@ -3487,38 +3491,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     forage_parser.add_argument("--version", default=None, help="pinned version")
 
     verify_parser = sub.add_parser("verify", help="verify a sealed foraging report")
-    verify_parser.add_argument("--report-dir", type=Path, default=DEFAULT_ARTIFACT_DIR)
+    verify_parser.add_argument("--report-dir", type=Path)
+    for scoped in (plane_parser, forage_parser, verify_parser):
+        scoped.add_argument("--root", type=Path, help="workspace holding the installed capabilities")
 
     args = parser.parse_args(argv)
     if args.command_name == "plane":
         targets = tuple(args.target) if args.target else _DEFAULT_LIVE_TARGETS
-        result = run_foraging_plane(live=args.live, live_targets=targets)
+        result = run_foraging_plane(live=args.live, live_targets=targets, repo_root=args.root)
     elif args.command_name == "proof":
         result = builtin_foraging_plane_proof()
     elif args.command_name == "register":
         result = register_foraging_plane_capability()
     elif args.command_name == "forage":
-        if args.npm:
-            result = forage_package(
-                {
-                    "registry": "npm",
-                    "name": args.npm,
-                    "version": args.version or "",
-                    "hint": args.npm,
-                    "runtime": "node",
-                }
-            )
-        else:
-            result = forage_package(
-                {
-                    "registry": "pypi",
-                    "name": args.pypi,
-                    "version": args.version or "",
-                    "hint": args.pypi,
-                }
-            )
+        name = args.npm or args.pypi
+        result = forage_package(
+            {"registry": "npm" if args.npm else "pypi", "name": name, "version": args.version or "", "hint": name},
+            repo_root=args.root,
+        )
     else:
-        result = verify_foraging_plane(args.report_dir)
+        root = resolve_repo_root(args.root)
+        report_dir = args.report_dir or root / "artifacts" / DEFAULT_ARTIFACT_DIR.name
+        result = verify_foraging_plane(report_dir, repo_root=root)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result.get("ok") else 1
 

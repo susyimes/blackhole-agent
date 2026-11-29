@@ -17,7 +17,6 @@ import threading
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from blackhole_agent.capability_absorption import REPO_ROOT_ENV
 from blackhole_agent.capability_foraging import forage_package
 from blackhole_agent.capability_service import (
     InvocationError,
@@ -255,89 +254,41 @@ def solve_with_forage(
     forage_requests = _validated_candidates(candidates)
     root = Path(root).resolve()
 
-    first = solve_goal_request(
-        root,
-        initial_state,
-        goal_keys,
-        timeout=timeout,
-        max_steps=max_steps,
-        cancel_event=cancel_event,
-    )
-    if first.get("solved"):
-        first["acquisition"] = {
-            "needed": False,
-            "foraged": [],
-            "acquired_capability_ids": [],
-        }
-        return first
-    if not forage_requests:
-        first["uncovered"] = uncovered_goal_keys(
-            load_invocable_capabilities(root), set(initial_state), goal_keys
+    def solve() -> dict[str, Any]:
+        return solve_goal_request(
+            root, initial_state, goal_keys, timeout=timeout, max_steps=max_steps, cancel_event=cancel_event,
         )
-        first["acquisition"] = {
-            "needed": True,
-            "foraged": [],
-            "acquired_capability_ids": [],
-        }
-        return first
 
+    verdict = solve()
     attempts: list[dict[str, Any]] = []
     acquired: list[str] = []
-    previous_env = os.environ.get(REPO_ROOT_ENV)
-    os.environ[REPO_ROOT_ENV] = str(root)
-    try:
-        for candidate in forage_requests:
-            if cancel_event is not None and cancel_event.is_set():
-                from blackhole_agent.process_capture import ProcessCancelled
+    acquisition = {"needed": not verdict.get("solved"), "foraged": attempts, "acquired_capability_ids": acquired}
+    if verdict.get("solved"):
+        return {**verdict, "acquisition": acquisition}
 
-                raise ProcessCancelled("forage cancelled")
-            with tool_execution_slot(root):
-                result = forage_package(candidate, repo_root=root, scenario=False)
-            attempts.append(_attempt_record(candidate, result))
-            if not result.get("ok"):
-                continue
+    for candidate in forage_requests:
+        if cancel_event is not None and cancel_event.is_set():
+            from blackhole_agent.process_capture import ProcessCancelled
+
+            raise ProcessCancelled("forage cancelled")
+        with tool_execution_slot(root):
+            result = forage_package(candidate, repo_root=root, scenario=False)
+        attempts.append(_attempt_record(candidate, result))
+        if result.get("ok"):
             capability_id = str(result.get("capability_id") or "")
             if capability_id:
                 acquired.append(capability_id)
-            retry = solve_goal_request(
-                root,
-                initial_state,
-                goal_keys,
-                timeout=timeout,
-                max_steps=max_steps,
-                cancel_event=cancel_event,
-            )
-            if retry.get("solved"):
-                retry["acquisition"] = {
-                    "needed": True,
-                    "foraged": attempts,
-                    "acquired_capability_ids": acquired,
-                }
-                return retry
-    finally:
-        if previous_env is None:
-            os.environ.pop(REPO_ROOT_ENV, None)
-        else:
-            os.environ[REPO_ROOT_ENV] = previous_env
+            verdict = solve()
+            if verdict.get("solved"):
+                return {**verdict, "acquisition": acquisition}
 
-    verdict = solve_goal_request(
-        root,
-        initial_state,
-        goal_keys,
-        timeout=timeout,
-        max_steps=max_steps,
-        cancel_event=cancel_event,
-    )
-    verdict["uncovered"] = uncovered_goal_keys(
-        load_invocable_capabilities(root), set(initial_state), goal_keys
-    )
-    verdict["reason"] = "no forage candidate closed the goal"
-    verdict["acquisition"] = {
-        "needed": True,
-        "foraged": attempts,
-        "acquired_capability_ids": acquired,
-    }
-    return verdict
+    if forage_requests:
+        verdict = solve()
+        if not verdict.get("solved"):
+            verdict["reason"] = "no forage candidate closed the goal"
+    if not verdict.get("solved"):
+        verdict["uncovered"] = uncovered_goal_keys(load_invocable_capabilities(root), set(initial_state), goal_keys)
+    return {**verdict, "acquisition": acquisition}
 
 
 def _parse_candidate(text: str) -> dict[str, Any]:

@@ -52,6 +52,7 @@ from blackhole_agent.capability_absorption import (
     _STATE_KEY_PATTERN,
     absorb_external_capability,
     load_manifest,
+    resolve_repo_root,
     tool_execution_env,
     prove_absorbed_capability,
     run_absorption_case,
@@ -886,12 +887,13 @@ def synthesize_acquisition(spec: AcquisitionSpec, staging_root: Path) -> dict[st
 def acquire_capability(
     spec: AcquisitionSpec,
     *,
-    repo_root: Path = REPO_ROOT,
+    repo_root: Path | None = None,
     scenario: bool = True,
     output_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Acquire one uncooperative package as a proved ledger capability."""
 
+    repo_root = resolve_repo_root(repo_root)
     with tempfile.TemporaryDirectory(prefix="bh-acq-", ignore_cleanup_errors=True) as tmp:
         synthesis = synthesize_acquisition(spec, Path(tmp))
         if not synthesis["ok"]:
@@ -921,7 +923,7 @@ def acquire_capability(
         "proof_exit_code": absorption["proof_exit_code"],
     }
     if scenario:
-        honesty = run_absorption_scenario(spec.slug, output_dir)
+        honesty = run_absorption_scenario(spec.slug, output_dir, repo_root=repo_root)
         result["honesty"] = honesty
         result["ok"] = result["ok"] and bool(honesty.get("ok"))
     return result
