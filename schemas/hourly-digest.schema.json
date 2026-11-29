@@ -71,6 +71,13 @@
               "open_issues_count": { "type": "integer", "minimum": 0 },
               "star_delta_since_last_run": { "type": ["integer", "null"] },
               "first_seen": { "type": "boolean" },
+              "changed_fields": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                  "enum": ["stargazers_count", "description", "language", "forks_count", "open_issues_count", "pushed_at", "topics"]
+                }
+              },
               "created_at": { "type": "string" },
               "updated_at": { "type": "string" },
               "pushed_at": { "type": "string" },

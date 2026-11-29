@@ -72,6 +72,7 @@ def poll(root, url, query, token, now):
     return {
         "source": source["kind"], "items": [row["item_id"] for row in digest["items"]],
         "generated": digest["generated_at"], "discovered": discovered,
+        "snapshot": [repo["full_name"] for repo in source["repositories"]],
         "dated_warning": bool(source.get("search_error") and discovered
                               and discovered in result.markdown_path.read_text(encoding="utf-8")),
     }
@@ -93,7 +94,7 @@ def observe(root):
         ("other_token", 503, [], "", "workflow", "two", refused, [], []),
         ("denied", 403, [], "", "workflow", "one", refused, [], []),
         ("expired", 503, [], "", "workflow", "one", refused, [], []),
-        ("recover", 200, [beta], "", "workflow", "one", live, [beta], ["trend:" + beta]),
+        ("recover", 200, [beta], "", "workflow", "one", live, [beta], []),
         ("next_outage", 503, [], "release-2", "workflow", "one", cached, [beta], ["release-2"]),
         ("empty_search", 200, [], "", "workflow", "one", live, [], []),
         ("after_empty", 503, [], "retired", "workflow", "one", cached, [], []),
@@ -115,8 +116,10 @@ def observe(root):
                 row = json.loads(run.stdout)
                 observed[label] = {"source": row["source"], "feeds": server.reads, "items": row["items"]}
                 passed &= (row["source"], server.reads, row["items"]) == (source, feeds, items)
-                if source == live and status == 200:
-                    last_discovery = row.get("generated")
+                if source == live:
+                    passed &= row["snapshot"] == names and row["discovered"] == row["generated"]
+                    if status == 200:
+                        last_discovery = row["generated"]
                 elif source == cached:
                     observed[label]["discovered_at"] = row.get("discovered")
                     passed &= bool(last_discovery and row.get("discovered") == last_discovery and row.get("dated_warning"))

@@ -371,6 +371,7 @@ class GrowthState:
     trend_last_stars_by_repo: dict[str, int] = field(default_factory=dict)
     last_poll_at_by_repo: dict[str, str] = field(default_factory=dict)
     trend_watchlist: dict[str, Any] = field(default_factory=dict)
+    trend_details_by_repo: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrowthState":
@@ -379,6 +380,7 @@ class GrowthState:
             last_seen_at_by_repo=dict(data.get("last_seen_at_by_repo", {})),
             last_poll_at_by_repo=dict(data.get("last_poll_at_by_repo", {})),
             trend_watchlist=data["trend_watchlist"] if isinstance(data.get("trend_watchlist"), dict) else {},
+            trend_details_by_repo=dict(data.get("trend_details_by_repo", {})),
             trend_seen_repositories=set(data.get("trend_seen_repositories", [])),
             trend_last_stars_by_repo={
                 str(repo): int(stars) for repo, stars in dict(data.get("trend_last_stars_by_repo", {})).items()
@@ -393,6 +395,7 @@ class GrowthState:
             "trend_seen_repositories": sorted(self.trend_seen_repositories),
             "trend_last_stars_by_repo": dict(sorted(self.trend_last_stars_by_repo.items())),
             "trend_watchlist": self.trend_watchlist,
+            "trend_details_by_repo": self.trend_details_by_repo,
         }
 
 
@@ -847,21 +850,30 @@ def update_memory_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, l
     for repo in digest.get("repositories", []):
         if repo not in failed:
             touch_memory_stats(memory.repositories, str(repo), generated_at=generated_at)
+    trend_ids = set()
     for item in digest.get("items", []):
+        if item.get("event_kind") == "RepositoryTrend" and item.get("item_id"):
+            trend_ids.add(item["item_id"])
         repo = repo_from_digest_summary(str(item.get("summary") or ""))
         if repo:
             touch_memory_stats(memory.repositories, repo, generated_at=generated_at, useful_increment=1)
         for topic in topics_from_relevance(str(item.get("relevance_reason") or "")):
             touch_memory_stats(memory.topics, topic, generated_at=generated_at, useful_increment=1)
-    existing_lesson_ids = {str(lesson.get("lesson_id")) for lesson in memory.lessons}
+    digest_id = str(digest.get("digest_id") or "")
+    learned = {str(lesson.get("lesson_id")): lesson.get("source_digest_id") for lesson in memory.lessons}
     for proposal in digest.get("proposals", []):
         proposal_id = str(proposal.get("proposal_id") or "")
-        if not proposal_id or proposal_id in existing_lesson_ids:
+        # An interpreter can reuse a proposal name for different observed changes.
+        trend_refs = sorted(trend_ids.intersection(proposal.get("evidence_refs") or []))
+        lesson_id = f"{proposal_id}#{','.join(trend_refs)}" if trend_refs else proposal_id
+        # Older memories used the bare proposal ID even for interpreted trends.
+        if not proposal_id or lesson_id in learned or learned.get(proposal_id) == digest_id:
             continue
         memory.lessons.append(
             {
-                "lesson_id": proposal_id,
-                "source_digest_id": digest.get("digest_id", ""),
+                "lesson_id": lesson_id,
+                "proposal_id": proposal_id,
+                "source_digest_id": digest_id,
                 "generated_at": generated_at,
                 "kind": proposal.get("kind", "no_action"),
                 "summary": proposal.get("summary", ""),
@@ -870,7 +882,7 @@ def update_memory_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, l
                 "confidence": proposal.get("confidence"),
             }
         )
-        existing_lesson_ids.add(proposal_id)
+        learned[lesson_id] = digest_id
     if len(memory.lessons) > lesson_limit:
         memory.lessons = memory.lessons[-lesson_limit:]
     memory.theme_window = build_capability_theme_window(
@@ -893,6 +905,8 @@ def build_capability_theme_window(
 ) -> dict[str, Any]:
     """Return the active cross-run capability theme for this planning pass."""
 
+    if not proposals:
+        return dict(previous_window or {})
     proposal_ids = bounded_unique_strings(proposal.get("proposal_id") for proposal in proposals)
     evidence_urls = bounded_unique_strings(
         url for proposal in proposals for url in proposal.get("evidence_urls", []) if str(url).strip()
@@ -1087,18 +1101,14 @@ def update_state(state: GrowthState, events: list[GitHubEvent]) -> None:
             state.last_seen_at_by_repo[event.repo] = event.created_at
 
 
-def update_trend_state(state: GrowthState, repositories: list[TrendingRepository]) -> None:
-    for repository in repositories:
-        state.trend_seen_repositories.add(repository.full_name)
-        state.trend_last_stars_by_repo[repository.full_name] = repository.stargazers_count
-
-
 def trend_repository_to_event(
     repository: TrendingRepository,
     *,
     generated_at: str,
     previous_stars: int | None = None,
     first_seen: bool = True,
+    revision: int = 1,
+    changes: dict[str, Any] | None = None,
 ) -> GitHubEvent:
     language = repository.language or "unknown language"
     topics = ", ".join(repository.topics[:6]) if repository.topics else "none"
@@ -1110,6 +1120,13 @@ def trend_repository_to_event(
         f"trending repository: {repository.full_name} "
         f"({repository.stargazers_count} stars, {language})"
     )
+    for key, value in (changes or {}).items():
+        label = {"stargazers_count": "Stars", "pushed_at": "Last push"}.get(
+            key, key.removesuffix("_count").replace("_", " ").capitalize(),
+        )
+        if isinstance(value, list):
+            value = ", ".join(value)
+        title += f". {label} changed to {value if value not in ('', None) else '(none)'}"
     summary = (
         f"description={repository.description or 'none'}; "
         f"stars={repository.stargazers_count}; forks={repository.forks_count}; "
@@ -1118,7 +1135,7 @@ def trend_repository_to_event(
         f"topics={topics}"
     )
     return GitHubEvent(
-        id=f"trend:{repository.full_name}",
+        id=f"trend:{repository.full_name}" + (f"@{revision}" if revision > 1 else ""),
         repo=repository.full_name,
         kind="RepositoryTrend",
         actor=repository.full_name.split("/", 1)[0],
@@ -1129,32 +1146,38 @@ def trend_repository_to_event(
     )
 
 
-def build_trend_events(
-    repositories: list[TrendingRepository],
-    *,
-    state: GrowthState,
-    generated_at: str,
-) -> list[GitHubEvent]:
-    return [
-        trend_repository_to_event(
-            repository,
-            generated_at=generated_at,
-            previous_stars=state.trend_last_stars_by_repo.get(repository.full_name),
-            first_seen=repository.full_name not in state.trend_seen_repositories,
-        )
-        for repository in repositories
-    ]
-
-
-def build_trend_source_metadata(result: GitHubTrendSearchResult, *, state: GrowthState) -> dict[str, Any]:
+def observe_trend_search(
+    result: GitHubTrendSearchResult, state: GrowthState, generated_at: str,
+) -> tuple[list[GitHubEvent], dict[str, Any]]:
+    """Keep the complete search snapshot and emit one event for each observed change."""
     source = asdict(result)
-    source.pop("request_scope", None)
-    source["kind"] = "github_trending_repositories"
-    for repo in source["repositories"]:
-        previous = state.trend_last_stars_by_repo.get(repo["full_name"])
-        repo["star_delta_since_last_run"] = None if previous is None else repo["stargazers_count"] - previous
-        repo["first_seen"] = repo["full_name"] not in state.trend_seen_repositories
-    return source
+    source.pop("request_scope")
+    source.update(kind="github_trending_repositories", discovered_at=generated_at)
+    events = []
+    for repo, row in zip(result.repositories, source["repositories"], strict=True):
+        name = repo.full_name
+        previous_stars = state.trend_last_stars_by_repo.get(name)
+        previous = state.trend_details_by_repo.get(name, {})
+        first_seen = name not in state.trend_seen_repositories and previous_stars is None and not previous
+        details = {key: row[key] for key in ("description", "language", "forks_count", "open_issues_count", "pushed_at")}
+        details["topics"] = sorted(set(repo.topics))
+        # On upgrade only the star count is known. Seed other fields without inventing a change.
+        changes = {key: value for key, value in details.items() if key in previous and value != previous[key]}
+        delta = None if previous_stars is None else repo.stargazers_count - previous_stars
+        if delta:
+            changes["stargazers_count"] = repo.stargazers_count
+        row.update(first_seen=first_seen, star_delta_since_last_run=delta, changed_fields=list(changes))
+        revision = previous.get("revision", 0 if first_seen else 1)
+        if first_seen or changes:
+            revision += 1
+            events.append(trend_repository_to_event(
+                repo, generated_at=generated_at, previous_stars=previous_stars, first_seen=first_seen,
+                revision=revision, changes=changes,
+            ))
+        state.trend_seen_repositories.add(name)
+        state.trend_last_stars_by_repo[name] = repo.stargazers_count
+        state.trend_details_by_repo[name] = {**details, "revision": revision}
+    return events, source
 
 
 def discover_event_sources(
@@ -1188,10 +1211,7 @@ def discover_event_sources(
         }
 
     names = [repo.full_name for repo in result.repositories]
-    source = build_trend_source_metadata(result, state=state)
-    source["discovered_at"] = generated_at
-    events = build_trend_events(result.repositories, state=state, generated_at=generated_at)
-    update_trend_state(state, result.repositories)
+    events, source = observe_trend_search(result, state, generated_at)
     if not result.incomplete_results:
         state.trend_watchlist = (
             {"scope": result.request_scope, "discovered_at": generated_at, "repositories": names}
@@ -1387,7 +1407,7 @@ def synthesize_digest_proposals(
     """Optionally ask a read-only LLM to interpret digest items before proposals are finalized."""
 
     normalized_mode = validate_proposal_mode(mode)
-    if normalized_mode == "heuristic":
+    if normalized_mode == "heuristic" or not signals:
         return heuristic_proposals
 
     self_model_snapshot = read_self_model_snapshot(repo_path, self_model_path)
