@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
@@ -820,9 +821,6 @@ def builtin_auto_kernel_routing_proof() -> dict[str, Any]:
         and explicit == ("kimi", {"mode": "explicit", "kernel": "kimi"})
         and fail_closed
     )
-
-    import shutil
-    import tempfile
 
     from blackhole_agent.grounded_growth import (
         DEFAULT_ARTIFACT_DIR,
@@ -2285,7 +2283,7 @@ def run_unbound_turn(
 
 
 def run_reloadable_tick(state_path: Path) -> int:
-    """Run a tick in a fresh interpreter loaded from the mission worktree."""
+    """Run a fresh worktree interpreter and journal failures outside that process."""
 
     state = load_mission(state_path)
     workspace = Path(state.workspace_path)
@@ -2301,20 +2299,33 @@ def run_reloadable_tick(state_path: Path) -> int:
     )
     existing_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = source_path + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "blackhole_agent.unbound",
-            "tick",
-            "--state-path",
-            str(state_path),
-        ],
-        cwd=workspace,
-        env=env,
-        check=False,
-    )
-    return int(completed.returncode)
+    env["PYTHONIOENCODING"] = "utf-8"
+    command = [sys.executable, "-m", "blackhole_agent.unbound", "tick", "--state-path", str(state_path.resolve())]
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            code = subprocess.run(command, cwd=workspace, env=env, stderr=stderr, check=False).returncode
+        except OSError as error:
+            code, detail = 1, str(error)
+        else:
+            size = stderr.seek(0, os.SEEK_END)
+            stderr.seek(max(0, size - 4096))
+            detail = stderr.read(4096).decode("utf-8", errors="replace").strip()
+
+    if code:
+        detail = detail or f"Unbound turn worker exited with code {code}"
+        with file_guard(state_path):
+            checkpoint = load_mission(state_path)
+            append_jsonl(state_path.with_name("events.jsonl"), {
+                "event": "turn.worker_failed", "at": utc_now_iso(), "mission_id": state.mission_id,
+                "iteration": state.iteration + 1, "exit_code": code, "error": detail,
+                "checkpoint_status": checkpoint.status, "checkpoint_iteration": checkpoint.iteration,
+            })
+            if checkpoint.status == "active" and checkpoint.iteration == state.iteration:
+                checkpoint.last_error = detail
+                save_mission(state_path, checkpoint)
+    if detail:
+        typer.echo(detail, err=True)
+    return code
 
 
 def run_mission_loop(
@@ -2335,14 +2346,15 @@ def run_mission_loop(
             return 0
         if reload_between_turns:
             returncode = run_reloadable_tick(state_path)
-            if returncode != 0:
-                return returncode
         else:
             run_unbound_turn(state_path)
+            returncode = 0
         turns += 1
         state = load_mission(state_path)
         if state.status != "active":
             return 0 if state.status == "complete" else 2
+        if returncode:
+            return returncode
         if interval_seconds > 0:
             time.sleep(interval_seconds)
 
@@ -2807,6 +2819,10 @@ def run_continuous_loop(
         "stop_reason": "",
     }
 
+    def record_loop_event(event: str, *, at: str | None = None, **payload: Any) -> None:
+        append_jsonl(events_path, {"event": f"continuous_loop.{event}", "at": at or utc_now_iso(),
+                                   "loop_id": loop_id, **payload})
+
     with continuous_loop_lock(lock_path):
         try:
             stop_path.unlink()
@@ -2847,20 +2863,11 @@ def run_continuous_loop(
             loop_state["pending_publish_mission_id"] = latest[1].mission_id
         loop_state["status"] = "running"
         save_continuous_loop_state(state_path, loop_state)
-        append_jsonl(
-            events_path,
-            {
-                "event": "continuous_loop.started",
-                "at": created_at,
-                "loop_id": loop_id,
-                "pid": os.getpid(),
-                "interval_seconds": interval_seconds,
-                "lineage_ref": lineage_ref,
-                "resumed_state_path": str(current_state_path or ""),
-                "interrupted_creations_reconciled": interrupted_creations,
-                "publish_remote": publish_remote,
-                "publish_branch": target_branch,
-            },
+        record_loop_event(
+            "started", at=created_at, pid=os.getpid(), interval_seconds=interval_seconds,
+            lineage_ref=lineage_ref, resumed_state_path=str(current_state_path or ""),
+            interrupted_creations_reconciled=interrupted_creations,
+            publish_remote=publish_remote, publish_branch=target_branch,
         )
 
         def attempt_publication() -> bool:
@@ -2890,16 +2897,7 @@ def run_continuous_loop(
                     error=str(error),
                     command=(),
                 )
-            append_jsonl(
-                events_path,
-                {
-                    "event": "continuous_loop.publication",
-                    "at": utc_now_iso(),
-                    "loop_id": loop_id,
-                    "mission_id": mission_id,
-                    **result.to_dict(),
-                },
-            )
+            record_loop_event("publication", mission_id=mission_id, **result.to_dict())
             if result.ok:
                 loop_state["publish_count"] = int(loop_state["publish_count"]) + 1
                 loop_state["pending_publish_ref"] = ""
@@ -2957,16 +2955,7 @@ def run_continuous_loop(
             except Exception as error:  # noqa: BLE001 - reclamation must never break the loop
                 loop_state["last_worktree_gc_error"] = str(error) or error.__class__.__name__
                 save_continuous_loop_state(state_path, loop_state)
-                append_jsonl(
-                    events_path,
-                    {
-                        "event": "continuous_loop.worktree_gc_failed",
-                        "at": utc_now_iso(),
-                        "loop_id": loop_id,
-                        "trigger": trigger,
-                        "error": loop_state["last_worktree_gc_error"],
-                    },
-                )
+                record_loop_event("worktree_gc_failed", trigger=trigger, error=loop_state["last_worktree_gc_error"])
                 return
             reclaimed = list(gc_report.get("reclaimed") or [])
             errors = list(gc_report.get("errors") or [])
@@ -2978,23 +2967,29 @@ def run_continuous_loop(
                 "" if gc_report.get("ok") else "; ".join(str(item.get("error") or "") for item in errors)
             )
             save_continuous_loop_state(state_path, loop_state)
-            append_jsonl(
-                events_path,
-                {
-                    "event": "continuous_loop.worktree_gc",
-                    "at": utc_now_iso(),
-                    "loop_id": loop_id,
-                    "trigger": trigger,
-                    "ok": bool(gc_report.get("ok")),
-                    "ancestor_refs": list(gc_report.get("ancestor_refs") or ancestor_refs),
-                    "scanned": int(gc_report.get("scanned") or 0),
-                    "reclaimed_count": len(reclaimed),
-                    "reclaimed_ids": [str(item.get("mission_id") or "") for item in reclaimed],
-                    "kept_count": len(gc_report.get("kept") or []),
-                    "pruned_missing_count": len(gc_report.get("pruned_missing") or []),
-                    "error_count": len(errors),
-                },
+            record_loop_event(
+                "worktree_gc", trigger=trigger, ok=bool(gc_report.get("ok")),
+                ancestor_refs=list(gc_report.get("ancestor_refs") or ancestor_refs),
+                scanned=int(gc_report.get("scanned") or 0), reclaimed_count=len(reclaimed),
+                reclaimed_ids=[str(item.get("mission_id") or "") for item in reclaimed],
+                kept_count=len(gc_report.get("kept") or []),
+                pruned_missing_count=len(gc_report.get("pruned_missing") or []), error_count=len(errors),
             )
+
+        def pause_before_retry(status: str, event: str, **context: Any) -> bool:
+            wake = datetime.now(timezone.utc) + timedelta(seconds=interval_seconds)
+            loop_state.update(status=status, next_wake_at=wake.isoformat().replace("+00:00", "Z"))
+            save_continuous_loop_state(state_path, loop_state)
+            record_loop_event(event, interval_seconds=interval_seconds, next_wake_at=loop_state["next_wake_at"],
+                              **context)
+            if interval_waiter(interval_seconds, stop_path):
+                loop_state["stop_reason"] = "stop_requested"
+                return True
+            loop_state["next_wake_at"] = ""
+            if status != "sleeping_publish_retry":
+                loop_state["status"] = "running"
+                save_continuous_loop_state(state_path, loop_state)
+            return False
 
         if loop_state["pending_publish_ref"] and not attempt_publication():
             should_wait = True
@@ -3006,26 +3001,10 @@ def run_continuous_loop(
                     loop_state["stop_reason"] = "stop_requested"
                     break
                 if loop_state["pending_publish_ref"]:
-                    if should_wait:
-                        next_wake = datetime.now(timezone.utc) + timedelta(seconds=interval_seconds)
-                        loop_state["status"] = "sleeping_publish_retry"
-                        loop_state["next_wake_at"] = next_wake.isoformat().replace("+00:00", "Z")
-                        save_continuous_loop_state(state_path, loop_state)
-                        append_jsonl(
-                            events_path,
-                            {
-                                "event": "continuous_loop.publish_retry_sleeping",
-                                "at": utc_now_iso(),
-                                "loop_id": loop_id,
-                                "interval_seconds": interval_seconds,
-                                "next_wake_at": loop_state["next_wake_at"],
-                                "commit_sha": loop_state["pending_publish_ref"],
-                            },
-                        )
-                        if interval_waiter(interval_seconds, stop_path):
-                            loop_state["stop_reason"] = "stop_requested"
-                            break
-                        loop_state["next_wake_at"] = ""
+                    if should_wait and pause_before_retry(
+                        "sleeping_publish_retry", "publish_retry_sleeping", commit_sha=loop_state["pending_publish_ref"],
+                    ):
+                        break
                     if not attempt_publication():
                         should_wait = True
                         continue
@@ -3034,27 +3013,8 @@ def run_continuous_loop(
                     if int(loop_state["mission_count"]) >= max_missions:
                         loop_state["stop_reason"] = "max_missions_reached"
                         break
-                if should_wait:
-                    next_wake = datetime.now(timezone.utc) + timedelta(seconds=interval_seconds)
-                    loop_state["status"] = "sleeping"
-                    loop_state["next_wake_at"] = next_wake.isoformat().replace("+00:00", "Z")
-                    save_continuous_loop_state(state_path, loop_state)
-                    append_jsonl(
-                        events_path,
-                        {
-                            "event": "continuous_loop.sleeping",
-                            "at": utc_now_iso(),
-                            "loop_id": loop_id,
-                            "interval_seconds": interval_seconds,
-                            "next_wake_at": loop_state["next_wake_at"],
-                        },
-                    )
-                    if interval_waiter(interval_seconds, stop_path):
-                        loop_state["stop_reason"] = "stop_requested"
-                        break
-                    loop_state["next_wake_at"] = ""
-                    loop_state["status"] = "running"
-                    save_continuous_loop_state(state_path, loop_state)
+                if should_wait and pause_before_retry("sleeping", "sleeping"):
+                    break
                 should_wait = True
 
                 if current_state_path is None:
@@ -3065,11 +3025,8 @@ def run_continuous_loop(
                                       mission_create_timeout_seconds=WORKTREE_SETUP_TIMEOUT_SECONDS,
                                       mission_create_attempt_count=int(loop_state["mission_create_attempt_count"]) + 1)
                     save_continuous_loop_state(state_path, loop_state)
-                    append_jsonl(events_path, {
-                        "event": "continuous_loop.mission_creating", "at": loop_state["mission_create_started_at"],
-                        "loop_id": loop_id, "base_ref": lineage_ref,
-                        "worktree_timeout_seconds": WORKTREE_SETUP_TIMEOUT_SECONDS,
-                    })
+                    record_loop_event("mission_creating", at=loop_state["mission_create_started_at"],
+                                      base_ref=lineage_ref, worktree_timeout_seconds=WORKTREE_SETUP_TIMEOUT_SECONDS)
                     try:
                         from blackhole_agent.controller_adoption import (
                             invoke_published_mission_creator,
@@ -3096,38 +3053,16 @@ def run_continuous_loop(
                     except Exception as error:
                         loop_state["creation_id"] = ""
                         creation_error = str(error) or error.__class__.__name__
-                        next_wake = datetime.now(timezone.utc) + timedelta(
-                            seconds=interval_seconds
-                        )
                         loop_state["mission_create_failure_count"] = (
                             int(loop_state["mission_create_failure_count"]) + 1
                         )
                         loop_state["last_mission_create_error"] = creation_error
                         loop_state["last_error"] = creation_error
-                        loop_state["status"] = "sleeping_mission_create_retry"
-                        loop_state["next_wake_at"] = next_wake.isoformat().replace(
-                            "+00:00", "Z"
-                        )
-                        save_continuous_loop_state(state_path, loop_state)
-                        append_jsonl(
-                            events_path,
-                            {
-                                "event": "continuous_loop.mission_create_failed",
-                                "at": utc_now_iso(),
-                                "loop_id": loop_id,
-                                "base_ref": lineage_ref,
-                                "error": creation_error,
-                                "error_type": error.__class__.__name__,
-                                "interval_seconds": interval_seconds,
-                                "next_wake_at": loop_state["next_wake_at"],
-                            },
-                        )
-                        if interval_waiter(interval_seconds, stop_path):
-                            loop_state["stop_reason"] = "stop_requested"
+                        if pause_before_retry(
+                            "sleeping_mission_create_retry", "mission_create_failed", base_ref=lineage_ref,
+                            error=creation_error, error_type=error.__class__.__name__,
+                        ):
                             break
-                        loop_state["next_wake_at"] = ""
-                        loop_state["status"] = "running"
-                        save_continuous_loop_state(state_path, loop_state)
                         should_wait = False
                         continue
                     current = load_mission(current_state_path)
@@ -3138,16 +3073,9 @@ def run_continuous_loop(
                     loop_state["last_mission_create_error"] = ""
                     loop_state["last_error"] = ""
                     save_continuous_loop_state(state_path, loop_state)
-                    append_jsonl(
-                        events_path,
-                        {
-                            "event": "continuous_loop.mission_created",
-                            "at": utc_now_iso(),
-                            "loop_id": loop_id,
-                            "mission_id": current.mission_id,
-                            "state_path": str(current_state_path),
-                            "base_ref": lineage_ref,
-                        },
+                    record_loop_event(
+                        "mission_created", mission_id=current.mission_id, state_path=str(current_state_path),
+                        base_ref=lineage_ref,
                     )
 
                 exit_code: int | None = None
@@ -3172,6 +3100,8 @@ def run_continuous_loop(
                     run_error = run_error or str(error)
                     current = None
                 if current is not None:
+                    if exit_code and current.status == "active" and not run_error:
+                        run_error = current.last_error or f"Mission runner exited with code {exit_code}"
                     if current.milestone_count and git_commit_exists(
                         repo_path,
                         current.last_milestone_head,
@@ -3201,18 +3131,10 @@ def run_continuous_loop(
                 loop_state["last_error"] = run_error
                 loop_state["status"] = "running"
                 save_continuous_loop_state(state_path, loop_state)
-                append_jsonl(
-                    events_path,
-                    {
-                        "event": "continuous_loop.mission_returned",
-                        "at": utc_now_iso(),
-                        "loop_id": loop_id,
-                        "mission_id": loop_state["last_mission_id"],
-                        "mission_status": loop_state["last_mission_status"],
-                        "exit_code": exit_code,
-                        "error": run_error,
-                        "lineage_ref": lineage_ref,
-                    },
+                record_loop_event(
+                    "mission_returned", mission_id=loop_state["last_mission_id"],
+                    mission_status=loop_state["last_mission_status"], exit_code=exit_code,
+                    error=run_error, lineage_ref=lineage_ref,
                 )
                 if loop_state["pending_publish_ref"] and not attempt_publication():
                     should_wait = True
@@ -3222,15 +3144,7 @@ def run_continuous_loop(
             loop_state["status"] = "stopped"
             loop_state["next_wake_at"] = ""
             save_continuous_loop_state(state_path, loop_state)
-            append_jsonl(
-                events_path,
-                {
-                    "event": "continuous_loop.stopped",
-                    "at": utc_now_iso(),
-                    "loop_id": loop_id,
-                    "reason": loop_state["stop_reason"],
-                },
-            )
+            record_loop_event("stopped", reason=loop_state["stop_reason"])
             try:
                 stop_path.unlink()
             except FileNotFoundError:
@@ -3300,7 +3214,7 @@ def tick(
     try:
         record = run_unbound_turn(state_path)
     except (ValueError, RuntimeError, FileNotFoundError) as error:
-        console.print(f"Unbound turn failed: {error}", style="red")
+        typer.echo(f"Unbound turn failed: {error}", err=True)
         raise typer.Exit(1) from error
     console.print_json(data=record)
 
