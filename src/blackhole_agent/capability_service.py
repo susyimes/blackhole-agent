@@ -1497,6 +1497,7 @@ def invoke_capability(
     timeout: int = INVOKE_TIMEOUT_SECONDS,
     cancel_event: CancellationSignal | None = None,
     output_listener: Callable[[str, str], None] | None = None,
+    commit_result: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one proved absorbed capability or opted-in MCP plugin tool.
 
@@ -1507,7 +1508,13 @@ def invoke_capability(
     session instead of a process-group reap. When ``output_listener`` is
     given, each captured stdout/stderr chunk is delivered as
     ``output_listener(stream, text)`` while an absorbed tool still runs.
+    ``commit_result`` durably delivers the validated success before returning.
     """
+
+    def deliver(result: dict[str, Any]) -> dict[str, Any]:
+        if commit_result is not None:
+            commit_result(result)
+        return result
 
     if not isinstance(capability_id, str) or not capability_id.strip():
         raise InvocationError(400, "capability_id must be a non-empty string")
@@ -1592,7 +1599,7 @@ def invoke_capability(
         output = dict(result.get("output") or {})
         record_plugin(True)
         record_circuit(True)
-        return {
+        return deliver({
             "ok": True,
             "capability_id": capability_id,
             "output": output,
@@ -1602,7 +1609,7 @@ def invoke_capability(
             "response_digest": _digest(
                 {"capability_id": capability_id, "input": provided_input, "output": output}
             ),
-        }
+        })
     command = _normalized_command(item["command"])
     limits = effective_resource_limits(item)
     started_ms = monotonic_ms()
@@ -1683,7 +1690,7 @@ def invoke_capability(
     output = {key: fragment[key] for key in item["provides"]}
     record(True)
     record_circuit(True)
-    return {
+    return deliver({
         "ok": True,
         "capability_id": capability_id,
         "output": output,
@@ -1692,7 +1699,7 @@ def invoke_capability(
         "response_digest": _digest(
             {"capability_id": capability_id, "input": provided_input, "output": output}
         ),
-    }
+    })
 
 
 def governed_command_runner(limits: ResourceLimits, *, root: Path | None = None):
@@ -2458,9 +2465,7 @@ def build_server(
     receipts = InvocationReceipts(service_root)
     hooks = webhook_config if webhook_config is not None else DISABLED_WEBHOOKS
     webhook_plane = WebhookPlane(service_root, hooks, invoke=invoke_capability)
-    schedule_plane = SchedulePlane(
-        service_root, enabled=bool(schedule_enabled), invoke=invoke_capability
-    )
+    schedule_plane = SchedulePlane(service_root, enabled=bool(schedule_enabled), durable_invoke=invoke_capability)
     from blackhole_agent.mcp_capability_server import (
         CapabilityCatalog,
         CatalogChangeWatcher,

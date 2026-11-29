@@ -37,13 +37,13 @@ then acquires ownership and continues completed or pending schedules from
 their persisted deadlines. Missed deadlines are coalesced into one next fire;
 the scheduler does not replay a backlog.
 
-If the owner dies during a reserved fire, its effects may already have
-happened. The successor marks that schedule `interrupted`, sets `last_error`
-to `schedule_outcome_unknown` with reconciliation instructions, and leaves it
-paused. Inspect the tool's external effects and any available invocation
-artifacts, then deliberately delete and recreate the schedule if it should
-run again. Other schedules continue normally. This is not an exactly-once
-guarantee for arbitrary tool side effects.
+Successful governed invocations commit the output and invocation ID to the
+schedule before returning. A successor keeps that result, counts the fire
+once, and continues from the saved deadline. If the owner dies before the
+result is committed, the successor marks the schedule `interrupted` with
+`schedule_outcome_unknown` and leaves it paused. Inspect the tool's effects
+and available artifacts before deciding whether to recreate that schedule.
+Other schedules continue normally.
 
 The guard file `.blackhole-agent/invocation-schedules.guard` is permanent.
 Its existence does not indicate ownership: the OS lock does. Do not remove it

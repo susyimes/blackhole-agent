@@ -2,8 +2,8 @@
 
 One elected owner starts due jobs in deadline order as governed tool slots
 become available. Waiting jobs retain their deadlines across ownership changes.
-Once a fire is reserved, a crash leaves its effects uncertain. A successor
-pauses it for reconciliation.
+Completed governed invocations commit their result before returning control.
+A successor pauses reserved fires whose effects are still uncertain.
 """
 
 from __future__ import annotations
@@ -116,10 +116,12 @@ class SchedulePlane:
         *,
         enabled: bool = False,
         invoke: InvokeFn | None = None,
+        durable_invoke: InvokeFn | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.enabled = bool(enabled)
         self._invoke = invoke
+        self._durable_invoke = durable_invoke
         self._lock = threading.Lock()
         self._dispatch_lock = threading.Lock()
         self._guard: ExitStack | None = None
@@ -319,24 +321,33 @@ class SchedulePlane:
 
     def _run_tool(self, record: dict[str, Any], slot: AdmissionSequence) -> None:
         schedule_id = record["schedule_id"]
-        try:
-            try:
-                with slot:
-                    if self._invoke is None:
-                        raise ScheduleError(500, "schedule_invoke_unbound")
-                    result = self._invoke(self.root, record["capability_id"], record["input"], cancel_event=None)
-            except Exception as exc:
-                error = str(getattr(exc, "error", None) or f"{type(exc).__name__}: {exc}")
-                self._finish(schedule_id, status="failed", error=error[:400])
-                return
+        committing = False
+
+        def commit(result: dict[str, Any]) -> None:
+            nonlocal committing
+            committing = True
             output = result.get("output") if isinstance(result, Mapping) else None
             invocation_id = result.get("invocation_id") if isinstance(result, Mapping) else None
             self._finish(
-                schedule_id,
-                status="completed",
-                output=dict(output) if isinstance(output, Mapping) else output,
+                schedule_id, status="completed", output=dict(output) if isinstance(output, Mapping) else output,
                 invocation_id=invocation_id if isinstance(invocation_id, str) else None,
             )
+
+        try:
+            try:
+                with slot:
+                    args = (self.root, record["capability_id"], record["input"])
+                    if self._invoke is not None:
+                        commit(self._invoke(*args, cancel_event=None))
+                    elif self._durable_invoke is not None:
+                        self._durable_invoke(*args, cancel_event=None, commit_result=commit)
+                    else:
+                        raise ScheduleError(500, "schedule_invoke_unbound")
+            except Exception as exc:
+                if committing:
+                    raise  # A persistence error cannot certify a failed tool invocation.
+                error = str(getattr(exc, "error", None) or f"{type(exc).__name__}: {exc}")
+                self._finish(schedule_id, status="failed", error=error[:400])
         finally:
             with self._lock:
                 self._in_flight.discard(schedule_id)
