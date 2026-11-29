@@ -47,6 +47,15 @@ class ProcessCancelled(RuntimeError):
     """Raised when a caller-supplied cancel event stops the owned tree."""
 
 
+class ProcessCleanupError(RuntimeError):
+    """The foreground's output is available, but tree shutdown is unconfirmed."""
+
+    def __init__(self, reason: str, output: subprocess.CompletedProcess[str], *, timed_out: bool) -> None:
+        super().__init__(f"Command descendants could not be stopped: {reason}")
+        self.output = output
+        self.timed_out = timed_out
+
+
 MAX_OUTPUT_BYTES_ENV = "BLACKHOLE_MAX_OUTPUT_BYTES"
 DEFAULT_MAX_OUTPUT_BYTES = 1 << 20
 MIN_MAX_OUTPUT_BYTES = 256
@@ -1030,11 +1039,10 @@ def run_captured_process(
         else:
             out, err = read_output(stdout), read_output(stderr)
         if cleanup_error:
-            err += f"\nProcess cleanup: {cleanup_error}"
+            failed = subprocess.CompletedProcess(command, process.returncode, out, err)
+            raise ProcessCleanupError(cleanup_error, failed, timed_out=timed_out)
         if timed_out:
             raise subprocess.TimeoutExpired(command, timeout, output=out, stderr=err)
-        if cleanup_error:
-            raise RuntimeError(f"Command descendants could not be stopped: {cleanup_error}")
         if startup_error.is_file():
             failure = json.loads(startup_error.read_text(encoding="utf-8"))
             raise OSError(failure["errno"], failure["message"], failure["filename"], failure["winerror"])

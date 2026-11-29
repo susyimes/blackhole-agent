@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, TypedDict
 
-from blackhole_agent.file_guard import atomic_write_text
+from blackhole_agent.file_guard import atomic_write_json, atomic_write_text
 from blackhole_agent.kernel_health import (
     CLI_FAILOVER_ORDER,
     FAILOVER_ORDER,
@@ -44,7 +44,10 @@ from blackhole_agent.kernel_health import (
     save_kernel_health,
     trip_kernel,
 )
+from blackhole_agent.process_capture import ProcessCleanupError
 
+PROCESS_CLEANUP_RECEIPT = "process-cleanup-block.json"
+PROCESS_CLEANUP_FAILED = "process_cleanup_failed"
 PRE_SESSION_TRANSPORT_ABORT = "pre_session_transport_abort"
 SESSION_ALREADY_IN_USE = "session_already_in_use"
 SESSION_NOT_FOUND = "session_not_found"
@@ -514,7 +517,12 @@ def synthesize_decision(
     failover_kernel: str = "",
 ) -> dict[str, Any]:
     status = "continue"
-    if failure.class_id == OUTPUT_TRUNCATED:
+    if failure.class_id == PROCESS_CLEANUP_FAILED:
+        status = "blocked"
+        summary = f"Could not confirm that {current_kernel}'s process tree stopped. The workspace has been preserved."
+        strategy = "Keep the worktree and provider receipt available for inspection."
+        next_step = "Confirm the original process tree has exited and reconcile its edits before resuming this mission."
+    elif failure.class_id == OUTPUT_TRUNCATED:
         summary = (
             f"Kernel {current_kernel} truncated by max_tokens. "
             "The session stays on a decision-only resume and the original mission prompt is not replayed."
@@ -760,6 +768,15 @@ def execute_kernel_turn_with_salvage(
     from blackhole_agent.unbound import KernelTurnResult, TurnDecision, extract_json_decision
 
     turn_dir = Path(turn_dir)
+    cleanup_receipt = turn_dir / PROCESS_CLEANUP_RECEIPT
+    if cleanup_receipt.is_file():
+        saved = json.loads(cleanup_receipt.read_bytes())
+        state.kernel, state.session_id = saved["kernel"], saved["session_id"]
+        state.session_started = bool(state.session_id)
+        salvaged = KernelSalvage(**saved["salvage"])
+        return _synthetic_result(state, salvaged, None, KernelTurnResult), TurnDecision.from_payload(
+            salvaged.decision,
+        ), salvaged.to_dict()
     repo = _repo_from_state(state)
     store = health if health is not None else (load_kernel_health(repo) if repo else KernelHealth())
     refresh_kernel_breakers(store, now=now)
@@ -930,6 +947,20 @@ def execute_kernel_turn_with_salvage(
                 if state.kernel == "cursor" and artifact.get("session_id"):
                     state.session_id = str(artifact["session_id"])
                     state.session_started = True
+                if isinstance(error, ProcessCleanupError):
+                    failure = KernelFailureClass(PROCESS_CLEANUP_FAILED, False, str(error))
+                    blocked = KernelSalvage(
+                        failure.class_id, False, "synthesized",
+                        synthesize_decision(failure, current_kernel=provider), "", failure.evidence,
+                        str(artifact.get("_artifact_path") or ""),
+                    )
+                    meta = blocked.to_dict()
+                    atomic_write_json(cleanup_receipt, {
+                        "kernel": provider, "model": model, "session_id": state.session_id, "salvage": meta,
+                    })
+                    return _synthetic_result(state, blocked, None, KernelTurnResult), TurnDecision.from_payload(
+                        blocked.decision,
+                    ), with_probe_meta(meta)
                 evidence = dict(
                     error=error, current_kernel=provider, artifact=artifact,
                     installed_kernels=installed, health=store, now=now,

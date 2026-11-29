@@ -12,7 +12,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from blackhole_agent.process_capture import run_captured_process
+from blackhole_agent.file_guard import atomic_write_text
+from blackhole_agent.process_capture import ProcessCleanupError, run_captured_process
 
 _DEFAULT_COMMAND_RUNNER = subprocess.run
 
@@ -193,6 +194,7 @@ class CursorCliKernel:
         command: list[str] = []
         stdout = stderr = ""
         returncode, timed_out = 0, False
+        cleanup_failure = None
         try:
             if not preflight["ok"]:
                 raise ValueError("; ".join(preflight["diagnostics"]))
@@ -211,6 +213,10 @@ class CursorCliKernel:
                     timeout=timeout_seconds,
                 )
             returncode, stdout, stderr = int(completed.returncode), _text(completed.stdout), _text(completed.stderr)
+        except ProcessCleanupError as exc:
+            cleanup_failure = exc
+            returncode, timed_out = exc.output.returncode, exc.timed_out
+            stdout, stderr = exc.output.stdout, f"{exc}\n{exc.output.stderr}".strip()
         except subprocess.TimeoutExpired as exc:
             returncode, timed_out = 124, True
             stdout, stderr = _text(exc.stdout), _text(exc.stderr) or f"Timed out after {timeout_seconds} seconds"
@@ -218,7 +224,7 @@ class CursorCliKernel:
             returncode, stderr = 127, str(exc)
         message, session_id, parse_error = extract_cursor_result(stdout)
         session_id = session_id or self.config.resume_session_id or ""
-        if returncode or timed_out:
+        if returncode or timed_out or cleanup_failure:
             message = ""  # Failed/partial output must not be salvaged into a completion.
         if parse_error:
             stderr = (stderr + "\n" + parse_error).strip()
@@ -243,8 +249,12 @@ class CursorCliKernel:
             "decision_final": bool(message and session_id and not parse_error and not returncode and not timed_out),
         }
         encoded = json.dumps(payload, default=str, indent=2, ensure_ascii=False) + "\n"
-        result_path.write_text(encoded, encoding="utf-8")
-        (output_dir / "latest-cursor-run.json").write_text(encoded, encoding="utf-8")
+        try:
+            atomic_write_text(result_path, encoded)
+            atomic_write_text(output_dir / "latest-cursor-run.json", encoded)
+        finally:
+            if cleanup_failure:
+                raise cleanup_failure
         if timed_out:
             raise TimeoutError(f"Cursor CLI timed out; details: {result_path}")
         if returncode or parse_error or not session_id:

@@ -112,6 +112,8 @@ from blackhole_agent.capability_compounder import (
     detect_lineage_drift,
 )
 from blackhole_agent.kernel_salvage import (
+    PROCESS_CLEANUP_FAILED,
+    PROCESS_CLEANUP_RECEIPT,
     TURN_STATUSES as TURN_STATUSES,
     FallbackSession,
     execute_kernel_turn_with_salvage,
@@ -2043,6 +2045,25 @@ def _persist_unbound_turn(
     return persisted
 
 
+def _persist_process_cleanup_block(state_path: Path, state: UnboundMission, receipt: Path) -> dict[str, Any]:
+    saved = json.loads(receipt.read_bytes())
+    salvage = saved["salvage"]
+    decision = salvage["decision"]
+    state.iteration += 1
+    state.kernel, state.model, state.session_id = saved["kernel"], saved["model"], saved["session_id"]
+    state.session_started = bool(state.session_id)
+    state.last_summary, state.last_error = decision["summary"], salvage["evidence"]
+    state.current_strategy, state.next_step = decision["strategy"], decision["next_step"]
+    record = {
+        **decision, "schema_version": SCHEMA_VERSION, "iteration": state.iteration,
+        "finished_at": utc_now_iso(), "kernel": state.kernel, "session_id": state.session_id,
+        "requested_status": "blocked", "effective_status": "blocked", "commit_sha": "",
+        "mission_goal": state.goal, "done_when": state.done_when,
+        "kernel_result_path": salvage["artifact_path"], "kernel_salvage": salvage,
+    }
+    return _persist_unbound_turn(state_path, state, record, receipt.parent, event_offset=0)
+
+
 def _resume_accepted_milestone(
     state_path: Path, pending: Path, previous: UnboundMission, command_runner: Callable[..., Any],
 ) -> dict[str, Any]:
@@ -2127,6 +2148,9 @@ def run_unbound_turn(
             raise FileNotFoundError(f"Mission workspace does not exist: {workspace}")
         iteration = state.iteration + 1
         turn_dir = state_path.parent / "turns" / f"{iteration:04d}"
+        cleanup_receipt = turn_dir / PROCESS_CLEANUP_RECEIPT
+        if cleanup_receipt.is_file():
+            return _persist_process_cleanup_block(state_path, state, cleanup_receipt)
         pending = turn_dir / "accepted-milestone.json"
         if pending.is_file():
             return _resume_accepted_milestone(state_path, pending, state, command_runner)
@@ -2184,6 +2208,8 @@ def run_unbound_turn(
             command_runner=command_runner,
             refresh_prompt=fresh_prompt,
         )
+        if salvage_meta.get("class_id") == PROCESS_CLEANUP_FAILED:
+            return _persist_process_cleanup_block(state_path, state, cleanup_receipt)
         if salvage_meta.get("ok") is True:
             state.decision_only_resume = False
         (turn_dir / "final-message.md").write_text(kernel_result.last_message, encoding="utf-8")
