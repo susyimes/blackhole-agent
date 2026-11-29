@@ -300,6 +300,19 @@ def acquire_receiver_head(
     return ""
 
 
+def receiver_contains_release(
+    repo: Path, remote: str, branch: str, receiver: PublicationReceiver, head: str, tip: str,
+    command_runner: Callable[..., Any],
+) -> tuple[bool, str]:
+    """Verify the reviewed commit against the actual receiving history."""
+    from blackhole_agent.unbound import remote_head_is_fast_forward
+
+    if not head or head == tip:
+        return head == tip, ""
+    error = acquire_receiver_head(repo, remote, branch, head, receiver.read_url, command_runner)
+    return not error and remote_head_is_fast_forward(repo, tip, head, command_runner=command_runner), error
+
+
 def deliver_reviewed_ref(
     repo: Path, remote: str, branch: str, receiver: PublicationReceiver, expected: str, tip: str,
     command_runner: Callable[..., Any],
@@ -333,6 +346,9 @@ def deliver_reviewed_ref(
             return command, tip, ""
         current = observed or "(missing)"
         if observed != expected:
+            delivered, read_error = receiver_contains_release(repo, remote, branch, receiver, observed, tip, command_runner)
+            if delivered or read_error:
+                return command, observed, read_error
             return command, observed, f"{STALE_PUBLICATION}: expected {expected or '(missing)'}, observed {current}"
         if not retryable or retried:
             return command, observed, error or f"Remote verification mismatch: expected {tip}, observed {current}"

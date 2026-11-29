@@ -638,10 +638,10 @@ def publish_lineage(
         REMOTE_HEAD_MISMATCH_PREFIX,
         STALE_PUBLICATION,
         PublicationReview,
-        acquire_receiver_head,
         deliver_reviewed_ref,
         integrate_clean_divergence,
         publication_receivers,
+        receiver_contains_release,
     )
 
     remote_before = ""
@@ -692,36 +692,40 @@ def publish_lineage(
     before = review.before if review else current
     remote_before = before[0]
     publish_sha = review.tip if review else commit_sha
-    if review:
-        for index, (head, approved) in enumerate(zip(current, before)):
-            expected = publish_sha if index < review.delivered else approved
-            if head not in (expected, publish_sha):
-                return receipt(f"{STALE_PUBLICATION}: destination {index + 1} expected "
-                               f"{expected or '(missing)'}, observed {head or '(missing)'}")
-        if not remote_head_is_fast_forward(repo_path, commit_sha, publish_sha, command_runner=command_runner):
-            return receipt(f"{STALE_PUBLICATION}: saved release tip is unavailable or no longer descends from {commit_sha}")
-    elif (review_path is None or len(receivers) == 1) and all(head == publish_sha for head in before):
-        return receipt(after=publish_sha)
-    for receiver, head in zip(receivers, before):
-        if review is None:
-            error = acquire_receiver_head(repo_path, remote, branch, head, receiver.read_url, command_runner)
+    if review and not remote_head_is_fast_forward(repo_path, commit_sha, publish_sha, command_runner=command_runner):
+        return receipt(f"{STALE_PUBLICATION}: saved release tip is unavailable or no longer descends from {commit_sha}")
+
+    def contains_release(index: int, head: str) -> tuple[bool, str]:
+        return receiver_contains_release(repo_path, remote, branch, receivers[index], head, publish_sha, command_runner)
+
+    pending = set()
+    for index, (head, approved) in enumerate(zip(current, before)):
+        if head == publish_sha:
+            continue
+        expected = publish_sha if review and index < review.delivered else approved
+        if review is None or head != expected:
+            delivered, error = contains_release(index, head)
             if error:
                 return receipt(error)
-        if remote_head_is_fast_forward(repo_path, head, publish_sha, command_runner=command_runner):
-            continue
-        # Integrate only the primary receiving history when making a new review.
-        if review is None and head == remote_before:
+            if delivered:
+                continue
+        if head != expected:
+            return receipt(f"{STALE_PUBLICATION}: destination {index + 1} expected "
+                           f"{expected or '(missing)'}, observed {head or '(missing)'}")
+        pending.add(index)
+        if not remote_head_is_fast_forward(repo_path, head, publish_sha, command_runner=command_runner):
+            merged = ""
             try:
-                merged = integrate_clean_divergence(repo_path, head, publish_sha, command_runner=command_runner)
+                if review is None and head == remote_before:
+                    merged = integrate_clean_divergence(repo_path, head, publish_sha, command_runner=command_runner)
             except ValueError as exc:
                 return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: capabilities/ledger.json: {exc}")
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 return receipt(f"Unable to integrate receiving history: {exc}")
-            if merged and remote_head_is_fast_forward(repo_path, head, merged, command_runner=command_runner):
-                publish_sha = merged
-                continue
-        return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: {head} is not a fast-forward ancestor of {publish_sha}")
-    for head in dict.fromkeys(approved for actual, approved in zip(current, before) if actual != publish_sha):
+            if not merged or not remote_head_is_fast_forward(repo_path, head, merged, command_runner=command_runner):
+                return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: {head} is not a fast-forward ancestor of {publish_sha}")
+            publish_sha = merged
+    for head in dict.fromkeys(before[index] for index in sorted(pending)):
         if head:
             protected = evaluate_candidate_protected_paths(
                 target_repo_path=repo_path, candidate_repo_path=repo_path,
@@ -732,29 +736,35 @@ def publish_lineage(
                 detail = f": {', '.join(protected.touched)}" if protected.touched else ""
                 return receipt(protected.reason + detail)
 
-    if review_path is not None and review is None and len(receivers) > 1:
+    if review_path is not None and review is None and pending:
         review = PublicationReview(commit_sha, publish_sha, receiver_ids, before)
         review.save(review_path)
-    for index, (receiver, head, approved) in enumerate(zip(receivers, current, before), start=1):
-        if head != publish_sha:
+    primary = current[0]
+    for index, (receiver, approved) in enumerate(zip(receivers, before)):
+        if index in pending:
             command, observed, error = deliver_reviewed_ref(
                 repo_path, remote, branch, receiver, approved, publish_sha, command_runner,
             )
             if error:
                 if len(receivers) > 1:
-                    return receipt(f"{error} (destination {index} of {len(receivers)})")
+                    return receipt(f"{error} (destination {index + 1} of {len(receivers)})")
                 return receipt(error, observed)
-        if review is not None and index > review.delivered:
-            review = replace(review, delivered=index)
+            if index == 0:
+                primary = observed
+        if review is not None and index >= review.delivered:
+            review = replace(review, delivered=index + 1)
             review.save(review_path)
     if len(receivers) > 1:
         after, error = read_heads()
         if error:
             return receipt(error)
-        if any(head != publish_sha for head in after):
-            tips = ", ".join(head or "(missing)" for head in after)
-            return receipt(f"{STALE_PUBLICATION}: expected {publish_sha}, observed {tips}")
-    return receipt(after=publish_sha)
+        for index, head in enumerate(after):
+            delivered, error = contains_release(index, head)
+            if not delivered:
+                return receipt(error or f"{STALE_PUBLICATION}: destination {index + 1} lacks {publish_sha}, "
+                               f"observed {head or '(missing)'}")
+        primary = after[0]
+    return receipt(after=primary)
 
 
 def unbound_kernel_harnesses() -> tuple[ProviderHarness, ...]:

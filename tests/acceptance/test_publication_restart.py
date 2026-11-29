@@ -1,4 +1,4 @@
-"""Crash the real controller between two local Git receiver deliveries."""
+"""Recover Git delivery across transport loss, peer commits and controller restarts."""
 
 import json
 import os
@@ -14,6 +14,12 @@ def git(repo, *args, env=None):
     return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
 
 
+def peer_commit(receiver, parent=""):
+    tree = git(receiver, "rev-parse", "main^{tree}")
+    return git(receiver, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid",
+               "commit-tree", tree, *(["-p", parent] if parent else []), "-m", "peer release")
+
+
 def worker(root, phase):
     repo = root / "publisher"
 
@@ -24,6 +30,12 @@ def worker(root, phase):
                 os._exit(73)
             with (root / "pushes.txt").open("a", encoding="utf-8") as log:
                 log.write(f"{phase} {Path(destination).name}\n")
+            if phase == "lost" and destination.endswith("primary.git"):
+                subprocess.run(command, **kwargs, check=True)
+                primary = root / "primary.git"
+                release = git(primary, "rev-parse", "main")
+                git(primary, "update-ref", "refs/heads/main", peer_commit(primary, release), release)
+                return subprocess.CompletedProcess(command, 1, "", "fatal: Empty reply from server")
         return subprocess.run(command, **kwargs)
 
     return unbound.run_continuous_loop(
@@ -32,7 +44,7 @@ def worker(root, phase):
     )
 
 
-def observe(root, *, delete):
+def observe(root, case):
     root.mkdir()
     repo, primary, mirror = (root / name for name in ("publisher", "primary.git", "mirror.git"))
     git(root, "init", "-qb", "main", str(repo))
@@ -61,16 +73,30 @@ def observe(root, *, delete):
         return result.returncode, result.stderr.decode("utf-8", errors="replace")[-600:]
 
     def heads():
-        tips = {seed: "seed", release: "reviewed", "": "absent"}
-        return [tips.get(git(peer, "for-each-ref", "--format=%(objectname)", "refs/heads/main"), "other")
-                for peer in (primary, mirror)]
+        seen = [git(peer, "for-each-ref", "--format=%(objectname)", "refs/heads/main") for peer in (primary, mirror)]
 
-    first_exit, first_error = start("first")
+        def contains(peer, tip):
+            return tip and subprocess.run(
+                ["git", "merge-base", "--is-ancestor", release, tip], cwd=peer, stderr=subprocess.PIPE,
+            ).returncode == 0
+
+        labels = {seed: "seed", release: "reviewed", "": "absent"}
+        return [labels.get(tip) or ("advanced" if contains(peer, tip) else "unrelated")
+                for peer, tip in zip((primary, mirror), seen)]
+
+    first_exit, first_error = start("lost" if case == "lost" else "first")
     partial = heads()
-    if delete:
+    if case == "deleted":
         git(mirror, "update-ref", "-d", "refs/heads/main", seed)
-    git(repo, "commit", "--allow-empty", "-qm", "later local commit")
-    second_exit, second_error = start("restart")
+    if case in {"advanced", "unrelated"}:
+        descendant = peer_commit(primary, release if case == "advanced" else "")
+        git(primary, "update-ref", "refs/heads/main", descendant, release)
+    primary_before = git(primary, "rev-parse", "main")
+    if case == "lost":
+        second_exit, second_error = None, ""
+    else:
+        git(repo, "commit", "--allow-empty", "-qm", "later local commit")
+        second_exit, second_error = start("restart")
     state = json.loads(unbound.continuous_loop_state_path(repo).read_bytes())
     pushes = root / "pushes.txt"
     return {
@@ -79,20 +105,30 @@ def observe(root, *, delete):
         "pushes": pushes.read_text(encoding="utf-8").splitlines() if pushes.exists() else [],
         "published": state["publish_count"] == 1,
         "terminal_refusal": bool(state["last_publish_error"] and not state["pending_publish_ref"]),
+        "primary_preserved": git(primary, "rev-parse", "main") == primary_before,
+        "published_primary": state["last_published_ref"] == primary_before,
     }
 
 
 def acceptance(root):
-    cases = {name: observe(root / name, delete=name == "deleted") for name in ("unchanged", "deleted")}
-    def met(row, deleted):
-        return (
-            row["exits"] == [73, 0] and row["before_restart"] == ["reviewed", "seed"]
-            and row["after_restart"] == ["reviewed", "absent" if deleted else "reviewed"]
-            and row["pushes"] == (["first primary.git"] if deleted else ["first primary.git", "restart mirror.git"])
-            and row["published"] == (not deleted) and row["terminal_refusal"] == deleted
+    paths = {"unchanged": ["reviewed", "reviewed"], "advanced": ["advanced", "reviewed"],
+             "lost": ["advanced", "reviewed"], "deleted": ["reviewed", "absent"],
+             "unrelated": ["unrelated", "seed"]}
+    cases = {name: observe(root / name, name) for name in paths}
+    passed = True
+    for name, row in cases.items():
+        refused = name in {"deleted", "unrelated"}
+        lost = name == "lost"
+        pushes = ["lost primary.git", "lost mirror.git"] if lost else ["first primary.git"]
+        if not (lost or refused):
+            pushes.append("restart mirror.git")
+        passed &= (
+            row["exits"] == ([0, None] if lost else [73, 0])
+            and row["before_restart"] == (paths[name] if lost else ["reviewed", "seed"])
+            and row["after_restart"] == paths[name] and row["pushes"] == pushes
+            and row["published"] == row["published_primary"] == (not refused)
+            and row["primary_preserved"] and row["terminal_refusal"] == refused
         )
-
-    passed = met(cases["unchanged"], False) and met(cases["deleted"], True)
     return {"passed": passed, "observed": cases}
 
 
