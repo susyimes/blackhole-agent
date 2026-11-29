@@ -704,7 +704,7 @@ def test_create_mission_recovers_when_worktree_add_times_out_after_clean_checkou
 
     def timeout_after_checkout(command, **kwargs):
         completed = subprocess.run(command, **kwargs)
-        if command[:3] == ["git", "worktree", "add"]:
+        if command[-6:-3] == ["worktree", "add", "-b"]:
             raise subprocess.TimeoutExpired(
                 command,
                 kwargs["timeout"],

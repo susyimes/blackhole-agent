@@ -580,24 +580,12 @@ def worktree_checkout_is_ready(
     if not workspace.is_dir():
         return False
     try:
-        actual_head = git_head(workspace, command_runner=command_runner)
-        actual_branch = git_text(
-            workspace,
-            ["git", "symbolic-ref", "--short", "HEAD"],
-            command_runner=command_runner,
-        )
-        status = git_text(
-            workspace,
-            ["git", "status", "--porcelain=v1", "--untracked-files=all"],
-            command_runner=command_runner,
-        )
+        status = git_text(workspace, ["git", "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+                          command_runner=command_runner).splitlines()
     except Exception:
         return False
-    return (
-        actual_head == expected_head
-        and actual_branch == expected_branch
-        and not status
-    )
+    return (f"# branch.oid {expected_head}" in status and f"# branch.head {expected_branch}" in status
+            and all(line.startswith("# ") for line in status))
 
 
 def remote_branch_head(
@@ -933,8 +921,13 @@ def create_mission(
             )
             if not recovered:
                 parent.mkdir(parents=True, exist_ok=True)
+                command = ["git"]
+                configured = run_command(["git", "config", "--get", "checkout.workers"], cwd=repo_path,
+                                         command_runner=command_runner, check=False)
+                if configured.returncode == 1:
+                    command.extend(["-c", f"checkout.workers={min(4, os.cpu_count() or 1)}"])
                 try:
-                    run_command(["git", "worktree", "add", "-b", state.branch, str(workspace), state.base_head],
+                    run_command([*command, "worktree", "add", "-b", state.branch, str(workspace), state.base_head],
                                 cwd=repo_path, command_runner=command_runner, timeout=WORKTREE_SETUP_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired:
                     if not worktree_checkout_is_ready(workspace, expected_branch=state.branch,

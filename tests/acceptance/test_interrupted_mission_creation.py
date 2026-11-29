@@ -26,7 +26,7 @@ def controller(root, phase):
         unbound.atomic_write_json = interrupt_pointer
 
     def runner(command, **kwargs):
-        if command[:3] != ["git", "worktree", "add"]:
+        if command[-6:-3] != ["worktree", "add", "-b"]:
             return subprocess.run(command, **kwargs)
         with (root / "allocations").open("a", encoding="utf-8") as trace:
             trace.write(json.dumps(command[-3:]) + "\n")
