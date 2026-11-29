@@ -14,7 +14,7 @@ from typing import Any, Callable
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from blackhole_agent.file_guard import atomic_write_json, replace_file
-from blackhole_agent.milestone_commit import run_git_pathspec
+from blackhole_agent.milestone_commit import git_index_path, run_git_pathspec
 
 _PRIVATE_NAMES = {".env", ".env.local", "credentials.json", "id_rsa", "id_rsa.pub"}
 
@@ -37,12 +37,6 @@ def _skip_reason(root: Path, name: str) -> str:
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
             return "special_file"
     return ""
-
-
-def _index_path(root: Path, runner: Callable) -> Path:
-    from blackhole_agent.unbound import git_text
-
-    return Path(git_text(root, ["git", "rev-parse", "--path-format=absolute", "--git-path", "index"], command_runner=runner))
 
 
 def _entry_status(root: Path, runner: Callable, state_dir: Path | None) -> list[tuple[str, str]]:
@@ -94,7 +88,7 @@ def _save_edits(root: Path, destination: Path, runner: Callable, state_dir: Path
         tmp = Path(scratch)
         index = tmp / "index"
         env = {**os.environ, "GIT_INDEX_FILE": str(index)}
-        real_index = _index_path(root, runner)
+        real_index = git_index_path(root, runner)
         stamps = {real_index: _stamp(real_index)}
         if real_index.exists():
             shutil.copyfile(real_index, index)
@@ -146,7 +140,7 @@ def _restore_index(root: Path, archive: ZipFile, runner: Callable) -> None:
             shutil.copyfileobj(source, pack)
             pack.seek(0)
             runner(["git", "unpack-objects", "-r"], cwd=root, stdin=pack, capture_output=True, check=True, timeout=120)
-    index = _index_path(root, runner)
+    index = git_index_path(root, runner)
     lock = index.with_name(index.name + ".lock")
     key = hashlib.sha256(os.fsencode(archive.filename)).hexdigest()
     prepared = index.with_name(f"blackhole-{key}.index")

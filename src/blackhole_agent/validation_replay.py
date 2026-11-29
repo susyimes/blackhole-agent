@@ -23,6 +23,7 @@ import inspect
 import json
 import subprocess
 import tempfile
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -179,35 +180,6 @@ def reproduce_resilient(
     return replays
 
 
-def _write_proved_closer(root: Path, capability_id: str) -> Path:
-    from blackhole_agent.capability_compounder import (
-        Capability,
-        CapabilityLedger,
-        default_ledger_path,
-        register_capability,
-        save_ledger,
-    )
-
-    path = default_ledger_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    ledger = CapabilityLedger()
-    register_capability(
-        ledger,
-        Capability(
-            id=capability_id,
-            name=capability_id,
-            description="Proved structural closer for validation_replay_failed.",
-            kind="python",
-            entry="blackhole_agent.local_capability_kernel:builtin_fixture_probe",
-            proof_command="uv run python -c \"print('ok')\"",
-            last_proof_exit_code=0,
-        ),
-        replace=True,
-    )
-    save_ledger(path, ledger)
-    return path
-
-
 def validation_replay_resilience_proof_command() -> str:
     return (
         "uv run python -c \"from blackhole_agent.validation_replay import "
@@ -273,14 +245,9 @@ def ensure_validation_replay_resilience_capability(*, repo_path: Path | None = N
 def builtin_validation_replay_resilience_proof() -> dict[str, Any]:
     """Hermetic proof: a later long growth proof cannot reject a milestone."""
 
-    from blackhole_agent.kernel_class_closure import class_closure_ids, class_is_closed
+    from blackhole_agent.kernel_class_closure import class_closure_ids
     from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
-    from blackhole_agent.pattern_register import (
-        PatternRegister,
-        record_occurrence,
-        required_pattern_mission,
-        save_register,
-    )
+    from blackhole_agent.milestone_commit import check_pattern_closure
     from blackhole_agent.unbound import TurnDecision, evaluate_milestone, reproduce_validation
 
     checks: dict[str, bool] = {}
@@ -358,101 +325,24 @@ def builtin_validation_replay_resilience_proof() -> dict[str, Any]:
             bool(launder) and launder[0].get("ok") is False and launder[0].get("witnessed") is False
         )
 
-        decision = TurnDecision.from_payload(
-            {
-                "status": "milestone",
-                "summary": "behavior increment",
-                "strategy": "class-level witness replay",
-                "next_step": "none",
-                "capability_delta": "Validation replay survives unbounded growth proofs.",
-                "outcome_evidence": ["src/blackhole_agent/validation_replay.py"],
-                "validation": [
-                    {
-                        "command": _LATER_OCCURRENCE_PROOF,
-                        "exit_code": 0,
-                        "summary": "later depth",
-                    }
-                ],
-                "done_when_met": False,
-                "commit_message": "",
-                "mission_goal": "",
-                "done_when": "",
-            }
-        )
-        accepted = evaluate_milestone(
-            decision,
-            changed_paths=["src/blackhole_agent/validation_replay.py"],
-            workspace=workspace,
-            command_runner=runner,
-            replay_timeout=1,
-        )
-        hang_decision = TurnDecision.from_payload(
-            {
-                "status": "milestone",
-                "summary": "hang",
-                "strategy": "class-level witness replay",
-                "next_step": "none",
-                "capability_delta": "Hangs still fail closed.",
-                "outcome_evidence": ["src/blackhole_agent/validation_replay.py"],
-                "validation": [
-                    {
-                        "command": 'python -c "import time; time.sleep(30)"',
-                        "exit_code": 0,
-                        "summary": "hang",
-                    }
-                ],
-                "done_when_met": False,
-                "commit_message": "",
-                "mission_goal": "",
-                "done_when": "",
-            }
-        )
-        rejected = evaluate_milestone(
-            hang_decision,
-            changed_paths=["src/blackhole_agent/validation_replay.py"],
-            workspace=workspace,
-            command_runner=runner,
-            replay_timeout=1,
-        )
+        source = "src/blackhole_agent/validation_replay.py"
+        decision = TurnDecision.from_payload({
+            "status": "milestone", "capability_delta": "Validation replay survives unbounded growth proofs.",
+            "outcome_evidence": [source], "validation": [{"command": _LATER_OCCURRENCE_PROOF, "exit_code": 0}],
+        })
+        options = dict(changed_paths=[source], workspace=workspace, command_runner=runner, replay_timeout=1)
+        accepted = evaluate_milestone(decision, **options)
+        hang_decision = replace(decision, validation=({"command": 'python -c "import time; time.sleep(30)"', "exit_code": 0},))
+        rejected = evaluate_milestone(hang_decision, **options)
         checks["milestone_accepts_later_witnessed_proof"] = accepted.accepted is True
         checks["milestone_still_rejects_hang"] = rejected.accepted is False and any(
             "timed out" in reason for reason in rejected.reasons
         )
 
-    with tempfile.TemporaryDirectory(prefix="validation-replay-open-") as tmp:
-        root = Path(tmp)
-        register = PatternRegister(recurrence_threshold=3)
-        for index in range(3):
-            record_occurrence(
-                register,
-                VALIDATION_REPLAY_FAILED,
-                source="proof",
-                summary=f"validation replay timed out {index}",
-                evidence="validation replay timed out: uv run python -m blackhole_agent.capability_application_growth later-proof",
-            )
-        save_register(root, register)
-        checks["forced_while_closer_unproved"] = (
-            (required_pattern_mission(root) or {}).get("class_id") == VALIDATION_REPLAY_FAILED
-            and not class_is_closed(VALIDATION_REPLAY_FAILED, root)
-        )
-
-    with tempfile.TemporaryDirectory(prefix="validation-replay-closed-") as tmp:
-        root = Path(tmp)
-        register = PatternRegister(recurrence_threshold=3)
-        for index in range(3):
-            record_occurrence(
-                register,
-                VALIDATION_REPLAY_FAILED,
-                source="proof",
-                summary=f"validation replay timed out {index}",
-            )
-        save_register(root, register)
-        _write_proved_closer(root, VALIDATION_REPLAY_RESILIENCE_ID)
-        checks["proved_closer_drops_forced_mission"] = (
-            class_is_closed(VALIDATION_REPLAY_FAILED, root)
-            and required_pattern_mission(root) is None
-        )
-
+    checks.update(check_pattern_closure(
+        VALIDATION_REPLAY_FAILED, VALIDATION_REPLAY_RESILIENCE_ID, "validation replay timed out",
+        f"validation replay timed out: {_LATER_OCCURRENCE_PROOF}",
+    ))
     checks["updated_at_helper"] = bool(_utc_now())
     checks["schema_version"] = SCHEMA_VERSION == 1
     checks["no_skill_route"] = not legacy_pipeline_was_used()

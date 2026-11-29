@@ -48,7 +48,7 @@ from blackhole_agent.kernel_resume import (
     hydrate_mission_from_campaign,
 )
 from blackhole_agent.genesis_rollback import GenesisRollback, restore_unaccepted_workspace as restore_unaccepted_workspace
-from blackhole_agent.milestone_commit import ensure_git_longpaths, stage_milestone_paths
+from blackhole_agent.milestone_commit import ensure_git_longpaths, preview_milestone_tree, stage_milestone_tree
 from blackhole_agent.mission_prompt import TurnPrompt, compact_text, decision_only_prompt
 from blackhole_agent.mission_selection import (
     SELECTION_REJECTION_LIMIT,
@@ -1310,11 +1310,12 @@ def _porcelain_entries(
     workspace: Path,
     *,
     command_runner: Callable[..., Any] = subprocess.run,
+    env: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
     # A rename is two independent paths for staging, restoration and change reporting.
     result = run_command(
         ["git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
-        cwd=workspace, command_runner=command_runner, exact_stdout=True,
+        cwd=workspace, command_runner=command_runner, exact_stdout=True, env=env,
     )
     return [(record[:2], record[3:]) for record in result.stdout.split("\0") if record]
 
@@ -1718,64 +1719,37 @@ def reproduce_validation(
     )
 
 
+def _workspace_goal_check(workspace: Path, script: str, timeout: int) -> dict[str, Any] | None:
+    try:
+        completed = run_text_command([sys.executable, "-c", script], cwd=workspace, timeout=timeout)
+    except Exception:  # noqa: BLE001 - older worktrees can lack the goal checks
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        return json.loads(completed.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError, AttributeError):
+        return None
+
+
 def run_workspace_goal_watchdog(workspace: Path, *, timeout: int = 120) -> dict[str, Any] | None:
-    """Run the goal watchdog in a mission workspace subprocess.
-
-    Returns the watchdog summary, or ``None`` when the workspace predates
-    the application plane (import failure, timeout, malformed output) — old
-    worktrees are never penalized for lacking the watchdog.
-    """
-
     script = (
         "import json;"
         "from blackhole_agent.capability_watchdog import run_goal_watchdog;"
         "r=run_goal_watchdog();"
         "print(json.dumps({'ok': bool(r['ok']), 'drifted_goals': r['drifted_goals']}))"
     )
-    try:
-        completed = run_text_command(
-            [sys.executable, "-c", script],
-            cwd=workspace,
-            timeout=timeout,
-        )
-    except Exception:  # noqa: BLE001 - watchdog unavailability must never block a milestone
-        return None
-    if completed.returncode != 0:
-        return None
-    try:
-        return json.loads(completed.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError, AttributeError):
-        return None
+    return _workspace_goal_check(workspace, script, timeout)
 
 
 def run_workspace_goal_recovery(workspace: Path, *, timeout: int = 300) -> dict[str, Any] | None:
-    """Run the recovery loop (persist=True) in a mission workspace subprocess.
-
-    Returns the recovery summary, or ``None`` when the workspace predates
-    the recovery loop or the run fails — the caller then refuses on the
-    original drift evidence.
-    """
-
     script = (
         "import json;"
         "from blackhole_agent.capability_recovery import run_recovery_loop;"
         "r=run_recovery_loop(persist=True);"
         "print(json.dumps({'ok': bool(r['ok']), 'repairs': r['repairs'], 'recovery': r['recovery']}))"
     )
-    try:
-        completed = run_text_command(
-            [sys.executable, "-c", script],
-            cwd=workspace,
-            timeout=timeout,
-        )
-    except Exception:  # noqa: BLE001 - recovery unavailability falls back to plain refusal
-        return None
-    if completed.returncode != 0:
-        return None
-    try:
-        return json.loads(completed.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError, AttributeError):
-        return None
+    return _workspace_goal_check(workspace, script, timeout)
 
 
 def evaluate_milestone(
@@ -2009,36 +1983,24 @@ def commit_milestone(
     milestone_number: int,
     *,
     command_runner: Callable[..., Any] = subprocess.run,
+    expected: tuple[str, str] | None = None,
 ) -> str:
-    """Commit pending mission changes; preserve an agent-authored commit when already clean.
-
-    Stage porcelain-listed paths instead of ``git add -A``. Walking the whole
-    tree is the recurring ``milestone_rejected`` class: Git for Windows dies
-    on unreadable long-path forage scratch and aborts a proved increment.
-    """
-
+    """Record the accepted Git tree, retaining an already committed candidate."""
     ensure_git_longpaths(workspace, command_runner=command_runner)
-    entries = _porcelain_entries(workspace, command_runner=command_runner)
-    if entries:
-        # Index-only changes already participate in the commit. Re-adding a staged deletion fails.
-        pending = [path for status, path in entries if status[1] != " "]
-        if pending:
-            stage_milestone_paths(workspace, pending, command_runner=command_runner)
-        staged = run_command(
-            ["git", "diff", "--cached", "--quiet"],
-            cwd=workspace,
-            command_runner=command_runner,
-            check=False,
-        )
-        if staged.returncode == 1:
-            run_command(
-                ["git", "commit", "-m", semantic_commit_message(decision, milestone_number)],
-                cwd=workspace,
-                command_runner=command_runner,
-            )
-        elif staged.returncode != 0:
-            raise RuntimeError("Unable to inspect staged milestone changes.")
-    return git_head(workspace, command_runner=command_runner)
+    if expected is not None and preview_milestone_tree(workspace, command_runner) != expected:
+        raise RuntimeError("Git candidate changed during milestone validation. Recheck the pending edits.")
+    head, tree = stage_milestone_tree(workspace, command_runner)
+    if expected is not None and (head, tree) != expected:
+        raise RuntimeError("Git candidate changed while staging the validated milestone.")
+    if tree == git_text(workspace, ["git", "rev-parse", head + "^{tree}"], command_runner=command_runner):
+        return head
+    run_command(["git", "commit", "-m", semantic_commit_message(decision, milestone_number)],
+                cwd=workspace, command_runner=command_runner)
+    commit = git_head(workspace, command_runner=command_runner)
+    if expected is not None and tree != git_text(workspace, ["git", "rev-parse", commit + "^{tree}"],
+                                                 command_runner=command_runner):
+        raise RuntimeError("Git recorded a different tree from the validated milestone.")
+    return commit
 
 
 @contextmanager
@@ -2184,6 +2146,12 @@ def run_unbound_turn(
             state.last_milestone_head,
             command_runner=command_runner,
         )
+        expected = capture_error = None
+        if decision.status in {"milestone", "complete"} and any(map(is_behavior_path, changed_paths)):
+            try:
+                expected = preview_milestone_tree(workspace, command_runner)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                capture_error = str(error)
         gate = evaluate_milestone(
             decision,
             changed_paths=changed_paths,
@@ -2210,12 +2178,10 @@ def run_unbound_turn(
                        and str(kernel_result.kernel or "") == "local" and not changed_paths)
         if gate.accepted and not skip_commit:
             try:
-                commit_sha = commit_milestone(
-                    workspace,
-                    decision,
-                    milestone_number,
-                    command_runner=command_runner,
-                )
+                if capture_error is not None:
+                    raise RuntimeError(f"Could not capture Git candidate before validation: {capture_error}")
+                commit_sha = commit_milestone(workspace, decision, milestone_number, command_runner=command_runner,
+                                              expected=expected)
             except Exception as error:
                 gate = replace(gate, requested=True, accepted=False, reasons=(*gate.reasons, f"milestone commit failed: {error}"))
                 effective_status = "continue"

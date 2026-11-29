@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from datetime import datetime, timezone
@@ -122,6 +123,7 @@ def run_git_pathspec(
     paths: Sequence[str],
     *,
     command_runner: Callable[..., Any],
+    env: dict[str, str] | None = None,
 ) -> None:
     """Pass exact UTF-8 filenames to Git without glob expansion or an argv length limit."""
 
@@ -131,7 +133,7 @@ def run_git_pathspec(
         raise ValueError("Git needs nonempty filenames without NUL")
     run_command(
         ["git", "--literal-pathspecs", *arguments, "--pathspec-from-file=-", "--pathspec-file-nul"],
-        cwd=workspace, command_runner=command_runner, input_bytes=("\0".join(paths) + "\0").encode("utf-8"),
+        cwd=workspace, command_runner=command_runner, input_bytes=("\0".join(paths) + "\0").encode("utf-8"), env=env,
     )
 
 
@@ -140,6 +142,7 @@ def stage_milestone_paths(
     paths: Sequence[str],
     *,
     command_runner: Callable[..., Any] = subprocess.run,
+    env: dict[str, str] | None = None,
 ) -> dict[str, list[str]]:
     """Stage listed paths without ``git add -A``.
 
@@ -160,7 +163,7 @@ def stage_milestone_paths(
             pending.append(path)
     try:
         if pending:
-            run_git_pathspec(workspace, ["add"], pending, command_runner=command_runner)
+            run_git_pathspec(workspace, ["add"], pending, command_runner=command_runner, env=env)
         return {"staged": pending, "skipped": skipped}
     except RuntimeError as error:
         if not is_unreadable_tree_error(str(error)):
@@ -168,7 +171,7 @@ def stage_milestone_paths(
     staged = []
     for path in pending:
         try:
-            run_git_pathspec(workspace, ["add"], [path], command_runner=command_runner)
+            run_git_pathspec(workspace, ["add"], [path], command_runner=command_runner, env=env)
         except RuntimeError as error:
             if is_behavior_path(path) or not is_unreadable_tree_error(str(error)):
                 raise
@@ -176,6 +179,38 @@ def stage_milestone_paths(
         else:
             staged.append(path)
     return {"staged": staged, "skipped": skipped}
+
+
+def git_index_path(workspace: Path, runner: Callable[..., Any]) -> Path:
+    from blackhole_agent.unbound import git_text
+
+    return Path(git_text(workspace, ["git", "rev-parse", "--path-format=absolute", "--git-path", "index"],
+                         command_runner=runner))
+
+
+def stage_milestone_tree(
+    workspace: Path, runner: Callable[..., Any], env: dict[str, str] | None = None,
+) -> tuple[str, str]:
+    from blackhole_agent.unbound import _porcelain_entries, git_head, run_command
+
+    head = git_head(workspace, command_runner=runner)
+    entries = _porcelain_entries(workspace, command_runner=runner, env=env)
+    # A staged deletion already participates. Re-adding its missing path fails.
+    pending = [path for status, path in entries if status[1] != " "]
+    if pending:
+        stage_milestone_paths(workspace, pending, command_runner=runner, env=env)
+    tree = run_command(["git", "write-tree"], cwd=workspace, env=env, command_runner=runner).stdout.strip()
+    return head, tree
+
+
+def preview_milestone_tree(workspace: Path, runner: Callable[..., Any]) -> tuple[str, str]:
+    """Use the same staging selection as commit without touching the live index."""
+    real_index = git_index_path(workspace, runner)
+    with tempfile.TemporaryDirectory(prefix="bh-milestone-index-") as scratch:
+        index = Path(scratch) / "index"
+        if real_index.exists():
+            shutil.copyfile(real_index, index)
+        return stage_milestone_tree(workspace, runner, {**os.environ, "GIT_INDEX_FILE": str(index)})
 
 
 def poison_tree_walking_git_add(
@@ -237,7 +272,8 @@ def _write_later_occurrence_scratch(root: Path) -> Path:
     return leaf
 
 
-def _write_proved_closer(root: Path, capability_id: str) -> Path:
+def check_pattern_closure(class_id: str, capability_id: str, summary: str, evidence: str) -> dict[str, bool]:
+    """Observe the same forced pattern before and after a proved closer appears."""
     from blackhole_agent.capability_compounder import (
         Capability,
         CapabilityLedger,
@@ -245,38 +281,35 @@ def _write_proved_closer(root: Path, capability_id: str) -> Path:
         register_capability,
         save_ledger,
     )
-
-    path = default_ledger_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    ledger = CapabilityLedger()
-    register_capability(
-        ledger,
-        Capability(
-            id=capability_id,
-            name=capability_id,
-            description="Proved structural closer for milestone_rejected.",
-            kind="python",
-            entry="blackhole_agent.local_capability_kernel:builtin_fixture_probe",
-            proof_command="uv run python -c \"print('ok')\"",
-            last_proof_exit_code=0,
-        ),
-        replace=True,
+    from blackhole_agent.kernel_class_closure import class_is_closed
+    from blackhole_agent.pattern_register import (
+        PatternRegister, record_occurrence, required_pattern_mission, save_register,
     )
-    save_ledger(path, ledger)
-    return path
+
+    with tempfile.TemporaryDirectory(prefix="bh-pattern-closure-") as tmp:
+        root = Path(tmp)
+        register = PatternRegister(recurrence_threshold=3)
+        for index in range(3):
+            record_occurrence(register, class_id, source="proof", summary=f"{summary} {index}", evidence=evidence)
+        save_register(root, register)
+        opened = ((required_pattern_mission(root) or {}).get("class_id") == class_id
+                  and not class_is_closed(class_id, root))
+        ledger = CapabilityLedger()
+        register_capability(ledger, Capability(
+            id=capability_id, name=capability_id, description=f"Proved structural closer for {class_id}.",
+            kind="python", entry="blackhole_agent.local_capability_kernel:builtin_fixture_probe",
+            proof_command="uv run python -c \"print('ok')\"", last_proof_exit_code=0,
+        ), replace=True)
+        save_ledger(default_ledger_path(root), ledger)
+        closed = class_is_closed(class_id, root) and required_pattern_mission(root) is None
+    return {"forced_while_closer_unproved": opened, "proved_closer_drops_forced_mission": closed}
 
 
 def builtin_milestone_commit_resilience_proof() -> dict[str, Any]:
     """Hermetic proof: a later long-path extract cannot reject a milestone."""
 
-    from blackhole_agent.kernel_class_closure import class_closure_ids, class_is_closed
+    from blackhole_agent.kernel_class_closure import class_closure_ids
     from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
-    from blackhole_agent.pattern_register import (
-        PatternRegister,
-        record_occurrence,
-        required_pattern_mission,
-        save_register,
-    )
     from blackhole_agent.unbound import TurnDecision, commit_milestone, git_head, git_text
 
     checks: dict[str, bool] = {}
@@ -329,40 +362,10 @@ def builtin_milestone_commit_resilience_proof() -> dict[str, Any]:
             leaf.is_file() and not airflow_instance.exists() and sha != before
         )
 
-    with tempfile.TemporaryDirectory(prefix="milestone-commit-open-") as tmp:
-        root = Path(tmp)
-        register = PatternRegister(recurrence_threshold=3)
-        for index in range(3):
-            record_occurrence(
-                register,
-                MILESTONE_REJECTED,
-                source="proof",
-                summary=f"git add -A filename too long {index}",
-                evidence="milestone commit failed: git add -A failed: Filename too long",
-            )
-        save_register(root, register)
-        checks["forced_while_closer_unproved"] = (
-            (required_pattern_mission(root) or {}).get("class_id") == MILESTONE_REJECTED
-            and not class_is_closed(MILESTONE_REJECTED, root)
-        )
-
-    with tempfile.TemporaryDirectory(prefix="milestone-commit-closed-") as tmp:
-        root = Path(tmp)
-        register = PatternRegister(recurrence_threshold=3)
-        for index in range(3):
-            record_occurrence(
-                register,
-                MILESTONE_REJECTED,
-                source="proof",
-                summary=f"git add -A filename too long {index}",
-            )
-        save_register(root, register)
-        _write_proved_closer(root, MILESTONE_COMMIT_RESILIENCE_ID)
-        checks["proved_closer_drops_forced_mission"] = (
-            class_is_closed(MILESTONE_REJECTED, root)
-            and required_pattern_mission(root) is None
-        )
-
+    checks.update(check_pattern_closure(
+        MILESTONE_REJECTED, MILESTONE_COMMIT_RESILIENCE_ID, "git add -A filename too long",
+        "milestone commit failed: git add -A failed: Filename too long",
+    ))
     checks["updated_at_helper"] = bool(_utc_now())
     checks["schema_version"] = SCHEMA_VERSION == 1
     checks["no_skill_route"] = not legacy_pipeline_was_used()
