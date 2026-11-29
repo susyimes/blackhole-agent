@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -205,7 +206,7 @@ def measure_roots(roots: Sequence[Path | str] | RepositoryStorage) -> dict[str, 
 def govern_expansion(
     roots: Sequence[Path | str] | RepositoryStorage,
     *,
-    additional_bytes: int = 0,
+    additional_bytes: int | None = 0,
     policy: BudgetPolicy | None = None,
     closed_logs: Sequence[Path | str] = (),
     scratch_dirs: Sequence[Path | str] = (),
@@ -225,10 +226,10 @@ def govern_expansion(
     """
 
     chosen = policy or BudgetPolicy()
-    if additional_bytes < 0:
+    if additional_bytes is not None and additional_bytes < 0:
         raise ValueError("additional_bytes cannot be negative")
     before = already_measured if already_measured is not None else measure_roots(roots)
-    needs_housekeeping = _needs_housekeeping(before, additional_bytes, chosen)
+    needs_housekeeping = _needs_housekeeping(before, additional_bytes or 0, chosen)
     actions: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     if before["complete"] and needs_housekeeping and (closed_logs or scratch_dirs):
@@ -276,13 +277,7 @@ def govern_expansion(
 
 
 class StorageBudgetRefusal(RuntimeError):
-    """Mission creation stopped before a worktree checkout.
-
-    ``reason`` is the governor expansion reason (``at_cap``,
-    ``would_cross_cap``, or ``measurement_incomplete``). The receipt is the
-    measurement that produced the refusal. No worktree directory is created
-    by this exception.
-    """
+    """The receipt explains a capacity refusal, incomplete inventory, or unknown checkout price."""
 
     def __init__(self, reason: str, receipt: dict[str, Any]) -> None:
         self.reason = str(reason or "refused")
@@ -310,12 +305,7 @@ BUDGET_RECLAIM_KEEP_RECENT = 1
 
 
 def checkout_growth_bytes(measurement: dict[str, Any], repo_path: Path) -> int:
-    """Lower bound for one new worktree: main-repo files outside ``.git``.
-
-    A git worktree shares object storage, so the ``.git`` directory is not
-    copied. When ``.git`` is absent from the sampled children, the whole repo
-    size is used. Overestimating reaches the preventive line sooner.
-    """
+    """Recover the controller-based projection in legacy receipts without a target revision."""
 
     repo_abs = os.path.abspath(repo_path)
     items = measurement.get("roots") or []
@@ -365,8 +355,6 @@ def completed_checkout_reclaim_allowed(measurement: dict[str, Any]) -> bool:
 
 def _remote_lineage_refs(repo: Path) -> tuple[str, ...]:
     """Prefer ``origin/main`` so a local-only commit is not treated as published."""
-
-    import subprocess
 
     completed = subprocess.run(
         ["git", "rev-parse", "--verify", "--end-of-options", "refs/remotes/origin/main"],
@@ -509,17 +497,16 @@ def _receipt_still_counts_removed_checkout(receipt: dict[str, Any]) -> bool:
 
 
 def _refresh_receipt_after_checkout_reclaim(repo: Path, receipt: dict[str, Any]) -> None:
-    """Replace the after-figure with a measurement taken after checkout removal.
-
-    ``bytes_before`` stays the creator's pre-removal total when it was already
-    recorded. ``expansion.additional_bytes`` becomes the surviving main
-    checkout's logical size outside ``.git``, which is what the next worktree
-    adds. A zero growth estimate is how the 23:47 receipt priced that checkout.
-    """
+    """Remeasure existing storage and retain the creator's immutable target quote."""
 
     roots = _receipt_measure_roots(receipt, repo)
     after = measure_roots(roots)
-    growth = checkout_growth_bytes(after, repo)
+    expansion = receipt.get("expansion")
+    if not isinstance(expansion, dict):
+        expansion = {}
+    growth = expansion.get("additional_bytes") if "checkout_commit" in expansion else checkout_growth_bytes(after, repo)
+    if type(growth) is not int or growth < 0:
+        growth = None
     cap = int(receipt.get("cap_bytes") or CAP_BYTES)
     preventive = int(receipt.get("preventive_bytes") or PREVENTIVE_BYTES)
     if preventive > cap:
@@ -543,6 +530,7 @@ def _refresh_receipt_after_checkout_reclaim(repo: Path, receipt: dict[str, Any])
     receipt["cap_bytes"] = policy.cap_bytes
     receipt["preventive_bytes"] = policy.preventive_bytes
     receipt["expansion"] = {
+        **expansion,
         "allowed": allowed,
         "reason": reason,
         "additional_bytes": growth,
@@ -551,19 +539,7 @@ def _refresh_receipt_after_checkout_reclaim(repo: Path, receipt: dict[str, Any])
 
 
 def reclaim_published_checkouts_on_turn(repo_path: Path) -> dict[str, Any]:
-    """Remove completed published checkouts from a turn and record the receipt.
-
-    The long-running controller keeps the mission creator it imported at
-    process start. That creator still writes a storage receipt with no
-    ``worktree_reclaim`` key, so the published gate never runs. The mission
-    turn loads this module in a fresh interpreter. A receipt that already
-    records a reclaim whose after-measurement no longer names a removed
-    checkout is left alone. Otherwise the verified reclaim runs when the key
-    is absent, and the after-measurement is taken again so ``bytes_after``
-    drops the removed checkout and ``expansion.additional_bytes`` is the
-    surviving main checkout size outside ``.git``. A checkout with unique
-    untracked work stays. Removal is ``git worktree remove`` without ``--force``.
-    """
+    """Finish missing reclamation and repair stale usage totals in earlier controller receipts."""
 
     repo = Path(repo_path)
     receipt_path = repo / ".blackhole-agent" / "unbound" / "storage-budget.json"
@@ -647,8 +623,6 @@ def reclaim_supervisor_evolution_checkouts(
     commits, in-use directories, reparse points, unregistered children, and
     unbound mission checkouts stay on disk.
     """
-
-    import subprocess
 
     from blackhole_agent.worktree_reclaim_verify import (
         assess_worktree_removal,
@@ -1031,35 +1005,42 @@ def reclaim_process_attributable_temps(
     )
 
 
-def authorize_mission_worktree(repo_path: Path) -> dict[str, Any]:
-    """Price a checkout against shared storage after eligible reclamation.
-
-    A complete inventory permits cleanup of abandoned scratch and verified
-    published worktrees, even below the preventive threshold. Rediscover and
-    measure again after reclamation before issuing the authorization receipt.
-    """
+def authorize_mission_worktree(
+    repo_path: Path, target_ref: str = "HEAD", *, command_runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Price the requested commit against shared storage after eligible reclamation."""
+    from blackhole_agent.revision_checkout import checkout_payload_bytes
+    from blackhole_agent.unbound import git_text
 
     repo = Path(repo_path)
     cap = int(CAP_BYTES)
     preventive = min(int(PREVENTIVE_BYTES), cap)
     policy = BudgetPolicy(cap_bytes=cap, preventive_bytes=preventive)
     roots = RepositoryStorage(repo)
+    target_head = git_text(repo, ["git", "rev-parse", "--verify", "--end-of-options", f"{target_ref}^{{commit}}"],
+                           command_runner=command_runner)
+    price_error = ""
+    try:
+        price = checkout_payload_bytes(repo, target_head)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        detail = getattr(error, "stderr", None)
+        price_error = (detail.decode(errors="replace").strip() if detail else str(error))[-500:]
+        price = None
     before = measure_roots(roots)
     after = before
     temp_reclaim: dict[str, Any] = {}
     reclaim_report: dict[str, Any] | None = None
     supervisor_report: dict[str, Any] | None = None
-    if completed_checkout_reclaim_allowed(before):
+    if price is not None and completed_checkout_reclaim_allowed(before):
         temp_reclaim = reclaim_process_attributable_temps(active_paths=[repo])
         reclaim_report = reclaim_completed_for_budget(repo)
         supervisor_report = reclaim_supervisor_evolution_checkouts(repo, record_receipt=False)
         after = measure_roots(roots)
-    receipt = govern_expansion(
-        roots,
-        additional_bytes=checkout_growth_bytes(after, repo),
-        policy=policy,
-        already_measured=after,
-    )
+    receipt = govern_expansion(roots, additional_bytes=price, policy=policy, already_measured=after)
+    expansion = receipt["expansion"]
+    expansion["checkout_commit"] = target_head
+    if price_error:
+        expansion["pricing_error"] = price_error
     if reclaim_report is not None:
         compact = _compact_worktree_reclaim(reclaim_report)
         receipt["bytes_before"] = int(before["logical_bytes"])
@@ -1076,7 +1057,6 @@ def authorize_mission_worktree(repo_path: Path) -> dict[str, Any]:
         "skipped": list(temp_reclaim.get("skipped") or [])[:20],
     }
     _write_receipt(repo / ".blackhole-agent" / "unbound" / "storage-budget.json", receipt)
-    expansion = receipt.get("expansion") if isinstance(receipt.get("expansion"), dict) else {}
     if expansion.get("allowed") is not True:
         raise StorageBudgetRefusal(str(expansion.get("reason") or "refused"), receipt)
     return receipt
@@ -1087,7 +1067,7 @@ def _needs_housekeeping(measurement: dict[str, Any], additional_bytes: int, poli
     return logical >= policy.preventive_bytes or logical + additional_bytes > policy.cap_bytes or logical >= policy.cap_bytes
 
 
-def _authorize(measurement: dict[str, Any], additional_bytes: int, policy: BudgetPolicy) -> tuple[bool, str, bool]:
+def _authorize(measurement: dict[str, Any], additional_bytes: int | None, policy: BudgetPolicy) -> tuple[bool, str, bool]:
     logical = int(measurement["logical_bytes"])
     complete = bool(measurement["complete"])
     cap_satisfied = complete and logical <= policy.cap_bytes
@@ -1095,6 +1075,8 @@ def _authorize(measurement: dict[str, Any], additional_bytes: int, policy: Budge
         return False, "measurement_incomplete", False
     if logical >= policy.cap_bytes:
         return False, "at_cap", cap_satisfied
+    if additional_bytes is None:
+        return False, "checkout_size_unknown", cap_satisfied
     if logical + additional_bytes > policy.cap_bytes:
         return False, "would_cross_cap", cap_satisfied
     return True, "within_cap", cap_satisfied

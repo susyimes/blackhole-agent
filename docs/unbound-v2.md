@@ -384,6 +384,15 @@ A clean merge retains the collaborator and mission commits as its two parents.
 The publisher uses a normal fast-forward push and verifies the receiving branch
 afterward. A failed transfer keeps `pending_publish_ref` for the next interval.
 
+Before creating a mission branch, the storage budget resolves the target commit
+and prices its full tracked checkout with Git's line-ending, encoding, and ident
+conversions. The storage receipt records that commit in `expansion.checkout_commit`
+and its payload in `expansion.additional_bytes`. Existing controller caches count
+once in measured usage. Git metadata and subsequent environment setup fall outside
+the tracked-file estimate. Link entries are charged at their literal length.
+When pricing requires an external checkout filter or a blob is unavailable, the
+creator records the diagnostic and refuses the checkout.
+
 Worktree creation uses a dedicated 15-minute setup timeout. If Git reports a
 timeout after leaving the expected branch, commit, and clean tracked checkout,
 the mission continues from that verified worktree. Any genuine creation failure

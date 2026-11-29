@@ -898,19 +898,13 @@ def create_mission(
         )
     except Exception:
         import blackhole_agent.storage_budget as storage_budget
-    # Refuse before mkdir or git worktree add. A cap refusal must not leave a
-    # destination directory behind, and it must not delete fixture files.
-    storage_budget.authorize_mission_worktree(repo_path)
     run_command(
         ["git", "rev-parse", "--show-toplevel"],
         cwd=repo_path,
         command_runner=command_runner,
     )
-    target_head = git_text(
-        repo_path,
-        ["git", "rev-parse", "--verify", f"{target_branch}^{{commit}}"],
-        command_runner=command_runner,
-    )
+    admission = storage_budget.authorize_mission_worktree(repo_path, target_branch, command_runner=command_runner)
+    target_head = admission["expansion"]["checkout_commit"]
     if not goal.strip():
         forced = required_pattern_mission(repo_path)
         if forced:

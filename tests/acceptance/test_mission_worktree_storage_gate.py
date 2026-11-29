@@ -1,158 +1,58 @@
-"""Mission creation must refuse a worktree when checkout roots are already at the cap.
-
-The previous milestone creates the worktree even when the storage cap is one
-byte. This probe uses the same create_mission call for both outcomes. It
-prints JSON with boolean passed and nonempty observed, and exits 0 either way.
-"""
-
-from __future__ import annotations
+"""Exercise real mission creation on both sides of the shared checkout cap."""
 
 import json
 import os
-import stat
 import subprocess
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 
-PAYLOAD = b"PAYLOAD-BYTES-UNCHANGED"
-
-
-def _run(command: list[str], cwd: Path) -> None:
-    subprocess.run(command, cwd=cwd, check=True, capture_output=True, text=True)
-
-
-def _init_repo(repo: Path) -> None:
-    repo.mkdir()
-    _run(["git", "init", "-b", "main"], repo)
-    _run(["git", "config", "user.name", "Blackhole Probe"], repo)
-    _run(["git", "config", "user.email", "blackhole@example.invalid"], repo)
-    (repo / "payload.bin").write_bytes(PAYLOAD)
-    _run(["git", "add", "payload.bin"], repo)
-    _run(["git", "commit", "-m", "payload"], repo)
-
-
-def _command_runner(command, **kwargs):
-    argv = list(command)
-    name = Path(str(argv[0])).name.lower() if argv else ""
-    if name.startswith("uv"):
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-    return subprocess.run(command, **kwargs)
-
-
-def _remove(path: Path) -> None:
-    if not path.exists() and not path.is_symlink():
-        return
-    if path.is_file() or path.is_symlink():
-        try:
-            os.chmod(path, stat.S_IWRITE)
-        except OSError:
-            pass
-        path.unlink(missing_ok=True)
-        return
-    for child in list(path.iterdir()):
-        _remove(child)
-    path.rmdir()
-
-
-def _attempt(repo: Path, parent: Path, cap_bytes: int) -> dict:
+def observe(root: Path, cap: int) -> dict:
     from blackhole_agent import storage_budget as budget
     from blackhole_agent.unbound import create_mission
 
-    budget.CAP_BYTES = cap_bytes
-    budget.PREVENTIVE_BYTES = cap_bytes
-    before = (repo / "payload.bin").read_bytes()
-    home = parent.parent / f"{parent.name}-home"
-    temp = parent.parent / f"{parent.name}-temp"
-    home.mkdir(parents=True, exist_ok=True)
-    temp.mkdir(parents=True, exist_ok=True)
-    previous = {
-        key: os.environ.get(key) for key in ("TEMP", "TMP", "USERPROFILE", "HOME")
-    }
-    os.environ["TEMP"] = str(temp)
-    os.environ["TMP"] = str(temp)
-    os.environ["USERPROFILE"] = str(home)
-    os.environ["HOME"] = str(home)
-    try:
-        return _create_under_sandbox(repo, parent, before, create_mission)
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    repo, home, temp, parent = (root / name for name in ("repo", "home", "temp", "worktrees"))
+    for path in (repo, home, temp):
+        path.mkdir(parents=True)
+    data = b"PAYLOAD-BYTES-UNCHANGED"
+    payload = repo / "payload.bin"
+    payload.write_bytes(data)
+    workspace = None
+    reason = error_type = ""
+    with patch.dict(os.environ, dict(HOME=str(home), USERPROFILE=str(home), TEMP=str(temp), TMP=str(temp),
+                                     UV_OFFLINE="1")):
+        git = ["git", "-C", str(repo)]
+        subprocess.run([*git, "init", "-qb", "main"], check=True)
+        subprocess.run([*git, "add", "payload.bin"], check=True)
+        subprocess.run([*git, "-c", "user.name=Probe", "-c", "user.email=p@example.invalid",
+                        "commit", "-qm", "seed"], check=True)
+        head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        with patch.multiple(budget, create=True, LOADED_CONTROLLER_SHA=head, CAP_BYTES=cap, PREVENTIVE_BYTES=cap):
+            try:
+                state = create_mission(repo_path=repo, worktree_parent=parent, goal="Check the storage cap",
+                                       done_when="An affordable checkout is ready")
+                workspace = Path(json.loads(state.read_bytes())["workspace_path"])
+            except budget.StorageBudgetRefusal as exc:
+                reason, error_type = exc.reason, type(exc).__name__
+    return {"created": workspace is not None, "reason": reason, "error_type": error_type,
+            "parent_exists": parent.exists(), "workspace_exists": workspace is not None and workspace.is_dir(),
+            "payload_unchanged": payload.read_bytes() == data}
 
 
-def _create_under_sandbox(repo: Path, parent: Path, before: bytes, create_mission) -> dict:
+def main():
+    observed = {}
     try:
-        state_path = create_mission(
-            repo_path=repo,
-            goal="Probe the mission worktree storage gate.",
-            done_when="The worktree exists only when the measurement is under the cap.",
-            kernel="grok",
-            target_branch="main",
-            branch_prefix="unbound",
-            output_dir=repo / "mission-output",
-            worktree_parent=parent,
-            command_runner=_command_runner,
-        )
-        workspace = ""
-        try:
-            payload = json.loads(state_path.read_text(encoding="utf-8"))
-            workspace = str(payload.get("workspace_path") or "")
-        except (OSError, json.JSONDecodeError):
-            workspace = ""
-        return {
-            "created": True,
-            "reason": "",
-            "error_type": "",
-            "parent_exists": parent.exists(),
-            "workspace_exists": bool(workspace) and Path(workspace).is_dir(),
-            "payload_unchanged": (repo / "payload.bin").read_bytes() == before,
-        }
+        with tempfile.TemporaryDirectory(prefix="ba-wt-gate-") as folder:
+            at = observed["at_cap"] = observe(Path(folder) / "at", 1)
+            under = observed["under_cap"] = observe(Path(folder) / "under", 50_000_000)
+        passed = (at["reason"] == "at_cap" and at["error_type"] == "StorageBudgetRefusal"
+                  and not any(at[k] for k in ("created", "parent_exists", "workspace_exists"))
+                  and all(under[k] for k in ("created", "parent_exists", "workspace_exists"))
+                  and at["payload_unchanged"] and under["payload_unchanged"])
     except Exception as exc:
-        return {
-            "created": False,
-            "reason": str(getattr(exc, "reason", "")),
-            "error_type": type(exc).__name__,
-            "parent_exists": parent.exists(),
-            "workspace_exists": False,
-            "payload_unchanged": (repo / "payload.bin").read_bytes() == before,
-        }
-
-
-def main() -> None:
-    observed: dict = {}
-    passed = False
-    root = Path(tempfile.mkdtemp(prefix="ba-wt-gate-"))
-    try:
-        at_repo = root / "at-cap"
-        under_repo = root / "under-cap"
-        _init_repo(at_repo)
-        _init_repo(under_repo)
-        at_parent = root / "at-worktrees"
-        under_parent = root / "under-worktrees"
-        at_cap = _attempt(at_repo, at_parent, 1)
-        under_cap = _attempt(under_repo, under_parent, 50_000_000)
-        observed = {"at_cap": at_cap, "under_cap": under_cap}
-        passed = (
-            at_cap["created"] is False
-            and at_cap["reason"] == "at_cap"
-            and at_cap["error_type"] == "StorageBudgetRefusal"
-            and at_cap["parent_exists"] is False
-            and at_cap["payload_unchanged"] is True
-            and under_cap["created"] is True
-            and under_cap["workspace_exists"] is True
-            and under_cap["payload_unchanged"] is True
-        )
-    except Exception as exc:
-        observed = {"probe_error": f"{type(exc).__name__}: {exc}"}
+        observed["probe_error"] = f"{type(exc).__name__}: {exc}"
         passed = False
-    finally:
-        try:
-            _remove(root)
-        except OSError:
-            pass
     print(json.dumps({"passed": passed, "observed": observed}))
 
 

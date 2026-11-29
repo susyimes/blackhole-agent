@@ -729,6 +729,30 @@ def test_create_mission_recovers_when_worktree_add_times_out_after_clean_checkou
     assert event["worktree_setup_recovered"] is True
 
 
+def test_missing_target_blob_refuses_before_branch_creation(tmp_path, monkeypatch):
+    from blackhole_agent import storage_budget
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_repository(repo)
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    for key in ("TEMP", "TMP", "HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(temp))
+    missing = "1" * len(git(repo, "rev-parse", "HEAD"))
+    git(repo, "update-index", "--add", "--cacheinfo", f"100644,{missing},unavailable.dat")
+    tree = git(repo, "write-tree", "--missing-ok")
+    commit = git(repo, "commit-tree", tree, "-p", "HEAD", "-m", "incomplete checkout")
+    monkeypatch.setattr(storage_budget, "LOADED_CONTROLLER_SHA", git(repo, "rev-parse", "HEAD"))
+    destination = tmp_path / "destination"
+    with pytest.raises(storage_budget.StorageBudgetRefusal) as refused:
+        create_mission(repo_path=repo, target_branch=commit, worktree_parent=destination)
+    expansion = refused.value.receipt["expansion"]
+    assert expansion["reason"] == "checkout_size_unknown" and expansion["additional_bytes"] is None
+    assert expansion["checkout_commit"] == commit and "unavailable.dat" in expansion["pricing_error"]
+    assert not destination.exists() and not git(repo, "branch", "--list", "unbound/*")
+
+
 def test_continuous_loop_defaults_to_thirty_minutes():
     assert DEFAULT_CONTINUOUS_INTERVAL_SECONDS == 30 * 60
 
