@@ -1,4 +1,4 @@
-"""Locate a persistent pass-to-fail transition on the first-parent release line."""
+"""Locate a persistent regression or the onset of a recurring crash on the release line."""
 
 from __future__ import annotations
 
@@ -40,10 +40,18 @@ def checkout_state(repo: Path, output: Path) -> tuple[str, bool]:
     return oid.decode("ascii"), all(not row or row.startswith(b"# ") for row in entries)
 
 
+def crash_signature(row: dict[str, Any]) -> tuple[int, str] | None:
+    diagnostic = row.get("stderr_tail", "").strip()
+    if row["status"] == "crashed" and diagnostic:
+        return row["exit_code"], diagnostic.splitlines()[-1]
+    return None
+
+
 def bisect_regression(
     repo: Path, probe: str | Path, good: str, bad: str, *, timeout: int = 120, deadline: float | None = None,
+    crash: tuple[int, str] | None = None,
 ) -> dict[str, Any]:
-    """Bisect a persistent regression. Failed probe execution leaves the revision undecided."""
+    """Locate a stable verdict regression or verify the newest consecutive crash run."""
     repo = repo.resolve()
     samples: dict[str, dict[str, Any]] = {}
     result: dict[str, Any] = {"samples": samples, "first_bad": None}
@@ -81,9 +89,12 @@ def bisect_regression(
                     budget = timeout if deadline is None else min(timeout, max(0, deadline - time.monotonic()))
                     env = {**os.environ, "BLACKHOLE_DURABLE_ROOT": str(scratch / "durable")}
                     row = run_probe(script, timeout=budget, env=env)
-                    if row["error"]:
-                        raise ValueError(f"{row['error']} {row.get('stderr_tail', '')}".strip())
-                    samples[revision] = {"passed": row["passed"], "observed": row["observed"]}
+                    if crash is not None and crash_signature(row) == crash:
+                        samples[revision] = {"passed": False, "exit_code": crash[0], "diagnostic": crash[1]}
+                    elif row["status"] == "met" or (crash is None and row["status"] == "unmet"):
+                        samples[revision] = {"passed": row["passed"], "observed": row["observed"]}
+                    else:
+                        raise ValueError(f"{row['error'] or row['status']} {row.get('stderr_tail', '')}".strip())
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 samples[revision] = {"error": str(exc)}
             return samples[revision].get("passed")
@@ -98,13 +109,14 @@ def bisect_regression(
                 return {**result, "status": f"{endpoint}_endpoint_{reason}"}
         remaining = list(range(lo + 1, hi))
         while remaining and len(samples) < MAX_HISTORY_SAMPLES and (deadline is None or time.monotonic() < deadline):
-            middle = len(remaining) // 2
-            index = remaining.pop(middle)
+            # A matching crash can recur after a successful release. Sample its entire suffix.
+            offset = len(remaining) - 1 if crash else len(remaining) // 2
+            index = remaining.pop(offset)
             passed = observe(index)
             if passed is True:
-                lo, remaining = index, remaining[middle:]
-            elif passed is False:
-                hi, remaining = index, remaining[:middle]
+                lo, remaining = index, remaining[offset:]
+            elif passed is False and (crash is None or index + 1 == hi):
+                hi, remaining = index, remaining[:offset]
         result.update(last_good=commits[lo], candidates=commits[lo + 1:hi + 1])
         if hi == lo + 1:
             return {**result, "status": "located", "first_bad": commits[hi]}

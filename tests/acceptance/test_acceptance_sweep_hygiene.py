@@ -57,7 +57,7 @@ def observe(scratch):
     (repo / "src/invoice.py").write_text(APPLICATION, encoding="utf-8")
     rates = repo / "rates"
     rates.mkdir()
-    for region in ("standard", "reduced", "local"):
+    for region in ("standard", "reduced", "local", "crashing", "crashing_gap", "draft"):
         (rates / region).write_text("8")
         (probes / f"test_{region}.py").write_text(ORDER.format(region=region), encoding="utf-8")
     releases = [commit("open shop")]
@@ -71,11 +71,16 @@ def observe(scratch):
     first = dispatch_acceptance_hygiene(repo, output)
     for edition in range(1, 9):
         (repo / "edition").write_text(str(edition))
+        if edition == 2:
+            (rates / "crashing").write_text("release feed error")
         if edition == 3:
+            (rates / "crashing").write_text("8")
             (rates / "reduced").write_text("temporarily unavailable")
+            (rates / "crashing_gap").write_text("temporary feed error")
         if edition == 4:
             git("switch", "-qc", "change-standard-rate")
             (rates / "standard").write_text("20")
+            (rates / "crashing").write_text("release feed error")
             commit("change rate on topic branch")
             git("switch", "-q", "-")
             git("merge", "--no-ff", "-qm", "publish changed rate", "change-standard-rate")
@@ -83,10 +88,12 @@ def observe(scratch):
         else:
             if edition == 5:
                 (rates / "reduced").write_text("20")
+                (rates / "crashing_gap").write_text("release feed error")
             releases.append(commit(f"publish catalog {edition}"))
     (rates / "local").write_text("12")
     git("add", "rates/local")
     (rates / "local").write_text("24")
+    (rates / "draft").write_text("draft feed error")
     (repo / "draft.txt").write_text("operator's next catalog")
     before = local_state()
     task = ElementTree.parse(scheduled["task_xml_path"])
@@ -99,15 +106,18 @@ def observe(scratch):
     orders = order_log.read_text(encoding="ascii").splitlines()
     report = json.loads(durable_read_path(Path(first["report_path"])).read_text(encoding="utf-8"))
     origins = {row["name"]: row.get("history", {}) for row in report["regressions"]}
-    totals = {Path(p["path"]).stem: p["observed"]["cents"] for p in report["probes"]}
+    totals = {Path(p["path"]).stem: p["observed"]["cents"] for p in report["probes"] if p["observed"]}
     exact, gap, dirty = (origins.get("test_" + name, {}) for name in ("standard", "reduced", "local"))
+    crash, crash_gap, crash_draft = (origins.get("test_" + name, {}) for name in ("crashing", "crashing_gap", "draft"))
     samples = exact.get("samples", {})
     checks = {
         "schedules_recurring_sweep": scheduled["scheduled"] and not scheduled["ran"] and calls == [HYGIENE_TASK_NAME],
         "green_pass_clean": first["ok"] and not first["regressions"],
         "registered_command": arguments == subprocess.list2cmdline(scheduled["command"][1:]) and launched.returncode == 1,
         "regression_surfaces_automatically": not report["ok"] and all(row["previously_green"] for row in report["regressions"]),
-        "durable_report_names_regression": not report["ok"] and set(origins) == {"test_local", "test_reduced", "test_standard"},
+        "durable_report_names_regression": set(origins) == {
+            "test_local", "test_reduced", "test_standard", "test_crashing", "test_crashing_gap", "test_draft",
+        },
         "live_invoices": first["ok"] and totals == {"test_standard": 1500, "test_reduced": 1500, "test_local": 1550},
         "exact_release": exact.get("first_bad") == releases[4] and exact.get("last_good") == releases[3],
         "replayed_totals": [samples.get(releases[i], {}).get("observed") for i in (3, 4)] == [
@@ -117,6 +127,12 @@ def observe(scratch):
         and all(gap.get("samples", {}).get(sha, {}).get("error") for sha in releases[3:5]),
         "checkout_only": dirty.get("status") == "bad_endpoint_passed" and dirty.get("first_bad") is None
         and dirty.get("samples", {}).get(releases[-1], {}).get("observed") == {"cents": 1350},
+        "crash_release": crash.get("first_bad") == releases[4] and crash.get("last_good") == releases[3]
+        and crash.get("samples", {}).get(releases[4], {}).get("exit_code") == 1
+        and "release feed error" in crash.get("samples", {}).get(releases[4], {}).get("diagnostic", ""),
+        "other_crash_bounds_release": crash_gap.get("candidates") == releases[3:6] and crash_gap.get("first_bad") is None
+        and "temporary feed error" in crash_gap.get("samples", {}).get(releases[3], {}).get("error", ""),
+        "draft_crash_unattributed": crash_draft.get("status") == "bad_endpoint_passed" and crash_draft.get("first_bad") is None,
         "operator_edits_preserved": local_state() == before and (repo / "draft.txt").read_text() == "operator's next catalog",
     }
     for path in rates.iterdir():
@@ -133,16 +149,18 @@ def observe(scratch):
     missing = json.loads(durable_read_path(Path(green["report_path"])).read_bytes())
     finding = next((row for row in missing["regressions"] if row["name"] == removed.stem), {})
     checks["missing_green_check_fails_scheduled_run"] = (
-        green["ok"] and lost.returncode == 1 and not missing["ok"] and missing["sweep"]["met"] == 2
+        green["ok"] and lost.returncode == 1 and not missing["ok"] and missing["sweep"]["met"] == 5
         and finding.get("verdict") == "missing" and finding.get("last_green_commit") == last_green
     )
     checks["missing_check_survives_next_dispatch"] = dispatch_acceptance_hygiene(repo, output)["regressions"] == [finding] and bool(finding)
     removed.write_bytes(script)
     commit("restore local invoice check")
     restored = dispatch_acceptance_hygiene(repo, output)
-    checks["restored_check_clears_finding"] = restored["ok"] and restored["sweep"]["met"] == 3 and not restored["regressions"]
+    checks["restored_check_clears_finding"] = restored["ok"] and restored["sweep"]["met"] == 6 and not restored["regressions"]
     observed = {"totals": totals, "checks": checks, "expected_first_bad": releases[4],
                 "reported_first_bad": exact.get("first_bad"), "possible_commits": gap.get("candidates", []),
+                "crash_release": crash.get("first_bad"), "crash_candidates": crash_gap.get("candidates", []),
+                "draft_crash_status": crash_draft.get("status"),
                 "standard_orders_in_execution_order": orders, "dirty_status": dirty.get("status"),
                 "launcher_exit": launched.returncode, "missing_check_exit": lost.returncode, "missing_check": finding,
                 "family": "acceptance-sweep-hygiene", "regressions": sorted(origins),

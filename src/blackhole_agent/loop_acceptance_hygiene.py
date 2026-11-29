@@ -20,7 +20,7 @@ from blackhole_agent.capability_compounder import (
 )
 from blackhole_agent.durable_state import durable_read_path, durable_write_path
 from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, file_guard
-from blackhole_agent.regression_history import bisect_regression, checkout_state
+from blackhole_agent.regression_history import bisect_regression, checkout_state, crash_signature
 from blackhole_agent.scheduled_task import task_xml
 
 SCHEMA_VERSION = 1
@@ -199,8 +199,11 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) ->
             continue
         regression = {"name": name, "verdict": verdict, "exit_code": record["exit_code"],
                       "previously_green": name in baseline, "error": record["error"]}
-        if verdict == "unmet" and anchor and stable:
-            regression["history"] = bisect_regression(repo, record["path"], anchor, head, timeout=timeout, deadline=deadline)
+        crash = crash_signature(record)
+        if anchor and stable and (verdict == "unmet" or crash is not None):
+            regression["history"] = bisect_regression(
+                repo, record["path"], anchor, head, timeout=timeout, deadline=deadline, crash=crash,
+            )
         regressions.append(regression)
 
     ok = bool(sweep.get("ok")) and not regressions
