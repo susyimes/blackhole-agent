@@ -641,11 +641,13 @@ def publish_lineage(
     *,
     command_runner: Callable[..., Any] = subprocess.run,
     operator_acknowledged: bool = False,
+    review_path: Path | None = None,
 ) -> PublicationResult:
     """Pin the proposed commit and publish fast-forwards against the reviewed receiving refs."""
     from blackhole_agent.publication_resilience import (
         REMOTE_HEAD_MISMATCH_PREFIX,
         STALE_PUBLICATION,
+        PublicationReview,
         acquire_receiver_head,
         deliver_reviewed_ref,
         integrate_clean_divergence,
@@ -661,6 +663,12 @@ def publish_lineage(
             remote_before=remote_before, remote_after=after, error=error, command=command,
         )
 
+    try:
+        review = PublicationReview.load(review_path) if review_path is not None else None
+    except (ValueError, TypeError, KeyError):
+        return receipt(f"{STALE_PUBLICATION}: invalid saved receiver review")
+    if review:
+        commit_sha = review.source
     revision = run_command(
         ["git", "rev-parse", "--verify", "--end-of-options", f"{commit_sha.strip()}^{{commit}}"],
         cwd=repo_path, command_runner=command_runner, check=False,
@@ -673,6 +681,10 @@ def publish_lineage(
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return receipt(str(exc) or "Unable to resolve Git push destinations")
 
+    receiver_ids = PublicationReview.identify(receivers) if review_path is not None else ()
+    if review and review.receivers != receiver_ids:
+        return receipt(f"{STALE_PUBLICATION}: saved receiver set changed")
+
     def read_heads() -> tuple[tuple[str, ...], str]:
         heads = []
         for receiver in receivers:
@@ -684,22 +696,31 @@ def publish_lineage(
             heads.append(head)
         return tuple(heads), ""
 
-    before, error = read_heads()
+    current, error = read_heads()
     if error:
         return receipt(error)
+    before = review.before if review else current
     remote_before = before[0]
-    publish_sha = commit_sha
-    if all(head == publish_sha for head in before):
+    publish_sha = review.tip if review else commit_sha
+    if review:
+        for index, (head, approved) in enumerate(zip(current, before)):
+            expected = publish_sha if index < review.delivered else approved
+            if head not in (expected, publish_sha):
+                return receipt(f"{STALE_PUBLICATION}: destination {index + 1} expected "
+                               f"{expected or '(missing)'}, observed {head or '(missing)'}")
+        if not remote_head_is_fast_forward(repo_path, commit_sha, publish_sha, command_runner=command_runner):
+            return receipt(f"{STALE_PUBLICATION}: saved release tip is unavailable or no longer descends from {commit_sha}")
+    elif (review_path is None or len(receivers) == 1) and all(head == publish_sha for head in before):
         return receipt(after=publish_sha)
     for receiver, head in zip(receivers, before):
-        error = acquire_receiver_head(repo_path, remote, branch, head, receiver.read_url, command_runner)
-        if error:
-            return receipt(error)
+        if review is None:
+            error = acquire_receiver_head(repo_path, remote, branch, head, receiver.read_url, command_runner)
+            if error:
+                return receipt(error)
         if remote_head_is_fast_forward(repo_path, head, publish_sha, command_runner=command_runner):
             continue
-        # Plan against the primary receiving branch. Every additional receiver
-        # must accept that same commit without combining separate receiver histories.
-        if head == remote_before:
+        # Integrate only the primary receiving history when making a new review.
+        if review is None and head == remote_before:
             try:
                 merged = integrate_clean_divergence(repo_path, head, publish_sha, command_runner=command_runner)
             except ValueError as exc:
@@ -710,8 +731,8 @@ def publish_lineage(
                 publish_sha = merged
                 continue
         return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: {head} is not a fast-forward ancestor of {publish_sha}")
-    for head in dict.fromkeys(before):
-        if head and head != publish_sha:
+    for head in dict.fromkeys(approved for actual, approved in zip(current, before) if actual != publish_sha):
+        if head:
             protected = evaluate_candidate_protected_paths(
                 target_repo_path=repo_path, candidate_repo_path=repo_path,
                 target_before=head, candidate_head=publish_sha,
@@ -721,16 +742,21 @@ def publish_lineage(
                 detail = f": {', '.join(protected.touched)}" if protected.touched else ""
                 return receipt(protected.reason + detail)
 
-    for index, (receiver, head) in enumerate(zip(receivers, before), start=1):
-        if head == publish_sha:
-            continue
-        command, observed, error = deliver_reviewed_ref(
-            repo_path, remote, branch, receiver, head, publish_sha, command_runner,
-        )
-        if error:
-            if len(receivers) > 1:
-                return receipt(f"{error} (destination {index} of {len(receivers)})")
-            return receipt(error, observed)
+    if review_path is not None and review is None and len(receivers) > 1:
+        review = PublicationReview(commit_sha, publish_sha, receiver_ids, before)
+        review.save(review_path)
+    for index, (receiver, head, approved) in enumerate(zip(receivers, current, before), start=1):
+        if head != publish_sha:
+            command, observed, error = deliver_reviewed_ref(
+                repo_path, remote, branch, receiver, approved, publish_sha, command_runner,
+            )
+            if error:
+                if len(receivers) > 1:
+                    return receipt(f"{error} (destination {index} of {len(receivers)})")
+                return receipt(error, observed)
+        if review is not None and index > review.delivered:
+            review = replace(review, delivered=index)
+            review.save(review_path)
     if len(receivers) > 1:
         after, error = read_heads()
         if error:
@@ -2809,6 +2835,7 @@ def run_continuous_loop(
     command_runner: Callable[..., Any] = subprocess.run,
 ) -> int:
     """Continuously create autonomous missions, compounding their proven commits."""
+    from blackhole_agent.publication_resilience import PublicationReview, apply_publication_failure
 
     repo_path = repo_path.resolve()
     if kernel not in KERNEL_CHOICES:
@@ -2889,6 +2916,7 @@ def run_continuous_loop(
         except FileNotFoundError:
             pass
         current_state_path: Path | None = None
+        publication_mission: Path | None = None
         lineage_ref = target_branch
         latest = load_latest_mission_if_present(repo_path, output_dir) if resume_latest else None
         creation_id = ""
@@ -2919,6 +2947,7 @@ def run_continuous_loop(
             loop_state["current_mission_id"] = current.mission_id
             loop_state["current_state_path"] = str(current_state_path)
         elif publish_remote and latest is not None and latest[1].status == "complete":
+            publication_mission = latest[0]
             loop_state["pending_publish_ref"] = lineage_ref
             loop_state["pending_publish_mission_id"] = latest[1].mission_id
         loop_state["status"] = "running"
@@ -2937,6 +2966,9 @@ def run_continuous_loop(
             loop_state["status"] = "publishing"
             loop_state["publish_attempt_count"] = int(loop_state["publish_attempt_count"]) + 1
             save_continuous_loop_state(state_path, loop_state)
+            options = {}
+            if publication_mission is not None and lineage_publisher is publish_lineage:
+                options["review_path"] = PublicationReview.path_for(publication_mission, publish_remote, target_branch)
             try:
                 result = lineage_publisher(
                     repo_path,
@@ -2945,6 +2977,7 @@ def run_continuous_loop(
                     target_branch,
                     command_runner=command_runner,
                     operator_acknowledged=allow_protected_path_publish,
+                    **options,
                 )
             except Exception as error:
                 result = PublicationResult(
@@ -2987,8 +3020,8 @@ def run_continuous_loop(
                 loop_state["controller_adoption_reason"] = str(adoption.get("reason") or "")
                 run_worktree_gc("publication")
             else:
-                from blackhole_agent.publication_resilience import apply_publication_failure
-
+                if options:
+                    loop_state["pending_publish_ref"] = result.commit_sha or commit_sha
                 apply_publication_failure(loop_state, result.error)
             loop_state["status"] = "running"
             save_continuous_loop_state(state_path, loop_state)
@@ -3172,6 +3205,7 @@ def run_continuous_loop(
                     loop_state["last_mission_id"] = current.mission_id
                     loop_state["last_mission_status"] = current.status
                     if current.status == "complete" and publish_remote:
+                        publication_mission = current_state_path
                         loop_state["pending_publish_ref"] = lineage_ref
                         loop_state["pending_publish_mission_id"] = current.mission_id
                     elif current.status == "complete":

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +28,7 @@ from blackhole_agent.capability_compounder import (
     save_ledger,
     utc_now_iso,
 )
+from blackhole_agent.file_guard import atomic_write_json
 from blackhole_agent.kernel_leftover import leftover_marker_ids
 from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 
@@ -148,8 +151,46 @@ def is_http_transport_abort(error: str) -> bool:
 
 @dataclass(frozen=True)
 class PublicationReceiver:
+    target: str
     read_url: str | None  # None reads through the named remote and its upload-pack settings.
     push_env: dict[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class PublicationReview:
+    """The authorized ref update and the verified prefix of its deliveries."""
+
+    source: str
+    tip: str
+    receivers: tuple[str, ...]
+    before: tuple[str, ...]
+    delivered: int = 0
+
+    @classmethod
+    def load(cls, path: Path) -> PublicationReview | None:
+        try:
+            saved = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return None
+        review = cls(saved["source"], saved["tip"], tuple(saved["receivers"]), tuple(saved["before"]), saved["delivered"])
+        oids = [review.source, review.tip, *(head for head in review.before if head != "")]
+        if (len(review.receivers) != len(review.before) or type(review.delivered) is not int
+                or not 0 <= review.delivered <= len(review.before)
+                or any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in oids)):
+            raise ValueError("Invalid publication review")
+        return review
+
+    def save(self, path: Path) -> None:
+        atomic_write_json(path, asdict(self))
+
+    @staticmethod
+    def path_for(mission_state: Path, remote: str, branch: str) -> Path:
+        destination = sha256(f"{remote}\0{branch}".encode()).hexdigest()
+        return mission_state.with_name(f"publication-{destination}.json")
+
+    @staticmethod
+    def identify(receivers: list[PublicationReceiver]) -> tuple[str, ...]:
+        return tuple(sha256(receiver.target.encode()).hexdigest() for receiver in receivers)
 
 
 def _bind_url(url: str, *, push_remote: str = "") -> tuple[str, dict[str, str]]:
@@ -188,9 +229,10 @@ def publication_receivers(repo: Path, remote: str, command_runner: Callable[...,
             if sep and remote.startswith(prefix):
                 matches.append((prefix, key[4:-len(".pushinsteadof")]))
         if not matches:
-            return [PublicationReceiver(None)]
+            return [PublicationReceiver(remote, None)]
         prefix, base = max(matches, key=lambda pair: len(pair[0]))
-        return [PublicationReceiver(base + remote[len(prefix):])]
+        url = base + remote[len(prefix):]
+        return [PublicationReceiver(url, url)]
     if push.returncode or not push.stdout.splitlines():
         raise RuntimeError(push.stderr.strip() or "Unable to resolve Git push destinations")
     fetch = config("remote", "get-url", "--", remote)
@@ -207,7 +249,7 @@ def publication_receivers(repo: Path, remote: str, command_runner: Callable[...,
             selected = config(*push_urls, env=env)
             if selected.returncode or selected.stdout.splitlines() != [url]:
                 raise RuntimeError("Git could not isolate a single publication destination")
-        receivers.append(PublicationReceiver(None if url == fetch_url else url, env))
+        receivers.append(PublicationReceiver(url, None if url == fetch_url else url, env))
     return receivers
 
 
