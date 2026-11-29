@@ -2629,11 +2629,15 @@ def _collect_worktrees(
     delete_branches: bool, command_runner: Callable[..., Any],
 ) -> dict[str, Any]:
     from blackhole_agent.worktree_remove_deferral import (
-        deferred_mission_ids,
-        forget_timed_out_remove,
-        remember_timed_out_remove,
+        DEFERRAL_NAME,
+        OLDEST,
+        REMOVE_RETRY_TIMEOUT_SECONDS,
+        load_deferrals,
+        retry_after,
+        save_deferrals,
     )
     from blackhole_agent.worktree_reclaim_verify import (
+        WorktreeRemovalAssessment,
         WorktreeRetirement,
         assess_worktree_removal,
         bounded_remove_published_tree,
@@ -2641,10 +2645,16 @@ def _collect_worktrees(
         git_worktree_remove_command,
     )
 
-    output_dir = missions_dir.parent
+    deferrals_path = missions_dir.parent / DEFERRAL_NAME
     dry_run = report["dry_run"]
-    deferred = deferred_mission_ids(repo_path, output_dir)
-    reclaimable: list[tuple[str, UnboundMission, Path, WorktreeRetirement]] = []
+    deferred = load_deferrals(deferrals_path)
+    retry_times = {mission_id: retry_after(record) for mission_id, record in deferred.items()}
+    reclaimable: list[tuple[UnboundMission, Path, WorktreeRetirement, WorktreeRemovalAssessment]] = []
+
+    def clear_deferral(mission_id: str) -> None:
+        if deferred.pop(mission_id, None) is not None:
+            save_deferrals(deferrals_path, deferred)
+
     for state_path in sorted(missions_dir.glob("*/state.json")):
         report["scanned"] += 1
         try:
@@ -2668,9 +2678,8 @@ def _collect_worktrees(
                 report["kept"].append({"mission_id": state.mission_id, "reason": "unreadable_retiring_worktree"})
                 continue
             report["pruned_missing"].append({"mission_id": state.mission_id, "workspace": str(workspace)})
-            if not dry_run and state.mission_id in deferred:
-                forget_timed_out_remove(repo_path, output_dir, state.mission_id)
-                deferred.discard(state.mission_id)
+            if not dry_run:
+                clear_deferral(state.mission_id)
             continue
         head = state.last_milestone_head or state.base_head
         if not git_commit_exists(repo_path, head, command_runner=command_runner):
@@ -2694,13 +2703,16 @@ def _collect_worktrees(
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 report["kept"].append({"mission_id": state.mission_id, "reason": f"evidence_retirement_refused: {error}"})
                 continue
-        reclaimable.append((state.created_at, state, workspace, retirement))
+        reclaimable.append((state, workspace, retirement, assessment))
 
-    reclaimable.sort(key=lambda item: item[0], reverse=True)
-    remaining_to_keep = report["keep_recent"]
-    for _, state, workspace, retirement in reclaimable:
-        if workspace != retirement.parked and remaining_to_keep:
-            remaining_to_keep -= 1
+    reclaimable.sort(key=lambda item: item[0].created_at, reverse=True)
+    originals = [state.mission_id for state, workspace, retirement, _ in reclaimable if workspace != retirement.parked]
+    kept = set(originals[:report["keep_recent"]])
+    # Clear ordinary work first, then give the oldest eligible timeout one retry.
+    reclaimable.sort(key=lambda item: retry_times.get(item[0].mission_id, OLDEST))
+    retry_available = True
+    for state, workspace, retirement, initial in reclaimable:
+        if state.mission_id in kept:
             report["kept"].append({"mission_id": state.mission_id, "reason": "keep_recent"})
             continue
         entry: dict[str, Any] = {
@@ -2709,26 +2721,34 @@ def _collect_worktrees(
             "branch": state.branch,
             "head": state.last_milestone_head or state.base_head,
         }
-        if dry_run:
-            entry["removed"] = False
-            report["reclaimed"].append(entry)
-            continue
         location = {"mission_id": state.mission_id, "workspace": str(workspace)}
-        in_use = directory_in_use(workspace)
-        if in_use:
-            report["kept"].append({**location, "reason": in_use})
-            continue
-        try:
-            if load_mission(retirement.record / "state.json") != state:
-                raise ValueError("mission state changed during collection")
-        except (ValueError, OSError) as error:
-            report["kept"].append({"mission_id": state.mission_id, "reason": str(error)})
-            continue
         assess = partial(assess_worktree_removal, repo_path, branch=state.branch, milestone_head=str(entry["head"]),
                          ancestor_refs=ancestor_refs, command_runner=command_runner)
-        confirmed = assess(workspace, managed_parent=retirement.parked.parent if workspace == retirement.parked else None)
-        if not confirmed.removable and not confirmed.evidence:
-            report["kept"].append({"mission_id": state.mission_id, "reason": confirmed.reason})
+        confirmed = initial
+        if not dry_run:
+            in_use = directory_in_use(workspace)
+            if in_use:
+                report["kept"].append({**location, "reason": in_use})
+                continue
+            try:
+                if load_mission(retirement.record / "state.json") != state:
+                    raise ValueError("mission state changed during collection")
+            except (ValueError, OSError) as error:
+                report["kept"].append({**location, "reason": str(error)})
+                continue
+            parent = retirement.parked.parent if workspace == retirement.parked else None
+            confirmed = assess(workspace, managed_parent=parent)
+            if not confirmed.removable and not confirmed.evidence:
+                report["kept"].append({**location, "reason": confirmed.reason})
+                continue
+        retry_at = retry_times.get(state.mission_id) if not confirmed.stale_published_tree else None
+        if retry_at and (not retry_available or retry_at > datetime.now(timezone.utc)):
+            report["kept"].append({**entry, "removed": False, "reason": "remove_previously_timed_out"})
+            report["deferred_timeouts"].append({**location, "retry_after": retry_at.isoformat()})
+            continue
+        if dry_run:
+            retry_available = retry_available and retry_at is None
+            report["reclaimed"].append({**entry, "removed": False})
             continue
         if confirmed.stale_published_tree:
             entry["remove_command"] = ["bounded-published-tree-delete", str(workspace)]
@@ -2740,18 +2760,10 @@ def _collect_worktrees(
                 command_runner=command_runner,
             )
             if entry["removed"]:
-                if state.mission_id in deferred:
-                    forget_timed_out_remove(repo_path, output_dir, state.mission_id)
-                    deferred.discard(state.mission_id)
+                clear_deferral(state.mission_id)
                 report["reclaimed"].append(entry)
             else:
                 report["kept"].append({**location, "reason": "stale_directory_has_unique_work"})
-            continue
-        if state.mission_id in deferred:
-            entry["removed"] = False
-            entry["reason"] = "remove_previously_timed_out"
-            report["kept"].append(entry)
-            report["deferred_timeouts"].append(location)
             continue
         if confirmed.evidence or workspace == retirement.parked:
             try:
@@ -2764,19 +2776,25 @@ def _collect_worktrees(
                 continue
         command = git_worktree_remove_command(workspace)
         entry["remove_command"] = command
+        if retry_at is not None:
+            retry_available = False
+            deferred[state.mission_id]["retry_started_at"] = datetime.now(timezone.utc).isoformat()
+            save_deferrals(deferrals_path, deferred)
         try:
             removed = run_command(
                 command,
                 cwd=repo_path,
                 command_runner=command_runner,
                 check=False,
-                timeout=600,
+                timeout=REMOVE_RETRY_TIMEOUT_SECONDS if retry_at is not None else 600,
             )
         except subprocess.TimeoutExpired as error:
-            # Defer this checkout so later collections can keep serving its peers.
             detail = str(error).strip() or error.__class__.__name__
-            remember_timed_out_remove(repo_path, output_dir, state.mission_id, workspace, detail)
-            deferred.add(state.mission_id)
+            deferred[state.mission_id] = {
+                "workspace": str(workspace), "error": detail[:500],
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            }
+            save_deferrals(deferrals_path, deferred)
             if "evidence_path" in entry:
                 location.update(workspace=str(workspace), evidence_path=entry["evidence_path"])
             report["errors"].append({**location, "error": detail, "timed_out": True})
@@ -2794,11 +2812,11 @@ def _collect_worktrees(
                 commit=str(entry["head"]),
                 command_runner=command_runner,
             )
+            if entry.get("removed"):
+                clear_deferral(state.mission_id)
             continue
         entry["removed"] = True
-        if state.mission_id in deferred:
-            forget_timed_out_remove(repo_path, output_dir, state.mission_id)
-            deferred.discard(state.mission_id)
+        clear_deferral(state.mission_id)
         if delete_branches and state.branch:
             deleted = run_command(
                 ["git", "branch", "-d", state.branch],
