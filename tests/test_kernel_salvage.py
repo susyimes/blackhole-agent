@@ -304,48 +304,19 @@ def test_provider_overload_is_not_quota_or_a_bare_429():
 
 
 def test_codex_responses_404_is_not_a_retryable_cli_error():
-    missing = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stdout_tail": (
-                '{"type":"turn.failed","error":{"message":"unexpected status 404 Not Found: '
-                'Unknown error, url: https://chatgpt.com/backend-api/codex/responses"}}'
-            ),
-            "stderr_tail": (
-                "failed to connect to websocket: HTTP error: 404 Not Found, "
-                "url: wss://chatgpt.com/backend-api/codex/responses"
-            ),
-            "last_message": "",
-            "session_id": "01a067d1-2173-7fb2-9cae-f3b9b80e0910",
-        },
-        error="Codex CLI failed with exit code 1",
+    endpoint = "chatgpt.com/backend-api/codex/responses"
+    missing = f"unexpected status 404 Not Found: Unknown error, url: https://{endpoint}"
+    session = "01a067d1-2173-7fb2-9cae-f3b9b80e0910"
+    _assert_provider_refusal(
+        "codex", "grok", "responses_endpoint_missing", session_id=session,
+        stdout_tail=json.dumps({"type": "turn.failed", "error": {"message": missing}}),
+        stderr_tail=f"failed to connect to websocket: HTTP error: 404 Not Found, url: wss://{endpoint}",
     )
-    assert missing.class_id == "responses_endpoint_missing"
-    assert missing.retryable is False
-    salvaged = salvage_kernel_failure(
-        error="Codex CLI failed with exit code 1",
-        current_kernel="codex",
-        artifact={
-            "returncode": 1,
-            "stdout_tail": (
-                "unexpected status 404 Not Found: Unknown error, "
-                "url: https://chatgpt.com/backend-api/codex/responses"
-            ),
-            "last_message": "",
-            "session_id": "01a067d1-2173-7fb2-9cae-f3b9b80e0910",
-        },
-        installed_kernels={"codex", "grok"},
-    )
-    assert salvaged.failover_kernel == "grok"
-    assert salvaged.decision["status"] == "continue"
+    _assert_provider_refusal("codex", "grok", "responses_endpoint_missing", session_id=session, stdout_tail=missing)
 
-    bare = classify_kernel_failure(
-        returncode=1,
-        stderr_tail="warning: upstream returned 404 Not Found for an unrelated asset",
-        error="Codex CLI failed with exit code 1",
-    )
-    assert bare.class_id == "cli_error"
-    assert bare.retryable is True
+    bare = _classify_exit(1, error="Codex CLI failed with exit code 1",
+                          stderr_tail="warning: upstream returned 404 Not Found for an unrelated asset")
+    assert (bare.class_id, bare.retryable) == ("cli_error", True)
 
     session_404 = classify_kernel_failure(
         returncode=1,
@@ -356,62 +327,28 @@ def test_codex_responses_404_is_not_a_retryable_cli_error():
 
     zero_exit = classify_kernel_failure(
         returncode=0,
-        stderr_tail=(
-            "unexpected status 404 Not Found, url: https://chatgpt.com/backend-api/codex/responses"
-        ),
+        stderr_tail=missing,
         last_message="finished",
     )
     assert zero_exit.class_id != "responses_endpoint_missing"
 
 
 def test_kimi_connection_error_after_step_retries_is_not_retryable():
-    death = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": (
-                "error: failed to run prompt: provider.connection_error: Connection error.\n"
-                "See log: C:/Users/svmes/.kimi-code/logs/kimi-code.log\n"
-            ),
-            "stdout_tail": (
-                '{"role":"meta","type":"turn.step.retrying","failed_attempt":1,'
-                '"next_attempt":2,"max_attempts":3,"error_name":"APIConnectionError",'
-                '"error_message":"Connection error."}\n'
-                '{"role":"meta","type":"turn.step.retrying","failed_attempt":2,'
-                '"next_attempt":3,"max_attempts":3,"error_name":"APIConnectionError",'
-                '"error_message":"Connection error."}\n'
-            ),
-            "last_message": "",
-            "session_id": "session_5128790f-82f6-4329-a51a-6e93af6c126c",
-        },
-        error="Kimi CLI failed with exit code 1",
+    stderr = "failed to run prompt: provider.connection_error: Connection error."
+    retry = {"type": "turn.step.retrying", "error_name": "APIConnectionError", "error_message": "Connection error."}
+    session = "session_5128790f-82f6-4329-a51a-6e93af6c126c"
+    attempts = [dict(retry, role="meta", failed_attempt=n, next_attempt=n + 1, max_attempts=3) for n in (1, 2)]
+    _assert_provider_refusal(
+        "kimi", "grok", "provider_connection_failed", session_id=session,
+        stderr_tail=f"error: {stderr}\nSee log: C:/Users/svmes/.kimi-code/logs/kimi-code.log\n",
+        stdout_tail="\n".join(map(json.dumps, attempts)),
     )
-    assert death.class_id == "provider_connection_failed"
-    assert death.retryable is False
-    salvaged = salvage_kernel_failure(
-        error="Kimi CLI failed with exit code 1",
-        current_kernel="kimi",
-        artifact={
-            "returncode": 1,
-            "stderr_tail": "failed to run prompt: provider.connection_error: Connection error.",
-            "stdout_tail": (
-                '{"type":"turn.step.retrying","error_name":"APIConnectionError",'
-                '"error_message":"Connection error."}'
-            ),
-            "last_message": "",
-            "session_id": "session_5128790f-82f6-4329-a51a-6e93af6c126c",
-        },
-        installed_kernels={"kimi", "grok"},
-    )
-    assert salvaged.failover_kernel == "grok"
-    assert salvaged.decision["status"] == "continue"
+    _assert_provider_refusal("kimi", "grok", "provider_connection_failed", session_id=session,
+                             stderr_tail=stderr, stdout_tail=json.dumps(retry))
 
-    bare = classify_kernel_failure(
-        returncode=1,
-        stderr_tail="warning: Connection error. left in an unrelated log line",
-        error="Kimi CLI failed with exit code 1",
-    )
-    assert bare.class_id == "cli_error"
-    assert bare.retryable is True
+    bare = _classify_exit(1, error="Kimi CLI failed with exit code 1",
+                          stderr_tail="warning: Connection error. left in an unrelated log line")
+    assert (bare.class_id, bare.retryable) == ("cli_error", True)
 
     token_fetch = classify_kernel_failure(
         returncode=1,
@@ -422,8 +359,7 @@ def test_kimi_connection_error_after_step_retries_is_not_retryable():
         ),
         error="Kimi CLI failed with exit code 1",
     )
-    assert token_fetch.class_id == "auth_failed"
-    assert token_fetch.retryable is False
+    assert (token_fetch.class_id, token_fetch.retryable) == ("auth_failed", False)
 
     zero_exit = classify_kernel_failure(
         returncode=0,
@@ -435,48 +371,19 @@ def test_kimi_connection_error_after_step_retries_is_not_retryable():
 
 
 def test_grok_signed_out_is_not_retryable():
-    death = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": (
-                "WARN config: ignored unrecognized or invalid entry path=privacy\n"
-                'WARN Failed to fetch models: Auth("No auth credentials for cli-chat-proxy")\n'
-                "Error: Not signed in. Run `grok login` to authenticate "
-                "(or `grok login --device-code` if no browser is available).\n"
-            ),
-            "stdout_tail": (
-                '{"type":"error","message":"Not signed in. Run `grok login` to authenticate '
-                '(or `grok login --device-code` if no browser is available)."}\n'
-            ),
-            "last_message": "",
-            "session_id": "",
-        },
-        error="Grok CLI failed with exit code 1",
+    warning = 'WARN Failed to fetch models: Auth("No auth credentials for cli-chat-proxy")'
+    signed_out = "Not signed in. Run `grok login` to authenticate"
+    instruction = f"{signed_out} (or `grok login --device-code` if no browser is available)."
+    _assert_provider_refusal(
+        "grok", "codex", "auth_failed", session_id="",
+        stderr_tail=f"WARN config: ignored unrecognized or invalid entry path=privacy\n{warning}\nError: {instruction}\n",
+        stdout_tail=json.dumps({"type": "error", "message": instruction}) + "\n",
     )
-    assert death.class_id == "auth_failed"
-    assert death.retryable is False
-    salvaged = salvage_kernel_failure(
-        error="Grok CLI failed with exit code 1",
-        current_kernel="grok",
-        artifact={
-            "returncode": 1,
-            "stderr_tail": "Error: Not signed in. Run `grok login` to authenticate.",
-            "stdout_tail": '{"type":"error","message":"Not signed in. Run `grok login`."}',
-            "last_message": "",
-        },
-        installed_kernels={"grok", "codex"},
-    )
-    assert salvaged.class_id == "auth_failed"
-    assert salvaged.failover_kernel == "codex"
-    assert salvaged.decision["status"] == "continue"
+    _assert_provider_refusal("grok", "codex", "auth_failed", stderr_tail=f"Error: {signed_out}.",
+                             stdout_tail='{"type":"error","message":"Not signed in. Run `grok login`."}')
 
-    warning = classify_kernel_failure(
-        returncode=1,
-        stderr_tail='WARN Failed to fetch models: Auth("No auth credentials for cli-chat-proxy")',
-        error="Grok CLI failed with exit code 1",
-    )
-    assert warning.class_id == "cli_error"
-    assert warning.retryable is True
+    bare = _classify_exit(1, stderr_tail=warning, error="Grok CLI failed with exit code 1")
+    assert (bare.class_id, bare.retryable) == ("cli_error", True)
 
     zero_exit = classify_kernel_failure(
         returncode=0,

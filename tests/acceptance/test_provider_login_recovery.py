@@ -20,17 +20,26 @@ from blackhole_agent.unbound import KernelTurnResult, app, invoke_kernel_turn
 
 SIGN_IN = "Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY environment variable."
 START = datetime(2026, 11, 28, tzinfo=timezone.utc)
+REFUSED_MODEL = "retired-model"
 
 
-def deliver(root, label, minute, *, requested="cursor", mode="serve"):
+def deliver(root, label, minute, *, requested="cursor", mode="serve", prepare=None):
     state = SimpleNamespace(kernel=requested, repo_path=str(root), workspace_path=str(root), goal=label,
-                            session_id="", session_started=False, model=None, timeout_seconds=10)
+                            session_id="", session_started=False, model=None, timeout_seconds=10,
+                            return_kernel="", return_model=None)
+    if mode == "model_refusal":
+        state.model = REFUSED_MODEL
+    if prepare is not None:
+        state.return_kernel, state.return_model = "cursor", REFUSED_MODEL
+        state.session_id, state.session_started = "saved-peer-session", True
     trace = []
 
     def transport(argv, *, input, **kwargs):
         trace.append("cursor")
         if mode == "refuse":
             return subprocess.CompletedProcess(argv, 1, "", SIGN_IN)
+        if mode == "model_refusal":
+            return subprocess.CompletedProcess(argv, 1, "", f"Cannot use this model: {REFUSED_MODEL}")
         if mode == "quota":
             return subprocess.CompletedProcess(argv, 1, "", "402 Payment Required: usage balance exhausted")
         if mode == "disconnected":
@@ -50,7 +59,7 @@ def deliver(root, label, minute, *, requested="cursor", mode="serve"):
     def dispatch(state, prompt, attempt, **kwargs):
         if state.kernel == "cursor":
             return invoke_kernel_turn(state, prompt, attempt, command_runner=transport)
-        trace.append(state.kernel)
+        trace.append(f"{state.kernel}:{state.session_id}" if prepare is not None else state.kernel)
         if mode == "peer_failed":
             raise RuntimeError("peer process unavailable")
         return KernelTurnResult(state.kernel, json.dumps({"status": "continue", "summary": prompt}), "peer", (), "")
@@ -64,7 +73,7 @@ def deliver(root, label, minute, *, requested="cursor", mode="serve"):
 
     _, decision, _ = execute_kernel_turn_with_salvage(
         state, label, root / label, kernel_runner=dispatch, installed_kernels={"cursor", "codex"},
-        local_action=local_tick, peer_probe=ping, now=START + timedelta(minutes=minute),
+        local_action=local_tick, peer_probe=ping, now=START + timedelta(minutes=minute), refresh_prompt=prepare,
     )
     return {"calls": trace, "delivered_by": state.kernel, "reply": decision.summary}
 
@@ -184,6 +193,39 @@ def early_login(root):
     return {"passed": observed == expected, "observed": observed}
 
 
+def overlapping_refusals(root):
+    observed = {}
+    for mode, sibling_provider in (("refuse", "codex"), ("model_refusal", "cursor")):
+        directory = root / mode
+        directory.mkdir(parents=True)
+        rows = observed[mode] = {}
+
+        def prepare():
+            if "refusal" not in rows:
+                refusal = subprocess.run(
+                    [sys.executable, __file__, str(directory), "refusal", "5", mode],
+                    capture_output=True, text=True, check=True, timeout=12,
+                )
+                rows["refusal"] = json.loads(refusal.stdout)
+            return "invoice total 42"
+
+        rows["waiting_task"] = deliver(directory, "pending invoices", 5, requested="codex", prepare=prepare)
+        rows["sibling"] = deliver(directory, "sibling request", 6)
+        rows["expected_sibling"] = sibling_provider
+
+    passed = all(
+        rows["refusal"] == {"calls": ["cursor", "codex"], "delivered_by": "codex", "reply": "refusal"}
+        and rows["waiting_task"] == {
+            "calls": ["codex:saved-peer-session"], "delivered_by": "codex", "reply": "invoice total 42",
+        }
+        and rows["sibling"] == {
+            "calls": [rows["expected_sibling"]], "delivered_by": rows["expected_sibling"], "reply": "sibling request",
+        }
+        for rows in observed.values()
+    )
+    return {"passed": passed, "observed": observed}
+
+
 if __name__ == "__main__":
     # The real Cursor adapter uses the deterministic wire transcript above for its process I/O.
     os.environ["CURSOR_AGENT_BIN"] = sys.executable
@@ -193,9 +235,10 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as directory:
             try:
                 root = Path(directory)
-                automatic, manual = observe(root), early_login(root / "early")
-                result = {"passed": automatic["passed"] and manual["passed"],
-                          "observed": {"automatic": automatic["observed"], "manual": manual["observed"]}}
+                reports = {"automatic": observe(root), "manual": early_login(root / "early"),
+                           "overlap": overlapping_refusals(root / "overlap")}
+                result = {"passed": all(report["passed"] for report in reports.values()),
+                          "observed": {name: report["observed"] for name, report in reports.items()}}
             except Exception as error:
                 result = {"passed": False, "observed": {"error": f"{type(error).__name__}: {error}"}}
             print(json.dumps(result))

@@ -892,10 +892,28 @@ def execute_kernel_turn_with_salvage(
         salvaged = None
         turn_dir.mkdir(parents=True, exist_ok=True)
         while True:
-            # Reserve before dispatch, even on a same-session retry or a reopened turn.
-            attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=turn_dir))
             provider = state.kernel
             model = _route_model(state, provider)
+            # Prompt reconstruction can outlive another turn's durable refusal.
+            if not admit(provider, model):
+                tried.add(provider)
+                rerouted = reserve(peer if peer in alternates else "")
+                if not rerouted:
+                    deferred = salvage_kernel_failure(
+                        error=f"{provider} became unavailable before dispatch", current_kernel=provider,
+                        installed_kernels=installed, allow_failover=False,
+                    )
+                    return _synthetic_result(state, deferred, None, KernelTurnResult), TurnDecision.from_payload(
+                        deferred.decision,
+                    ), with_probe_meta(deferred.to_dict())
+                _switch_kernel(state, rerouted, outage=provider == original)
+                returning = False
+                if salvaged is not None:
+                    source, from_kernel = "failover", provider
+                prompt = full_task()
+                continue
+
+            attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=turn_dir))
             model_circuit = model_health_key(provider, model)
             kernel_result = None
             try:

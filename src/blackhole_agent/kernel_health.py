@@ -102,6 +102,12 @@ class KernelHealth:
     def _remember(self) -> None:
         self._observed = {name: replace(breaker) for name, breaker in self.kernels.items()}
 
+    def _adopt(self, snapshot: KernelHealth) -> None:
+        self.kernels = snapshot.kernels
+        self.updated_at = snapshot.updated_at
+        self.schema_version = snapshot.schema_version
+        self._remember()
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
@@ -199,10 +205,7 @@ def persist_health_file(path: Path, health: KernelHealth, now: datetime | None =
         changed = refresh_kernel_breakers(live, now=now)
         live.updated_at = updated_at
         atomic_write_json(path, live.to_dict())
-        health.kernels = live.kernels
-        health.updated_at = updated_at
-        health.schema_version = live.schema_version
-        health._remember()
+        health._adopt(live)
     return path, changed
 
 
@@ -377,7 +380,8 @@ def kernel_login_retry(repo: Path, kernel: str, *, trip: int | None = None) -> d
 def kernel_dispatch_admission(
     repo: Path | None, health: KernelHealth, *, now: datetime | None = None,
 ) -> Iterator[Callable[[str, str | None], bool]]:
-    """Hold one provider's login trial across same-session retries and the durable decision."""
+    """Admit against committed health and hold any login trial through its decision."""
+    path = health_path(repo) if repo is not None else None
     owner, trial = "", None
     try:
         def admit(kernel: str, model: str | None = None) -> bool:
@@ -385,20 +389,21 @@ def kernel_dispatch_admission(
             if trial is not None and owner != kernel:
                 trial.close()
                 owner, trial = "", None
+            if path is None or kernel not in CLI_FAILOVER_ORDER:
+                return kernel_is_available(health, kernel, model=model, now=now)
+            health._adopt(load_health_file(path))
             if not kernel_is_available(health, kernel, model=model, now=now):
                 return False
             breaker = health.kernels.get(kernel)
-            if repo is None or kernel not in CLI_FAILOVER_ORDER or owner == kernel:
+            if owner == kernel or not (breaker and breaker.auth_trial_required
+                                       and breaker_status(breaker, now=now) == "half_open"):
                 return True
-            if breaker is None or not breaker.auth_trial_required or breaker_status(breaker, now=now) != "half_open":
-                return True
-            guard = health_path(repo).with_name(f"{kernel}-auth-trial")
-            trial = try_file_guard(guard)
+            trial = try_file_guard(path.with_name(f"{kernel}-auth-trial"))
             if trial is None:
                 return False
             owner = kernel
             # The previous owner could have committed a fresh refusal just before we took its lock.
-            save_kernel_health(repo, health, now=now)
+            health._adopt(load_health_file(path))
             return kernel_is_available(health, kernel, model=model, now=now)
 
         yield admit
