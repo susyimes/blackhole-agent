@@ -19,7 +19,12 @@ def observe(root, entry, change, size):
     for folder in (repo, temp, home):
         folder.mkdir(parents=True)
     (repo / "payload").write_bytes(b"checkout data")
-    old, new = temp / "blackhole-acceptance-old", temp / "ba-replacement"
+    nested = change.startswith("nested_")
+    owned = temp / "blackhole-acceptance-old"
+    old, new = (owned / "scratch", owned / "scratch") if nested else (owned, temp / "ba-replacement")
+    if nested:
+        owned.mkdir()
+        (owned / "keep").write_bytes(b"keep")
     old.mkdir()
     pending = root / "pending"
     pending.mkdir()
@@ -30,26 +35,46 @@ def observe(root, entry, change, size):
         trigger = old / "marker"
         trigger.mkdir()
         (pending / "marker").mkdir()
+    if nested:
+        trigger = old / "marker"
+        trigger.mkdir()
+        (old / "retired-bytes").write_bytes(b"r" * 64)
+        (pending / "marker").mkdir()
     destination = root / "worktrees"
     receipt = root / "receipt.json"
     mutations = 0
+    walks = 0
     armed = True
 
     def rotate(event, args):
-        nonlocal mutations
-        if not armed or event != "os.scandir" or args[0] not in (trigger, str(trigger)):
+        nonlocal mutations, walks
+        if not armed or event != "os.scandir":
             return
+        if args[0] in (repo, str(repo)):
+            walks += 1
+        if args[0] not in (trigger, str(trigger)) or (change == "nested_replace" and walks < 2):
+            return
+        if change == "nested_unreadable":
+            raise PermissionError("owned scratch access denied by fixture")
         if change == "churn":
             if mutations >= 4:
                 raise RuntimeError("inventory did not settle or refuse")
             source, target = (new, old) if mutations % 2 else (old, new)
             source.rename(target)
+        elif change == "nested_churn":
+            if mutations >= 12:
+                raise RuntimeError("nested inventory never settled or refused")
+            retired = root / "retired"
+            old.rename(retired)
+            pending.rename(old)
+            retired.rename(pending)
         elif mutations:
             return
         else:
-            if change in ("replace", "reuse_name"):
+            if change in ("replace", "reuse_name") or nested:
                 old.rename(root / "retired")
-            pending.rename(new)
+            if change != "nested_retire":
+                pending.rename(new)
         mutations += 1
 
     # The hook schedules a filesystem event. All discovery, accounting, Git and
@@ -87,8 +112,8 @@ def observe(root, entry, change, size):
     roots = {Path(item["root"]): item["logical_bytes"] for item in after["roots"]}
     checkout = any(path.read_bytes() == b"checkout data" for path in destination.glob("*/payload"))
     return dict(reason=report["expansion"]["reason"], allowed=report["expansion"]["allowed"],
-                complete=after["complete"], replacement_bytes=roots.get(new), checkout=checkout,
-                destination=destination.exists(), mutations=mutations)
+                complete=after["complete"], replacement_bytes=roots.get(owned if nested else new), checkout=checkout,
+                destination=destination.exists(), mutations=mutations, repository_walks=walks)
 
 
 def main():
@@ -109,6 +134,19 @@ def main():
                     passed &= row["checkout"] == row["destination"] == (allowed and entry == "checkout")
                     if change != "churn":
                         passed &= row["replacement_bytes"] == size
+            for change, size, reason, expected_bytes in (
+                ("nested_retire", 0, "within_cap", 4),
+                ("nested_replace", 262144, "at_cap", 262148),
+                ("nested_churn", 0, "measurement_incomplete", None),
+                ("nested_unreadable", 0, "measurement_incomplete", None),
+            ):
+                row = observed[change] = observe(Path(folder) / change, "checkout", change, size)
+                allowed = reason == "within_cap"
+                passed &= row["reason"] == reason and row["allowed"] == row["checkout"] == row["destination"] == allowed
+                passed &= row["complete"] == (expected_bytes is not None)
+                if expected_bytes is not None:
+                    passed &= row["replacement_bytes"] == expected_bytes and row["mutations"] == 1
+            passed &= observed["nested_retire"]["repository_walks"] == 2
             missing = budget.govern_expansion([Path(folder) / "missing"])
             observed["declared_missing"] = missing["expansion"]["reason"]
             passed &= observed["declared_missing"] == "measurement_incomplete"

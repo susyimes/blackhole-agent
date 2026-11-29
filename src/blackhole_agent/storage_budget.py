@@ -1092,61 +1092,101 @@ def _measure_one(root: Path) -> dict[str, Any]:
     root_abs = os.path.abspath(root)
     unmeasured: list[dict[str, Any]] = []
     reparses: list[dict[str, Any]] = []
-    children: dict[str, list[int]] = {}
-    logical = 0
-    files = 0
+    children: dict[str, tuple[int, int]] = {}
     directories = 0
-    stack: list[tuple[str, str]] = []
-    try:
-        info = os.lstat(root_abs)
-    except FileNotFoundError:
-        unmeasured.append({"path": root_abs, "reason": "root missing"})
-    except OSError as exc:
-        unmeasured.append({"path": root_abs, "reason": str(exc)})
-    else:
+
+    def record(path: str, info: os.stat_result, child: str) -> None:
         if _reparse_stat(info):
-            reparses.append(_reparse_record(root_abs, root_abs))
-            unmeasured.append({"path": root_abs, "reason": "root is a reparse point and was not followed"})
-        elif stat.S_ISDIR(info.st_mode):
-            stack.append((root_abs, ""))
+            row = _reparse_record(path, root_abs)
+            reparses.append(row)
+            if not child or row["counts_as_unmeasured_owned"]:
+                reason = row["unmeasured_reason"] if child else "root is a reparse point and was not followed"
+                unmeasured.append({"path": path, "reason": reason})
         elif stat.S_ISREG(info.st_mode):
-            logical, files = info.st_size, 1
+            size, count = children.get(child, (0, 0))
+            children[child] = (size + info.st_size, count + 1)
         else:
-            unmeasured.append({"path": root_abs, "reason": "not a regular file"})
-    while stack:
-        current, top_child = stack.pop()
-        for entry, info in _entry_stats(current, unmeasured):
-            child = top_child or entry.name
-            if _reparse_stat(info):
-                record = _reparse_record(entry.path, root_abs)
-                reparses.append(record)
-                if record["counts_as_unmeasured_owned"]:
-                    unmeasured.append({"path": entry.path, "reason": record["unmeasured_reason"]})
-            elif stat.S_ISDIR(info.st_mode):
-                directories += 1
-                stack.append((entry.path, child))
-            elif stat.S_ISREG(info.st_mode):
-                logical += info.st_size
-                files += 1
-                bucket = children.setdefault(child, [0, 0])
-                bucket[0] += info.st_size
-                bucket[1] += 1
+            unmeasured.append({"path": path, "reason": "not a regular file"})
+
+    def walk(path: str, branch: str) -> Iterator[tuple[str, str]]:
+        nonlocal directories
+        counts = children.get(branch)
+        saved_dirs, saved_issues, saved_links = directories, len(unmeasured), len(reparses)
+        for _ in range(2):
+            try:
+                before = os.lstat(path)
+            except FileNotFoundError:
+                if not branch:
+                    unmeasured.append({"path": path, "reason": "root missing"})
+                return
+            except OSError as exc:
+                unmeasured.append({"path": path, "reason": str(exc)})
+                return
+            if _reparse_stat(before) or not stat.S_ISDIR(before.st_mode):
+                record(path, before, branch)
+                return
+
+            directories += bool(branch)
+            pending: list[tuple[str, str]] = []
+            for entry, info in _entry_stats(path, unmeasured):
+                child = branch or entry.name
+                if stat.S_ISDIR(info.st_mode) and not _reparse_stat(info):
+                    pending.append((entry.path, child))
+                else:
+                    record(entry.path, info, child)
+            yield from pending
+            try:
+                after = os.lstat(path)
+            except FileNotFoundError:
+                after = None
+            except OSError as exc:
+                unmeasured.append({"path": path, "reason": str(exc)})
+                return
+            if after is not None and _directory_stamp(before) == _directory_stamp(after):
+                return
+
+            # Discard the branch, including stale errors, before reading its replacement.
+            directories = saved_dirs
+            del unmeasured[saved_issues:]
+            del reparses[saved_links:]
+            if not branch:
+                children.clear()
+            elif counts is None:
+                children.pop(branch, None)
             else:
-                unmeasured.append({"path": entry.path, "reason": "not a regular file"})
-    top = sorted(children.items(), key=lambda item: item[1][0], reverse=True)[:15]
+                children[branch] = counts
+        unmeasured.append({"path": path, "reason": "directory changed during rescan"})
+
+    # Drive the DFS explicitly so deep trees do not consume the Python call stack.
+    stack = [walk(root_abs, "")]
+    while stack:
+        pending = next(stack[-1], None)
+        if pending is None:
+            stack.pop()
+        else:
+            stack.append(walk(*pending))
+    root_counts = children.pop("", (0, 0))
     return {
         "root": root_abs,
-        "logical_bytes": logical,
-        "file_count": files,
+        "logical_bytes": root_counts[0] + sum(size for size, _ in children.values()),
+        "file_count": root_counts[1] + sum(count for _, count in children.values()),
         "directory_count": directories,
         "reparse_count": len(reparses),
         "unmeasured_count": len(unmeasured),
         "unmeasured_owned": unmeasured,
         "reparse_not_followed": reparses,
         "top_children": [
-            {"name": name, "logical_bytes": bucket[0], "files": bucket[1]} for name, bucket in top
+            {"name": name, "logical_bytes": size, "files": count}
+            for name, (size, count) in sorted(children.items(), key=lambda item: item[1][0], reverse=True)[:15]
         ],
     }
+
+
+def _directory_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns,
+        getattr(info, "st_file_attributes", 0),
+    )
 
 
 def _reparse_record(path: str, root_abs: str) -> dict[str, Any]:
