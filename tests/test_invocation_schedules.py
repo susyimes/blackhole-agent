@@ -214,6 +214,29 @@ def test_abandoned_fire_is_paused_while_other_schedules_continue(tmp_path: Path)
         owner.stop()
 
 
+def test_legacy_interruption_can_be_reconciled_without_replacing_the_schedule(tmp_path: Path) -> None:
+    db = tmp_path / ".blackhole-agent" / "invocation-schedules.sqlite3"
+    db.parent.mkdir()
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "CREATE TABLE schedules (schedule_id TEXT PRIMARY KEY, capability_id TEXT, input_json TEXT, "
+            "every_seconds INTEGER, created_at TEXT, next_fire_at REAL, run_count INTEGER, last_run_at REAL, "
+            "last_status TEXT, last_output TEXT, last_error TEXT, last_invocation_id TEXT)"
+        )
+        connection.execute("INSERT INTO schedules VALUES ('old', 'capability.echo', '{}', 60, '', ?, 2, ?, "
+                           "'interrupted', ?, 'schedule_outcome_unknown', 'prior')",
+                           (time.time() + 3600, time.time(), '{"invoice":42}'))
+
+    plane = SchedulePlane(tmp_path, enabled=True)
+    saved = plane.get("old")
+    peer = SchedulePlane(tmp_path, enabled=True)
+    assert peer.get("old") == saved
+    resumed = peer.reconcile("old", saved["interruption_id"])
+    assert resumed["last_status"] == "reconciled"
+    for key in ("schedule_id", "next_fire_at", "last_output", "last_invocation_id", "last_run_at", "run_count"):
+        assert resumed[key] == saved[key]
+
+
 def test_independent_roots_execute_concurrently(tmp_path: Path) -> None:
     began = threading.Barrier(3)
     release = threading.Event()

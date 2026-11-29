@@ -19,8 +19,8 @@ Content-Type: application/json
 The response is HTTP 201 with `schedule_id`. The first fire is due immediately.
 `GET /schedules/{schedule_id}` reports the last status, output, invocation id,
 and completed attempt count. `DELETE /schedules/{schedule_id}` stops future
-fires; a fire already reserved may finish. Creation and deletion require the
-operator identity when authentication is configured.
+fires. A fire already reserved may finish. Creation, reconciliation, and
+deletion require the operator identity when authentication is configured.
 
 Only one process owns the scheduler for a root. Other processes continue to
 serve HTTP, including schedule creation and deletion, while waiting for the
@@ -42,8 +42,22 @@ schedule before returning. A successor keeps that result, counts the fire
 once, and continues from the saved deadline. If the owner dies before the
 result is committed, the successor marks the schedule `interrupted` with
 `schedule_outcome_unknown` and leaves it paused. Inspect the tool's effects
-and available artifacts before deciding whether to recreate that schedule.
-Other schedules continue normally.
+and available artifacts before acknowledging the interruption. Send the
+`interruption_id` from `GET /schedules/{schedule_id}` in the acknowledgement.
+
+```http
+POST /schedules/{schedule_id}/reconcile
+Content-Type: application/json
+
+{"interruption_id":"97cc075aa0d64bffa4e483904d06ec90"}
+```
+
+HTTP 200 returns the same schedule with `last_status` set to `reconciled`.
+The scheduler skips the uncertain fire and any elapsed deadlines, then resumes
+at the first future slot on the saved cadence. It retains the previous result,
+invocation ID, and run count until the next result is recorded. HTTP 409 means
+the acknowledgement was already applied or the interruption has changed.
+Other schedules continue normally throughout.
 
 The guard file `.blackhole-agent/invocation-schedules.guard` is permanent.
 Its existence does not indicate ownership: the OS lock does. Do not remove it

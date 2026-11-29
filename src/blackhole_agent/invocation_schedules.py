@@ -9,6 +9,7 @@ A successor pauses reserved fires whose effects are still uncertain.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -35,6 +36,7 @@ MAX_SCHEDULES = 64
 WORKER_POLL_SECONDS = 0.2
 CAPABILITY_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 SCHEDULE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+UNCERTAIN_OUTCOME = "schedule_outcome_unknown: inspect effects before acknowledging the interruption"
 
 InvokeFn = Callable[..., dict[str, Any]]
 
@@ -95,6 +97,7 @@ def public_schedule_record(record: Mapping[str, Any]) -> dict[str, Any]:
         "created_at": record.get("created_at"),
         "every_seconds": int(record.get("every_seconds") or 0),
         "input": dict(record.get("input") or {}),
+        "interruption_id": record.get("interruption_id"),
         "last_error": record.get("last_error"),
         "last_invocation_id": record.get("last_invocation_id"),
         "last_output": record.get("last_output"),
@@ -129,7 +132,7 @@ class SchedulePlane:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         if self.enabled:
-            with self._database():
+            with _schedule_database(self.db_path, initialize=True):
                 pass  # Initialize the table before serving requests.
 
     @property
@@ -238,6 +241,27 @@ class SchedulePlane:
         payload["cancelled"] = True
         payload["last_status"] = "cancelled"
         return payload
+
+    def reconcile(self, schedule_id: str, interruption_id: Any) -> dict[str, Any]:
+        """Acknowledge one uncertain fire and rearm from its saved cadence."""
+        ident = self._checked_id(schedule_id)
+        if not isinstance(interruption_id, str) or not re.fullmatch(r"[a-f0-9]{32}", interruption_id):
+            raise ScheduleError(400, "invalid_schedule_interruption_id")
+        with self._lock, self._database() as connection:
+            saved = self._read_schedule(connection, ident)
+            if saved["last_status"] != "interrupted" or saved["interruption_id"] != interruption_id:
+                raise ScheduleError(409, "schedule_interruption_changed")
+            deadline, interval = connection.execute(
+                "SELECT next_fire_at, every_seconds FROM schedules WHERE schedule_id = ?", (ident,),
+            ).fetchone()
+            elapsed = time.time() - deadline
+            deadline += max(0, math.floor(elapsed / interval) + 1) * interval
+            connection.execute(
+                "UPDATE schedules SET last_status = 'reconciled', last_error = ?, interruption_id = NULL, "
+                "next_fire_at = ? WHERE schedule_id = ?",
+                ("schedule_outcome_unknown: acknowledged by operator", deadline, ident),
+            )
+            return self._read_schedule(connection, ident)
 
     def dispatch_due(self, *, now: float | None = None) -> int:
         """Only the root's scheduler owner may reserve and start due fires."""
@@ -377,7 +401,7 @@ class SchedulePlane:
         with self._lock, self._database() as connection:
             rows = connection.execute(
                 "SELECT schedule_id FROM schedules WHERE next_fire_at <= ? "
-                "AND last_status IN ('pending', 'completed', 'failed') "
+                "AND last_status IN ('pending', 'completed', 'failed', 'reconciled') "
                 "ORDER BY next_fire_at ASC, schedule_id ASC",
                 (float(now),),
             ).fetchall()
@@ -395,7 +419,7 @@ class SchedulePlane:
         with self._lock, self._database() as connection:
             row = connection.execute(
                 "SELECT * FROM schedules WHERE schedule_id = ? AND next_fire_at <= ? "
-                "AND last_status IN ('pending', 'completed', 'failed')",
+                "AND last_status IN ('pending', 'completed', 'failed', 'reconciled')",
                 (schedule_id, now),
             ).fetchone()
             if row is None:
@@ -409,8 +433,9 @@ class SchedulePlane:
     def _mark_interrupted(self) -> None:
         with self._lock, self._database() as connection:
             connection.execute(
-                "UPDATE schedules SET last_status = 'interrupted', last_error = ? WHERE last_status = 'running'",
-                ("schedule_outcome_unknown: reconcile effects before deleting and recreating this schedule",),
+                "UPDATE schedules SET last_status = 'interrupted', last_error = ?, "
+                "interruption_id = lower(hex(randomblob(16))) WHERE last_status = 'running'",
+                (UNCERTAIN_OUTCOME,),
             )
 
     def _database(self) -> AbstractContextManager[sqlite3.Connection]:
@@ -433,28 +458,28 @@ class SchedulePlane:
 
 
 @contextmanager
-def _schedule_database(path: Path) -> Iterator[sqlite3.Connection]:
+def _schedule_database(path: Path, *, initialize: bool = False) -> Iterator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=5)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("PRAGMA synchronous=FULL")
         connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS schedules ("
-            "schedule_id TEXT PRIMARY KEY, "
-            "capability_id TEXT NOT NULL, "
-            "input_json TEXT NOT NULL, "
-            "every_seconds INTEGER NOT NULL, "
-            "created_at TEXT NOT NULL, "
-            "next_fire_at REAL NOT NULL, "
-            "run_count INTEGER NOT NULL DEFAULT 0, "
-            "last_run_at REAL, "
-            "last_status TEXT NOT NULL DEFAULT 'pending', "
-            "last_output TEXT, "
-            "last_error TEXT, "
-            "last_invocation_id TEXT)"
-        )
+        if initialize:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS schedules (schedule_id TEXT PRIMARY KEY, capability_id TEXT NOT NULL, "
+                "input_json TEXT NOT NULL, every_seconds INTEGER NOT NULL, created_at TEXT NOT NULL, "
+                "next_fire_at REAL NOT NULL, run_count INTEGER NOT NULL DEFAULT 0, last_run_at REAL, "
+                "last_status TEXT NOT NULL DEFAULT 'pending', last_output TEXT, last_error TEXT, "
+                "last_invocation_id TEXT, interruption_id TEXT)"
+            )
+            if "interruption_id" not in {row["name"] for row in connection.execute("PRAGMA table_info(schedules)")}:
+                connection.execute("ALTER TABLE schedules ADD COLUMN interruption_id TEXT")
+                connection.execute(
+                    "UPDATE schedules SET interruption_id = lower(hex(randomblob(16))), last_error = ? "
+                    "WHERE last_status = 'interrupted'",
+                    (UNCERTAIN_OUTCOME,),
+                )
         yield connection
         connection.commit()
     except Exception:

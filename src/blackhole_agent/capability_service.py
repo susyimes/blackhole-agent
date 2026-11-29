@@ -943,23 +943,11 @@ def accept_schedule_post(
     return plane.create(capability_id, provided_input, body.get("every_seconds"))
 
 
-def lookup_schedule(plane: SchedulePlane, schedule_id: str) -> dict[str, Any]:
-    """Return one public schedule record for ``GET /schedules/{id}``."""
-
-    return plane.get(schedule_id)
-
-
 def list_schedule_records(plane: SchedulePlane) -> dict[str, Any]:
     """Return the public schedule collection for ``GET /schedules``."""
 
     items = plane.list_schedules()
     return {"ok": True, "count": len(items), "schedules": items}
-
-
-def cancel_schedule(plane: SchedulePlane, schedule_id: str) -> dict[str, Any]:
-    """Delete a persisted schedule so the worker stops firing it."""
-
-    return plane.delete(schedule_id)
 
 
 def import_bundle_http_request(root: Path, body: Mapping[str, Any], *, enabled: bool) -> dict[str, Any]:
@@ -2679,54 +2667,57 @@ def build_server(
                 return plane
             return WebhookPlane(service_root, DISABLED_WEBHOOKS)
 
-        def _schedule_plane(self) -> SchedulePlane:
-            plane = getattr(self.server, "schedule_plane", None)
-            if isinstance(plane, SchedulePlane):
-                return plane
-            return SchedulePlane(service_root, enabled=False)
-
         def _handle_schedule_get(self, path: str) -> bool:
             name = parse_schedules_path(path)
             if name is None:
                 return False
             try:
-                if name == "":
-                    result = list_schedule_records(self._schedule_plane())
-                else:
-                    result = lookup_schedule(self._schedule_plane(), name)
+                result = schedule_plane.get(name) if name else list_schedule_records(schedule_plane)
             except ScheduleError as exc:
                 _json_response(self, exc.status, exc.payload)
                 return True
             _json_response(self, 200, result)
             return True
 
-        def _handle_schedule_post(self, path: str) -> bool:
-            if parse_schedules_path(path) != "":
-                return False
-            if not self._require_operator():
-                return True
+        def _read_json_object(self, *, object_error: str = "body must be a JSON object") -> dict[str, Any] | None:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 _json_response(self, 400, {"ok": False, "error": "invalid Content-Length"})
-                return True
+                return None
             if length <= 0 or length > MAX_BODY_BYTES:
                 _json_response(self, 400, {"ok": False, "error": "missing or oversized body"})
-                return True
+                return None
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 _json_response(self, 400, {"ok": False, "error": f"body is not valid JSON: {exc}"})
-                return True
+                return None
             if not isinstance(body, dict):
-                _json_response(self, 400, {"ok": False, "error": "body must be a JSON object"})
+                _json_response(self, 400, {"ok": False, "error": object_error})
+                return None
+            return body
+
+        def _handle_schedule_post(self, path: str) -> bool:
+            prefix = path.removesuffix("/reconcile")
+            reconcile = prefix != path
+            name = parse_schedules_path(prefix)
+            if name is None or bool(name) != reconcile:
+                return False
+            if not self._require_operator():
+                return True
+            body = self._read_json_object()
+            if body is None:
                 return True
             try:
-                result = accept_schedule_post(self._schedule_plane(), body, service_root)
+                if reconcile:
+                    result = schedule_plane.reconcile(name, body.get("interruption_id"))
+                else:
+                    result = accept_schedule_post(schedule_plane, body, service_root)
             except ScheduleError as exc:
                 _json_response(self, exc.status, exc.payload)
                 return True
-            _json_response(self, 201, result)
+            _json_response(self, 200 if reconcile else 201, result)
             return True
 
         def _handle_schedule_delete(self, path: str) -> bool:
@@ -2736,7 +2727,7 @@ def build_server(
             if not self._require_operator():
                 return True
             try:
-                result = cancel_schedule(self._schedule_plane(), name)
+                result = schedule_plane.delete(name)
             except ScheduleError as exc:
                 _json_response(self, exc.status, exc.payload)
                 return True
@@ -2764,20 +2755,10 @@ def build_server(
                 return False
             if not self._require_operator():
                 return True
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                _json_response(self, 400, {"ok": False, "error": "invalid Content-Length"})
+            body = self._read_json_object(object_error="action must be close")
+            if body is None:
                 return True
-            if length <= 0 or length > MAX_BODY_BYTES:
-                _json_response(self, 400, {"ok": False, "error": "missing or oversized body"})
-                return True
-            try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                _json_response(self, 400, {"ok": False, "error": f"body is not valid JSON: {exc}"})
-                return True
-            if not isinstance(body, dict) or body.get("action") != "close":
+            if body.get("action") != "close":
                 _json_response(self, 400, {"ok": False, "error": "action must be close"})
                 return True
             try:
@@ -3158,21 +3139,8 @@ def build_server(
             if path in {"/contract", "/reproof", "/sessions", "/bundles"} or session_action:
                 if not self._require_operator():
                     return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                _json_response(self, 400, {"ok": False, "error": "invalid Content-Length"})
-                return
-            if length <= 0 or length > MAX_BODY_BYTES:
-                _json_response(self, 400, {"ok": False, "error": "missing or oversized body"})
-                return
-            try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                _json_response(self, 400, {"ok": False, "error": f"body is not valid JSON: {exc}"})
-                return
-            if not isinstance(body, dict):
-                _json_response(self, 400, {"ok": False, "error": "body must be a JSON object"})
+            body = self._read_json_object()
+            if body is None:
                 return
             keys = self.headers.get_all("Idempotency-Key", [])
             if keys:
