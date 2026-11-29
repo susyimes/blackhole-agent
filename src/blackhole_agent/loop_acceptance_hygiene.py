@@ -188,18 +188,11 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) ->
         name = path.stem
         previous = baseline.get(name)
         anchor = previous.get("commit") if isinstance(previous, dict) else None
-        if record["exit_code"] == 0 and record["passed"] is True:
+        verdict = record["status"]
+        if verdict == "met":
             green_now[name] = {"last_green_at": utc_now_iso(), "observed": record["observed"],
                                "commit": head if stable and clean and start_clean else anchor}
             continue
-        if record.get("timed_out"):
-            verdict = "timed_out"
-        elif record.get("exit_code") not in (0, None):
-            verdict = "crashed"
-        elif record.get("passed") is False:
-            verdict = "unmet"
-        else:
-            verdict = "invalid"
         regression = {"name": name, "verdict": verdict, "exit_code": record["exit_code"],
                       "previously_green": name in baseline, "error": record["error"]}
         if verdict == "unmet" and anchor and stable:

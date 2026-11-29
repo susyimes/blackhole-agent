@@ -12,13 +12,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
 
-from blackhole_agent.behavior_acceptance import execute_outcome_probe, probe_verdict
+from blackhole_agent.behavior_acceptance import observe_outcome_probe
 
 DEFAULT_PROBE_TIMEOUT = 300
 
@@ -32,41 +32,21 @@ def iter_acceptance_probes(repo_root: Path) -> list[Path]:
 def run_probe(probe: Path, *, timeout: float = DEFAULT_PROBE_TIMEOUT, env: dict[str, str] | None = None) -> dict[str, Any]:
     """Run one probe in a fresh subprocess and adjudicate its verdict."""
 
-    record: dict[str, Any] = {
-        "path": str(probe),
-        "exit_code": None,
-        "timed_out": False,
-        "passed": None,
-        "observed": None,
-        "error": "",
-    }
     started = time.monotonic()
     script = probe.absolute()
     repo = script.parent.parent.parent if script.parent.name == "acceptance" else None
-    try:
-        completed = execute_outcome_probe(
-            repo / "src" if repo else None, script,
-            cwd=repo or Path.cwd(), env=env, timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        record["timed_out"] = True
-        record["error"] = f"probe exceeded {timeout}s"
-        return record
-    except OSError as error:
-        record["error"] = f"{type(error).__name__}: {error}"
-        return record
-    finally:
-        record["duration_seconds"] = round(time.monotonic() - started, 3)
-    record["exit_code"] = completed["exit_code"]
-    verdict = probe_verdict(completed["stdout"])
-    if verdict is None:
-        record["error"] = "probe did not print a JSON verdict with boolean passed and nonempty observed"
-        record["stderr_tail"] = completed["stderr"][-400:]
-        return record
-    record["passed"] = verdict["passed"]
-    record["observed"] = verdict["observed"]
-    if completed["exit_code"] != 0:
-        record["error"] = f"probe exited {completed['exit_code']}; the contract requires exit 0 for met and unmet outcomes"
+    receipt = observe_outcome_probe(
+        repo / "src" if repo else None, script, cwd=repo or Path.cwd(), env=env, timeout=timeout,
+    )
+    verdict = receipt.get("outcome", {})
+    record = {
+        "path": str(probe), "status": receipt["status"], "exit_code": receipt["exit_code"],
+        "timed_out": receipt["status"] == "timed_out",
+        "passed": verdict.get("passed"), "observed": verdict.get("observed"), "error": receipt.get("error", ""),
+        "duration_seconds": round(time.monotonic() - started, 3),
+    }
+    if record["error"]:
+        record.update(stdout_tail=receipt["stdout_tail"], stderr_tail=receipt["stderr_tail"])
     return record
 
 
@@ -86,20 +66,14 @@ def sweep_acceptance_probes(
     for probe in probes:
         with tempfile.TemporaryDirectory(prefix="blackhole-acceptance-sweep-") as overlay:
             records.append(run_probe(probe, timeout=timeout, env={**os.environ, "BLACKHOLE_DURABLE_ROOT": overlay}))
-    report: dict[str, Any] = {
+    counts = Counter(record["status"] for record in records)
+    return {
         "total": len(records),
-        "executed": sum(1 for record in records if record["exit_code"] is not None),
-        "met": sum(1 for record in records if record["passed"] is True),
-        "unmet": sum(1 for record in records if record["passed"] is False),
-        "crashed": sum(1 for record in records if record["exit_code"] not in (0, None)),
-        "timed_out": sum(1 for record in records if record["timed_out"]),
-        "invalid": sum(1 for record in records if record["passed"] is None and not record["timed_out"]),
+        "executed": sum(record["exit_code"] is not None for record in records),
+        "ok": bool(records) and counts["met"] + counts["unmet"] == len(records),
+        **{status: counts[status] for status in ("met", "unmet", "crashed", "timed_out", "invalid")},
         "probes": records,
     }
-    report["ok"] = bool(records) and all(
-        record["exit_code"] == 0 and record["passed"] is not None for record in records
-    )
-    return report
 
 
 def main(argv: Sequence[str] | None = None) -> int:

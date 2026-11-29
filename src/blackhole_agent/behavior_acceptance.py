@@ -15,8 +15,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
+from blackhole_agent.process_capture import run_captured_process
 from blackhole_agent.revision_checkout import RevisionCheckout
 
 _PROBE_BOOTSTRAP = """\
@@ -41,6 +42,11 @@ def outcome_probe_command(implementation: Path, script: Path) -> list[str]:
     return [sys.executable, "-I", "-B", "-X", "utf8", "-c", _PROBE_BOOTSTRAP, str(implementation), str(script)]
 
 
+def _read_probe_output(stream: BinaryIO) -> str:
+    text = stream.read().decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def execute_outcome_probe(
     implementation: Path | None,
     script: Path,
@@ -49,17 +55,12 @@ def execute_outcome_probe(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Capture a probe's UTF-8 output. Standalone scripts can omit a source tree."""
+    """Capture the foreground exit and release its process tree before returning."""
     command = [sys.executable, str(script)] if implementation is None else outcome_probe_command(implementation, script)
-    completed = subprocess.run(
-        command,
-        cwd=cwd or Path(script).parent,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(command, timeout)
+    completed = run_captured_process(
+        command, cwd=cwd or Path(script).parent, env=env, timeout=timeout, read_output=_read_probe_output,
     )
     return {"exit_code": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
 
@@ -72,6 +73,33 @@ def probe_verdict(stdout: str) -> dict[str, Any] | None:
     if isinstance(payload, dict) and type(payload.get("passed")) is bool and payload.get("observed"):
         return payload
     return None
+
+
+def observe_outcome_probe(
+    implementation: Path | None, script: Path, *, timeout: float,
+    cwd: Path | None = None, env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Admit a verdict only from a completed, successful probe. Keep diagnostics on every exit."""
+    try:
+        run = execute_outcome_probe(implementation, script, cwd=cwd, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "status": "timed_out", "exit_code": None, "timed_out": True, "error": f"probe exceeded {timeout}s",
+            "stdout_tail": (exc.stdout or "")[-4000:], "stderr_tail": (exc.stderr or "")[-4000:],
+        }
+    except (OSError, RuntimeError) as exc:
+        return {"status": "invalid", "exit_code": None, "error": f"{type(exc).__name__}: {exc}",
+                "stdout_tail": "", "stderr_tail": ""}
+    evidence = {
+        "exit_code": run["exit_code"], "stdout_tail": run["stdout"][-4000:], "stderr_tail": run["stderr"][-4000:],
+    }
+    if run["exit_code"]:
+        evidence.update(status="crashed", error=f"probe crashed with exit {run['exit_code']}")
+    elif (outcome := probe_verdict(run["stdout"])) is None:
+        evidence.update(status="invalid", error="probe needs boolean passed and nonempty observed")
+    else:
+        evidence.update(status="met" if outcome["passed"] else "unmet", outcome=outcome)
+    return evidence
 
 
 def _relative_input(name: str) -> str:
@@ -178,27 +206,14 @@ def replay_behavior_acceptance(
                 run_dir.mkdir()
                 script = run_dir / "outcome_probe.py"
                 script.write_bytes(source)
-                completed = execute_outcome_probe(
+                result[label] = observe_outcome_probe(
                     scratch / label / "src", script, timeout=timeout,
                     env={**os.environ, "BLACKHOLE_DURABLE_ROOT": str(run_dir / "durable")},
                 )
-                evidence: dict[str, Any] = {
-                    "exit_code": completed["exit_code"],
-                    "stdout_tail": completed["stdout"][-4000:],
-                    "stderr_tail": completed["stderr"][-4000:],
-                }
-                result[label] = evidence
-                if completed["exit_code"]:
-                    raise ValueError(f"{label} probe crashed; this is not behavioral acceptance evidence")
-                payload = probe_verdict(completed["stdout"])
-                if payload is None:
-                    raise ValueError(f"{label} probe needs boolean passed and nonempty observed")
-                evidence["outcome"] = payload
-            result["ok"] = (
-                result["baseline"]["outcome"]["passed"] is False and result["candidate"]["outcome"]["passed"] is True
-            )
+            result["ok"] = (result["baseline"]["status"], result["candidate"]["status"]) == ("unmet", "met")
             if not result["ok"]:
-                result["error"] = "the same probe must show baseline passed=false and candidate passed=true"
+                errors = [f"{label} {result[label]['error']}" for label in labels if "error" in result[label]]
+                result["error"] = " | ".join(errors) or "the same probe must show baseline passed=false and candidate passed=true"
     except subprocess.CalledProcessError as exc:
         result["error"] = (exc.stderr or b"").decode("utf-8", "replace").strip()[-2000:] or str(exc)
     except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
