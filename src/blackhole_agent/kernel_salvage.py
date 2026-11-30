@@ -753,8 +753,7 @@ def execute_kernel_turn_with_salvage(
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Run the kernel; on death, salvage a decision instead of raising.
 
-    Half-open peer CLI kernels are pinged before the requested kernel runs so
-    cooldown recovery cannot stall behind a healthy mission kernel.
+    Half-open providers normally recover through an admitted serving turn.
     A replacement kernel starts with the full task and a fresh view of the
     worktree. String-only callers can supply a fixed full task instead.
     Each dispatch writes to its own directory under the turn. Its result path
@@ -800,7 +799,7 @@ def execute_kernel_turn_with_salvage(
     )
     requested = return_kernel if try_return else original
     peer_probe_report: dict[str, Any]
-    if probe_peers:
+    if probe_peers and peer_probe is not None:
         try:
             peer_probe_report = probe_half_open_peer_kernels(
                 store,
@@ -812,14 +811,8 @@ def execute_kernel_turn_with_salvage(
             )
         except Exception as error:  # noqa: BLE001 - peer ping must not stall the mission
             peer_probe_report = {
-                "ok": False,
-                "skipped": False,
-                "error": type(error).__name__,
-                "requested": requested,
-                "probed": [],
-                "recovered": [],
-                "retripped": [],
-                "left_half_open": [],
+                **disabled_peer_probe_report(requested),
+                "ok": False, "skipped": False, "reason": "probe_failed", "error": type(error).__name__,
             }
     else:
         peer_probe_report = disabled_peer_probe_report(requested)

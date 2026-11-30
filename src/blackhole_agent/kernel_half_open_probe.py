@@ -1,14 +1,8 @@
-"""Probe eligible peers after cooldown while the requested provider serves the turn.
-
-Each bounded CLI ping can close its breaker, start another cooldown, or leave
-the peer available for a later probe. Reports reflect the committed outcome.
-"""
+"""Apply explicit serving probes to eligible peers and report committed outcomes."""
 
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
 import tempfile
 from datetime import timedelta
 from pathlib import Path
@@ -44,7 +38,6 @@ from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 SCHEMA_VERSION = 1
 HALF_OPEN_PROBE_ID = "capability.kernel-half-open-probe"
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_PROBE_TIMEOUT_SECONDS = 15.0
 
 HALF_OPEN_PROBE_DONE_WHEN = (
     f"capability_exists:{HALF_OPEN_PROBE_ID};"
@@ -81,10 +74,8 @@ def ensure_kernel_half_open_probe_capability(*, repo_path: Path | None = None) -
         id=HALF_OPEN_PROBE_ID,
         name="Half-open peer kernel ping",
         description=(
-            "Peer CLI kernels recorded as half_open after cooldown are pinged on "
-            "a bounded check while a healthy requested kernel still serves the "
-            "mission, recovering them to closed or re-tripping quota/auth "
-            "without hijacking the mission kernel."
+            "An explicitly supplied serving probe can recover half-open peers or renew "
+            "their cooldown while the requested kernel serves the mission."
         ),
         kind="python",
         entry="blackhole_agent.kernel_half_open_probe:builtin_kernel_half_open_probe_proof",
@@ -97,6 +88,7 @@ def ensure_kernel_half_open_probe_capability(*, repo_path: Path | None = None) -
         ),
         behavior_paths=(
             "src/blackhole_agent/kernel_half_open_probe.py",
+            "src/blackhole_agent/kernel_health.py",
             "src/blackhole_agent/kernel_salvage.py",
             "src/blackhole_agent/local_capability_kernel.py",
             "src/blackhole_agent/kernel_leftover.py",
@@ -104,11 +96,8 @@ def ensure_kernel_half_open_probe_capability(*, repo_path: Path | None = None) -
             "capabilities/ledger.json",
         ),
         capability_delta=(
-            "A peer CLI kernel recorded as half_open is no longer ignored while "
-            "a healthy requested kernel serves: Unbound pings half_open peers on "
-            "a bounded check, recovers them to closed or re-trips quota/auth, "
-            "and leaves unrecoverable peers half_open without hijacking the "
-            "mission kernel."
+            "An explicit serving probe can close a half-open peer circuit or renew its cooldown. "
+            "Normal missions use exclusive serving trials after cooldown."
         ),
         tags=("unbound", "kernel", "resilience", "circuit-breaker", "probe", "peer"),
         last_proved_at=utc_now_iso(),
@@ -137,47 +126,6 @@ def half_open_peer_names(
         and breaker_status(health.kernels.get(name), now=now) == "half_open"
         and not health.kernels[name].auth_trial_required
     )
-
-
-def default_peer_kernel_probe(name: str) -> dict[str, Any]:
-    """Bounded CLI ping used when a caller does not inject a probe."""
-
-    if name == "cursor":
-        from blackhole_agent.kernels.cursor_cli import cursor_invocation_prefix, resolve_cursor_binary
-
-        binary = resolve_cursor_binary()
-        prefix = cursor_invocation_prefix(binary) if binary else []
-    else:
-        binary = shutil.which(name)
-        prefix = [binary] if binary else []
-    if not binary:
-        return {"ok": False, "class_id": "missing", "evidence": f"{name} not installed"}
-    try:
-        proc = subprocess.run(
-            [*prefix, "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=DEFAULT_PROBE_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired as error:
-        return {"ok": False, "class_id": "timeout", "evidence": str(error)[:400]}
-    except OSError as error:
-        return {"ok": False, "class_id": "cli_error", "evidence": str(error)[:400]}
-    from blackhole_agent.kernel_salvage import classify_kernel_failure
-
-    failure = classify_kernel_failure(
-        returncode=int(proc.returncode or 0),
-        stdout_tail=proc.stdout or "",
-        stderr_tail=proc.stderr or "",
-    )
-    if failure.class_id in TRIP_CLASSES:
-        return {"ok": False, "class_id": failure.class_id, "evidence": failure.evidence}
-    if int(proc.returncode or 0) == 0:
-        evidence = (proc.stdout or proc.stderr or f"{name} --version")[:400]
-        return {"ok": True, "class_id": "", "evidence": evidence}
-    return {"ok": False, "class_id": failure.class_id, "evidence": failure.evidence}
 
 
 def apply_peer_probe_outcome(
@@ -215,10 +163,10 @@ def probe_half_open_peer_kernels(
     now: Any = None,
     persist: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Ping half_open peers without changing the requested mission kernel."""
-
+    """Probe peers only when the caller supplies a check that reaches the provider."""
+    if probe is None:
+        return disabled_peer_probe_report(requested)
     refresh_kernel_breakers(health, now=now)
-    ping = probe or default_peer_kernel_probe
     peers = half_open_peer_names(
         health,
         requested=requested,
@@ -228,7 +176,7 @@ def probe_half_open_peer_kernels(
     rows: list[dict[str, Any]] = []
     for name in peers:
         try:
-            outcome = dict(ping(name) or {})
+            outcome = dict(probe(name) or {})
         except Exception as error:  # noqa: BLE001 - a peer ping must not stall the mission
             outcome = {
                 "ok": False,
@@ -541,10 +489,6 @@ def builtin_kernel_half_open_probe_proof() -> dict[str, Any]:
             now=probe_at,
         )
         checks["closed_peers_are_not_pinged"] = empty["probed"] == [] and empty["candidates"] == []
-        missing = default_peer_kernel_probe("not-a-real-kernel-bin")
-        checks["missing_binary_does_not_trip"] = (
-            missing.get("ok") is False and missing.get("class_id") == "missing"
-        )
 
     with tempfile.TemporaryDirectory(prefix="kernel-half-open-probe-bind-") as tmp:
         root = Path(tmp)

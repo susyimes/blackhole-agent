@@ -380,7 +380,7 @@ def kernel_login_retry(repo: Path, kernel: str, *, trip: int | None = None) -> d
 def kernel_dispatch_admission(
     repo: Path | None, health: KernelHealth, *, now: datetime | None = None,
 ) -> Iterator[Callable[[str, str | None], bool]]:
-    """Admit against committed health and hold any login trial through its decision."""
+    """Admit against committed health and hold any provider trial through its decision."""
     path = health_path(repo) if repo is not None else None
     owner, trial = "", None
     try:
@@ -394,10 +394,9 @@ def kernel_dispatch_admission(
             health._adopt(load_health_file(path))
             if not kernel_is_available(health, kernel, model=model, now=now):
                 return False
-            breaker = health.kernels.get(kernel)
-            if owner == kernel or not (breaker and breaker.auth_trial_required
-                                       and breaker_status(breaker, now=now) == "half_open"):
+            if owner == kernel or breaker_status(health.kernels.get(kernel), now=now) != "half_open":
                 return True
+            # Preserve the preexisting lease path for providers already in a login trial.
             trial = try_file_guard(path.with_name(f"{kernel}-auth-trial"))
             if trial is None:
                 return False

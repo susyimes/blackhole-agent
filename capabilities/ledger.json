@@ -31146,13 +31146,14 @@
     "capability.kernel-half-open-probe": {
       "behavior_paths": [
         "src/blackhole_agent/kernel_half_open_probe.py",
+        "src/blackhole_agent/kernel_health.py",
         "src/blackhole_agent/kernel_salvage.py",
         "src/blackhole_agent/local_capability_kernel.py",
         "src/blackhole_agent/kernel_leftover.py",
         "src/blackhole_agent/kernel_genesis_diversify.py",
         "capabilities/ledger.json"
       ],
-      "capability_delta": "A peer CLI kernel recorded as half_open is no longer ignored while a healthy requested kernel serves: Unbound pings half_open peers on a bounded check, recovers them to closed or re-trips quota/auth, and leaves unrecoverable peers half_open without hijacking the mission kernel.",
+      "capability_delta": "An explicit serving probe can close a half-open peer circuit or renew its cooldown. Normal missions use exclusive serving trials after cooldown.",
       "created_at": "2026-08-31T04:27:18.021317Z",
       "dependencies": [
         "repo.import-health",
@@ -31160,7 +31161,7 @@
         "unbound.milestone-gate",
         "capability.kernel-half-open-persist"
       ],
-      "description": "Peer CLI kernels recorded as half_open after cooldown are pinged on a bounded check while a healthy requested kernel still serves the mission, recovering them to closed or re-tripping quota/auth without hijacking the mission kernel.",
+      "description": "An explicitly supplied serving probe can recover half-open peers or renew their cooldown while the requested kernel serves the mission.",
       "entry": "blackhole_agent.kernel_half_open_probe:builtin_kernel_half_open_probe_proof",
       "id": "capability.kernel-half-open-probe",
       "kind": "python",

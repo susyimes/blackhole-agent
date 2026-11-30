@@ -102,11 +102,12 @@ The adapter uses print-mode stream JSON, UTF-8 stdin for the full prompt, and
 native `--resume` sessions. Windows uses the official launcher's bundled Node
 directly to avoid shell quoting/length limits. Only a successful terminal result
 can become a decision. Run/preflight artifacts record failures and partial session
-IDs for recovery. Discovery, invocation, failover and peer probes all know Cursor;
-cross-provider failover clears the old model/session.
+IDs for recovery. Cross-provider failover clears the old model and session.
 
 Login uses the existing CLI session or `CURSOR_API_KEY`; BA does not rewrite
-credentials. Version probes are not auth checks. Mission prompts retain the
+credentials. After any provider-wide cooldown, one mission turn holds the
+recovery trial while overlapping turns use an available fallback. A successful
+version banner cannot establish recovery. Mission prompts retain the
 single-agent/no-delegation rule; Cursor has no documented `--no-subagents` flag.
 
 After restoring the controller's login, inspect the current trip and request an
