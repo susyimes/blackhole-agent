@@ -208,8 +208,8 @@ module turns the ledger into a service:
   file is deleted with the scratch directory and never echoed. Child-created
   files at or under the cap are harvested before TEMP is deleted.
   ``POST /invoke`` returns ``invocation_id`` and ``artifacts``; ``GET
-  /artifacts/{id}`` lists them. File GETs support a single byte range and
-  a strong ETag for resuming with ``If-Range``. ``GET
+  /artifacts/{id}`` lists them. File GETs support byte ranges and a strong
+  ETag for resuming with ``If-Range``. ``GET
   /health`` reports ``max_scratch_bytes`` and ``invocation_artifacts``. A
   small scratch write still succeeds. Kernel and git subprocesses omit the cap.
 - The same per-invocation artifact directory is a host-visible effect

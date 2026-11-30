@@ -11,7 +11,7 @@ import stat
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable, Iterator, NamedTuple, Sequence
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, NamedTuple, Sequence
 from urllib.parse import quote
 
 from blackhole_agent.http_preconditions import evaluate_http_preconditions
@@ -142,11 +142,36 @@ def _verified_slice(source: BinaryIO, checksums: list[bytes], size: int, start: 
         offset += len(block)
 
 
+def _multipart_response(
+    ranges: Sequence[Sequence[int]], size: int, content_type: str, headers: dict[str, str],
+    read: Callable[[int, int], Iterator[bytes]],
+) -> ArtifactResponse | None:
+    boundary = uuid.uuid4().hex
+    closing = f"--{boundary}--\r\n".encode("ascii")
+    parts = [
+        (start, last + 1, f"--{boundary}\r\nContent-Type: {content_type}\r\n"
+                         f"Content-Range: bytes {start}-{last}/{size}\r\n\r\n".encode("ascii"))
+        for start, last in ranges
+    ]
+    length = len(closing) + sum(len(prefix) + stop - start + 2 for start, stop, prefix in parts)
+    if length >= size:
+        return None
+
+    def chunks() -> Iterator[bytes]:
+        for start, stop, prefix in parts:
+            yield prefix
+            yield from read(start, stop)
+            yield b"\r\n"
+        yield closing
+
+    return ArtifactResponse(206, f"multipart/byteranges; boundary={boundary}", length, headers, chunks())
+
+
 @contextmanager
 def open_artifact_response(
     root: Path, invocation_id: str, name: str = "", fields: Sequence[tuple[str, str]] = (),
 ) -> Iterator[ArtifactResponse]:
-    """Open a listing or a single-range GET. The caller consumes chunks inside the context."""
+    """Open a listing or file GET. The caller consumes chunks inside the context."""
     if not str(name or "").strip():
         payload = list_invocation_artifacts(root, invocation_id)
         body = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
@@ -176,14 +201,18 @@ def open_artifact_response(
         if status in (304, 412, 416):
             yield ArtifactResponse(status, content_type, None if status == 304 else 0, headers, ())
             return
-        start, stop = 0, size
-        if status == 206 and len(decision["ranges"]) == 1:
-            start, last = decision["ranges"][0]
-            stop = last + 1
+
+        def read(start: int, stop: int) -> Iterator[bytes]:
+            return _verified_slice(source, checksums, size, start, stop)
+
+        ranges = decision["ranges"]
+        if len(ranges) == 1:
+            start, last = ranges[0]
+            yield ArtifactResponse(206, content_type, last - start + 1, headers, read(start, last + 1))
+        elif ranges and (multipart := _multipart_response(ranges, size, content_type, headers, read)):
+            yield multipart
         else:
-            status = 200  # Multipart selections and partial selections of an empty file fall back to a full GET.
-        yield ArtifactResponse(status, content_type, stop - start, headers,
-                               _verified_slice(source, checksums, size, start, stop))
+            yield ArtifactResponse(200, content_type, size, headers, read(0, size))
 
 
 def serve_invocation_artifact(root: Path, invocation_id: str, name: str = "") -> tuple[int, str, bytes, dict[str, str]]:
