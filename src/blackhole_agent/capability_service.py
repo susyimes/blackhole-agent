@@ -1853,16 +1853,16 @@ def _write_cancelled(handler: BaseHTTPRequestHandler) -> None:
         return
 
 
-def _drain_request_body(handler: BaseHTTPRequestHandler, *, limit: int = MAX_BODY_BYTES) -> None:
-    """Consume a POST body so a fail-closed reply does not RST the client."""
+def _drain_request_body(handler: BaseHTTPRequestHandler) -> None:
+    """Drain ordinary uploads before rejecting. A staged client is waiting for our decision."""
 
+    if handler.command not in {"POST", "DELETE", "PUT", "PATCH"} or getattr(handler, "_staged_upload", False):
+        return
     try:
         length = int(handler.headers.get("Content-Length") or 0)
     except (TypeError, ValueError):
         return
-    if length <= 0:
-        return
-    remaining = min(length, limit)
+    remaining = min(length, MAX_BODY_BYTES)
     while remaining > 0:
         chunk = handler.rfile.read(min(remaining, 65536))
         if not chunk:
@@ -2016,6 +2016,8 @@ def _response_headers(
     cors = getattr(handler, "_oauth_cors", None)
     if callable(cors):
         extra.update(cors())
+    if getattr(handler, "_staged_upload", False):
+        extra.setdefault("Connection", "close")
     handler.send_response(status)
     if content_type is not None:
         handler.send_header("Content-Type", content_type)
@@ -2171,6 +2173,7 @@ def build_server(
         server_version = "blackhole-capability-service/1"
         disable_nagle_algorithm = True
         wbufsize = 0
+        _staged_upload = False
 
         def setup(self) -> None:
             self.timeout = current_http_request_timeout()
@@ -2257,8 +2260,7 @@ def build_server(
             if verdict is None:
                 return True
             status, payload = verdict
-            if self.command in {"POST", "DELETE", "PUT", "PATCH"}:
-                _drain_request_body(self)
+            _drain_request_body(self)
             _json_response(self, status, payload)
             return False
 
@@ -2277,8 +2279,7 @@ def build_server(
                 else WWW_AUTHENTICATE
             )
             if offered is None:
-                if self.command in {"POST", "DELETE", "PUT", "PATCH"}:
-                    _drain_request_body(self)
+                _drain_request_body(self)
                 _json_response(
                     self,
                     401,
@@ -2290,8 +2291,7 @@ def build_server(
             if principal is None:
                 principal = issuer.authenticate(offered)
             if principal is None:
-                if self.command in {"POST", "DELETE", "PUT", "PATCH"}:
-                    _drain_request_body(self)
+                _drain_request_body(self)
                 _json_response(self, 403, {"ok": False, "error": "authorization_rejected"})
                 return False
             bind_principal(principal)
@@ -2307,8 +2307,7 @@ def build_server(
             principal = getattr(self, "principal", UNRESTRICTED)
             if principal.unrestricted:
                 return True
-            if self.command in {"POST", "DELETE", "PUT", "PATCH"}:
-                _drain_request_body(self)
+            _drain_request_body(self)
             _json_response(self, 403, {"ok": False, "error": ADMIN_REQUIRED})
             return False
 
@@ -2334,17 +2333,37 @@ def build_server(
             _json_response(self, 200, result)
             return True
 
-        def _read_json_object(self, *, object_error: str = "body must be a JSON object") -> dict[str, Any] | None:
+        def _read_post_body(self, *, allow_empty: bool = False) -> bytes | None:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self._staged_upload and (len(lengths) != 1 or "Transfer-Encoding" in self.headers):
+                _json_response(self, 400, {"ok": False, "error": "unsupported body framing"})
+                return None
+            length_text = lengths[0].strip() if lengths else ""
             try:
-                length = int(self.headers.get("Content-Length") or 0)
+                if self._staged_upload and not (length_text.isascii() and length_text.isdecimal()):
+                    raise ValueError
+                length = int(length_text or 0)
             except ValueError:
                 _json_response(self, 400, {"ok": False, "error": "invalid Content-Length"})
                 return None
-            if length <= 0 or length > MAX_BODY_BYTES:
+            if not (0 if allow_empty else 1) <= length <= MAX_BODY_BYTES:
                 _json_response(self, 400, {"ok": False, "error": "missing or oversized body"})
                 return None
+            if self._staged_upload and length:
+                self.send_response_only(100)
+                self.end_headers()
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                _json_response(self, 400, {"ok": False, "error": "incomplete body"})
+                return None
+            return raw
+
+        def _read_json_object(self, *, object_error: str = "body must be a JSON object") -> dict[str, Any] | None:
+            raw = self._read_post_body()
+            if raw is None:
+                return None
             try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                body = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 _json_response(self, 400, {"ok": False, "error": f"body is not valid JSON: {exc}"})
                 return None
@@ -2452,15 +2471,9 @@ def build_server(
             name = parse_hooks_path(path)
             if name is None:
                 return False
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                _json_response(self, 400, {"ok": False, "error": "invalid Content-Length"})
+            raw = self._read_post_body(allow_empty=True)
+            if raw is None:
                 return True
-            if length < 0 or length > MAX_BODY_BYTES:
-                _json_response(self, 400, {"ok": False, "error": "missing or oversized body"})
-                return True
-            raw = self.rfile.read(length) if length else b""
             try:
                 result = accept_webhook_post(
                     self._webhook_plane(),
@@ -2509,15 +2522,9 @@ def build_server(
                 return False
             issuer = self._oauth_issuer()
             origin = self._request_origin()
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                _json_response(self, 400, {"ok": False, "error": "invalid Content-Length"})
+            raw = self._read_post_body(allow_empty=True)
+            if raw is None:
                 return True
-            if length < 0 or length > MAX_BODY_BYTES:
-                _json_response(self, 400, {"ok": False, "error": "missing or oversized body"})
-                return True
-            raw = self.rfile.read(length) if length > 0 else b""
             if path == REGISTER_PATH:
                 try:
                     body = json.loads(raw.decode("utf-8") or "{}")
@@ -2768,7 +2775,15 @@ def build_server(
             _json_response(self, 200, result)
 
         def do_POST(self) -> None:  # noqa: N802
+            expectations = self.headers.get_all("Expect", [])
+            if self.request_version == "HTTP/1.1" and expectations:
+                # Opt into HTTP/1.1 for this upload while retaining a one-request connection.
+                self._staged_upload = self.close_connection = True
+                self.protocol_version = "HTTP/1.1"
             if not self._guard_request_identity():
+                return
+            if self._staged_upload and [value.strip().lower() for value in expectations] != ["100-continue"]:
+                _json_response(self, 417, {"ok": False, "error": "unsupported expectation"})
                 return
             path = self.path.split("?", 1)[0]
             if self._handle_webhook_post(path):
@@ -2933,15 +2948,9 @@ def build_server(
                     stop_watch()
 
         def _handle_mcp_post(self) -> None:
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                _json_response(self, 400, {"ok": False, "error": "invalid Content-Length"})
+            raw = self._read_post_body()
+            if raw is None:
                 return
-            if length <= 0 or length > MAX_BODY_BYTES:
-                _json_response(self, 400, {"ok": False, "error": "missing or oversized body"})
-                return
-            raw = self.rfile.read(length)
             try:
                 message = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):

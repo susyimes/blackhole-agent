@@ -1,28 +1,8 @@
-"""Acceptance probe: the live plane caps HTTP occupancy and drops slowloris.
+# replay-input: tests/acceptance/test_loopback_host_origin.py
+"""Run the CLI with a two-connection cap and a two-second request timeout.
 
-Untrusted-tool admission already caps in-flight process trees, but the
-listen socket still accepted connections with no request timeout and no
-HTTP connection cap. A client that opens sockets and never finishes
-headers occupies worker threads and RAM without starting a tool.
-
-This probe starts the invocation plane as a separate OS process with
-BLACKHOLE_HTTP_REQUEST_TIMEOUT=2 and BLACKHOLE_MAX_HTTP_CONNECTIONS=2
-and requires:
-
-1. GET /health reports http_connection_limits true,
-   http_request_timeout_seconds 2, and max_http_connections 2.
-2. A TCP client that sends an incomplete POST /invoke is closed after
-   the timeout without returning reversed output.
-3. With two incomplete connections occupying the cap, a third connection
-   is refused HTTP 503 with violation connection_limited and never starts
-   a tool.
-4. After those sockets close, POST /invoke of the text-reverser still
-   returns the declared reverse output.
-
-On the pre-mission plane health omits the occupancy fields, the incomplete
-POST stays open past the timeout, and a third connection is accepted, so
-the probe reports passed=false. Both outcomes exit 0 with JSON ``passed``
-and nonempty ``observed``.
+Verify /health, closure of incomplete POSTs, a 503 on the third connection,
+and successful tool invocation once the connections clear.
 """
 
 from __future__ import annotations
@@ -36,6 +16,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from runpy import run_path
 from urllib import request as urlrequest
 from urllib.error import HTTPError
 
@@ -43,72 +24,6 @@ PROBE_TEXT = "http-occupancy-9ce592dc"
 EXPECTED = PROBE_TEXT[::-1]
 TIMEOUT_SECONDS = 2
 MAX_CONNECTIONS = 2
-
-_FAST_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
-
-
-def _ledger_entry(capability_id: str, name: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": name,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
-
-
-def _write_tool(root: Path, slug: str, source: str, requires: list[str], provides: list[str]) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / slug
-    tool_dir.mkdir(parents=True)
-    (tool_dir / "tool.py").write_text(source, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": slug,
-                "name": f"probe {slug}",
-                "command": ["python", "tool.py"],
-                "requires": requires,
-                "provides": provides,
-                "cases": [
-                    {
-                        "input": {key: "x" for key in requires},
-                        "expect": {provides[0]: "x"},
-                    }
-                    for _ in ("a", "b")
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def _build_fixture_root(base: Path) -> Path:
-    root = base / "repo"
-    _write_tool(root, "text-reverser", _FAST_TOOL, ["raw_text"], ["reversed_text"])
-    capabilities = {
-        "capability.absorbed-text-reverser": _ledger_entry(
-            "capability.absorbed-text-reverser", "probe text reverser"
-        ),
-    }
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps({"schema_version": 1, "updated_at": "", "capabilities": capabilities}),
-        encoding="utf-8",
-    )
-    return root
-
 
 def _read_ready_line(process: subprocess.Popen, sink: dict) -> None:
     try:
@@ -185,7 +100,8 @@ def main() -> dict[str, object]:
     src_root = Path(service.__file__).resolve().parents[1]
     scratch = tempfile.TemporaryDirectory(prefix="http-occupancy-probe-", ignore_cleanup_errors=True)
     try:
-        root = _build_fixture_root(Path(scratch.name))
+        fixture = run_path(str(src_root.parent / "tests" / "acceptance" / "test_loopback_host_origin.py"))
+        root = fixture["_build_fixture_root"](Path(scratch.name))
         env = dict(os.environ)
         env["PYTHONPATH"] = str(src_root)
         env["PYTHONIOENCODING"] = "utf-8"
