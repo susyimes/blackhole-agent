@@ -10,10 +10,13 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 from contextlib import contextmanager
 from difflib import SequenceMatcher
+from functools import partial
+from itertools import chain
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 from blackhole_agent.process_capture import run_captured_process
 from blackhole_agent.validation_env import sync_locked_environment
@@ -51,14 +54,9 @@ def _failed_tests(checks: list[dict]) -> list[tuple[str, str]]:
     return list(summaries)
 
 
-def _git(cwd: Path, env: dict[str, str], *args: str, timeout: float = 120) -> str:
-    result = run_captured_process(["git", "-c", "core.longpaths=true", *args], cwd=cwd, env=env, timeout=timeout)
-    result.check_returncode()
-    return result.stdout.strip()
-
-
 @contextmanager
-def _checkout(repo: Path, revision: str, timeout: float, *, candidate_tree: str | None = None):
+def _checkout(repo: Path, revision: str, timeout: float, *, candidate_tree: str | None = None,
+              deadline: float = float("inf")):
     if not isinstance(revision, str) or not _OBJECT_ID.fullmatch(revision):
         raise ValueError("missing full commit ID in promotion receipt")
     with tempfile.TemporaryDirectory(prefix="blackhole-promotion-") as directory:
@@ -66,22 +64,29 @@ def _checkout(repo: Path, revision: str, timeout: float, *, candidate_tree: str 
         tree = scratch / "checkout"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PYTHON"))
                and k not in {"VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST"}}
-        _git(repo, env, "clone", "--quiet", "--local", "--shared", "--no-checkout", "--no-tags", "--origin", "origin",
+        def git(cwd, *args, timeout=120):
+            result = run_captured_process(["git", "-c", "core.longpaths=true", *args], cwd=cwd, env=env,
+                                          timeout=min(timeout, deadline - time.monotonic()))
+            result.check_returncode()
+            return result.stdout.strip()
+
+        git(repo, "clone", "--quiet", "--local", "--shared", "--no-checkout", "--no-tags", "--origin", "origin",
              "--single-branch", "--", str(repo), str(tree))
-        _git(tree, env, "remote", "remove", "origin")
+        git(tree, "remote", "remove", "origin")
         checkout = revision
         if candidate_tree is not None:
-            if _git(tree, env, "cat-file", "-t", candidate_tree) != "tree":
+            if git(tree, "cat-file", "-t", candidate_tree) != "tree":
                 raise ValueError("missing candidate tree in validation receipt")
-            checkout = _git(tree, env, "-c", "user.name=Replay", "-c", "user.email=replay@example.invalid",
+            checkout = git(tree, "-c", "user.name=Replay", "-c", "user.email=replay@example.invalid",
                             "-c", "commit.gpgSign=false", "commit-tree", candidate_tree, "-p", revision,
                             "-m", "Temporary validation replay")
-        _git(tree, env, "-c", f"core.hooksPath={scratch / 'no-hooks'}",
+        git(tree, "-c", f"core.hooksPath={scratch / 'no-hooks'}",
              "-c", f"checkout.workers={min(4, os.cpu_count() or 1)}", "checkout", "--quiet", "--detach", checkout,
              timeout=_CHECKOUT_TIMEOUT)
         python = None
         if (tree / "uv.lock").is_file():
-            python = sync_locked_environment(tree, scratch, env, timeout, options=("--all-extras",),
+            python = sync_locked_environment(tree, scratch, env, min(timeout, deadline - time.monotonic()),
+                                             options=("--all-extras",),
                                              purpose=f"locked promotion {revision[:12]}")
         yield tree, env, python
 
@@ -113,10 +118,11 @@ def retain_rejected_pytest_snapshot(repo: Path, acceptance: dict, replays: list[
 
 
 def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
-             context: list[str] | None = None, candidate_tree: str | None = None) -> dict[str, Any]:
+             context: list[str] | None = None, candidate_tree: str | None = None,
+             deadline: float = float("inf")) -> dict[str, Any]:
     result = {"tree": candidate_tree, "cases": {}} if candidate_tree else {"commit": revision, "cases": {}}
     try:
-        with _checkout(repo, revision, timeout, candidate_tree=candidate_tree) as (tree, env, python):
+        with _checkout(repo, revision, timeout, candidate_tree=candidate_tree, deadline=deadline) as (tree, env, python):
             files = context if context is not None else list(dict.fromkeys(row.partition("::")[0] for row in rows))
             available = [name for name in files if (tree / name).is_file() and (tree / name).resolve().is_relative_to(tree)]
             if context is not None and available != files:
@@ -137,7 +143,8 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
             output = tree.parent / "results.json"
             worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
             process = run_captured_process([*command, str(worker), str(output)], input=json.dumps(request),
-                                           cwd=tree, env=env, timeout=timeout, read_output=_output_tail)
+                                           cwd=tree, env=env, timeout=min(timeout, deadline - time.monotonic()),
+                                           read_output=_output_tail)
             if output.is_file():
                 observed = json.loads(output.read_bytes())
                 if process.returncode in (0, 1, 5) or (process.returncode == 2 and observed.get("collection_errors")):
@@ -263,9 +270,9 @@ def _pytest_files(command: str) -> list[str]:
         args = shlex.split(command.replace("\\", "/"))
     except ValueError:
         return []
-    if not args or not re.fullmatch(r"(?:\./)?(?:\.venv/(?:Scripts|bin)/)?python(?:\.exe)?", args[0], re.I):
-        return []
-    if args[1:3] != ["-m", "pytest"]:
+    if args[1:3] != ["-m", "pytest"] or not re.fullmatch(
+        r"(?:\./)?(?:\.venv/(?:Scripts|bin)/)?python(?:\.exe)?", args[0], re.I,
+    ):
         return []
     files = args[3:]
     if files[:1] == ["-q"]:
@@ -281,8 +288,8 @@ def _unbound_context(record: dict) -> tuple[Any, str, list[str], list[dict]]:
         raise ValueError("expected a rejected Unbound milestone receipt")
     replays = gate["validation_replay"]
     snapshot = next((row for row in replays if row.get("command") == "controller:behavior-acceptance"), {})
-    revision, tree = snapshot.get("baseline_commit"), snapshot.get("candidate_tree")
-    if not revision or not isinstance(tree, str) or not _OBJECT_ID.fullmatch(tree):
+    revision, tree = (snapshot.get(key) for key in ("baseline_commit", "candidate_tree"))
+    if not all(isinstance(oid, str) and _OBJECT_ID.fullmatch(oid) for oid in (revision, tree)):
         raise ValueError("receipt has no recorded baseline commit and candidate tree")
     for row in replays:
         if files := _failed_pytest_files(row):
@@ -297,7 +304,49 @@ def _failed_pytest_files(row: dict) -> list[str]:
     return []
 
 
-def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict[str, Any]:
+def _isolate_modules(node: str, files: list[str], rows: list[tuple[str, str]], observe: Callable[..., dict]) -> dict:
+    """Reduce one reproduced failure, never treating an unavailable trial as a passing test."""
+    victim, separator, case_name = node.partition("::")
+    if not (separator and case_name and victim in files and len(set(files)) == len(files)):
+        return {"status": "inconclusive", "nodeid": node, "error": "expected a test node in a unique module selection"}
+    full = observe([node], context=files)
+    archived = {phase for phase, row in rows if row == node or row.startswith(node + " - ")}
+    stages = [phase for phase in ("setup", "call", "teardown")
+              if not archived or phase in archived or (phase != "call" and "fixture" in archived)]
+    phases = [_case_observation(full, node, phase) for phase in stages]
+    phases = [item for item in phases if item.get("nodeid") == node]
+    failure = next((item for item in phases if item.get("failure")), None)
+    result = {"status": "inconclusive", "nodeid": node}
+    if not failure:
+        if archived and phases and all(item["status"] == "passed" for item in phases):
+            result["status"] = "not_reproduced"
+        return {**result, **({"error": full["error"]} if "error" in full else {})}
+    phase, fingerprint = failure["phase"], failure["failure"]
+    tried = {}
+    result.update(phase=phase, failure=fingerprint, files=files)
+    while True:
+        witness = result["files"]
+        # Check the victim alone first, then restart after each successful removal.
+        removals = ([part for part in witness if part != file] for file in witness if file != victim)
+        for subset in chain(([victim],), removals):
+            if subset == witness:
+                continue
+            key = tuple(subset)
+            if key not in tried and len(tried) < 32:
+                run = observe([node], context=subset)
+                tried[key] = {"files": subset, **_case_observation(run, node, phase), "error": run.get("error")}
+            trial = tried.get(key, {})
+            if trial.get("nodeid") == node and trial.get("failure") == fingerprint:
+                result["files"] = subset
+                break
+            if trial.get("nodeid") != node or trial.get("status") != "passed":
+                return {**result, "trials": list(tried.values())}
+        else:
+            result["status"] = "module_local" if witness == [victim] else "cross_module"
+            return {**result, "trials": list(tried.values())}
+
+
+def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "") -> dict[str, Any]:
     """Compare observations in two private checkouts of the recorded snapshots."""
     repo = repo.resolve()
     try:
@@ -307,6 +356,8 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict
             target_id, candidate_tree, context, checks = _unbound_context(record)
             candidate_id = target_id
         else:
+            if isolate_node:
+                raise ValueError("module isolation requires a rejected Unbound pytest receipt")
             promotion = record["promotion_result"]
             checks = promotion["health_checks"]
             target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
@@ -325,10 +376,15 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict
             if phase in {"setup", "call", "teardown", "collection"} and file in (context or ()):
                 original.setdefault((phase, file if phase == "collection" else node), report)
         rows, candidate = list(original) or _failed_tests(checks), None
+        observe = partial(_observe, repo, candidate_id, timeout=timeout, candidate_tree=candidate_tree)
+        if isolate_node:
+            isolation = _isolate_modules(isolate_node, context, rows, partial(observe, deadline=time.monotonic() + timeout))
+            return {**identity, "candidate": {"tree": candidate_tree}, "cases": [], "module_isolation": isolation,
+                    "ok": isolation["status"] in {"cross_module", "module_local"}}
         if not rows and context is not None:
             # A quiet or truncated receipt may never have named the original failures.
             # Run the candidate shard once and use its structured phase reports as selectors.
-            candidate = _observe(repo, candidate_id, [], timeout, context=context, candidate_tree=candidate_tree)
+            candidate = observe([], context=context)
             rows = [(phase, node) for node, (_, phases) in candidate["cases"].items()
                     for phase, observation in phases.items() if observation["status"] == "failed"]
             if not rows:
@@ -338,8 +394,7 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict
             raise ValueError("no named pytest failures or supported Ruff check in the recorded summary")
         selections = list(dict.fromkeys(row for _, row in rows))
         target = _observe(repo, target_id, selections, timeout, context=context)
-        if candidate is None:
-            candidate = _observe(repo, candidate_id, selections, timeout, context=context, candidate_tree=candidate_tree)
+        candidate = candidate or observe(selections, context=context)
         cases = _compare_cases(rows, target, candidate)
         for case in cases:
             occurrence = original.get((case["phase"], case["reported"]))

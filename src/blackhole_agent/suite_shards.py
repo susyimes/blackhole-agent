@@ -392,6 +392,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repo", default=".", help="repository root containing tests/")
     parser.add_argument("--replay-promotion", type=Path, metavar="RECEIPT.json",
                         help="replay failed promotion checks or an Unbound pytest shard at the recorded snapshots")
+    parser.add_argument("--isolate-pytest-modules", metavar="NODEID", default="",
+                        help="reduce a reproduced Unbound test failure to its necessary pytest modules")
     parser.add_argument("--shards", type=int, default=DEFAULT_SHARD_COUNT, help="number of shards")
     parser.add_argument("--shard-timeout", type=int, default=DEFAULT_SHARD_TIMEOUT, help="per-shard timeout in seconds")
     parser.add_argument("--case-timeout", type=float, default=os.environ.get("BLACKHOLE_PYTEST_CASE_TIMEOUT"),
@@ -403,9 +405,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.replay_promotion is not None:
         from blackhole_agent.promotion_replay import replay_promotion
 
-        report = replay_promotion(Path(args.repo), args.replay_promotion, timeout=args.shard_timeout)
+        report = replay_promotion(Path(args.repo), args.replay_promotion, timeout=args.shard_timeout,
+                                  isolate_node=args.isolate_pytest_modules)
         print(json.dumps(report, sort_keys=True))
         return 0 if report["ok"] else 1
+    if args.isolate_pytest_modules:
+        parser.error("--isolate-pytest-modules requires --replay-promotion")
     if args.case_timeout is not None and (not math.isfinite(args.case_timeout) or args.case_timeout <= 0):
         parser.error("--case-timeout must be positive and finite")
     report = run_suite_shards(

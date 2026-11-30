@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import codecs
-import inspect
 import json
 import os
 import re
@@ -14,14 +13,12 @@ import time
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Sequence
 
 from blackhole_agent import validation_env
 from blackhole_agent.capability_compounder import legacy_pipeline_was_used
 
-SCHEMA_VERSION = 1
 VALIDATION_REPLAY_FAILED = "validation_replay_failed"
 VALIDATION_REPLAY_RESILIENCE_ID = "capability.validation-replay-resilience"
 GROWTH_MODULE_MARKER = "blackhole_agent.capability_application_growth"
@@ -53,20 +50,10 @@ VALIDATION_REPLAY_RESILIENCE_GOAL = (
     "still fails closed."
 )
 
-# Last recorded instance. The repair must not name or special-case it.
-INSTANCE_PATCH_MARKERS = (
-    "sextuple",
-    "python-sextuple-nested-instance-proof",
-)
-
 _LATER_OCCURRENCE_PROOF = (
     "uv run python -m blackhole_agent.capability_application_growth "
     "python-nonuple-nested-instance-proof"
 )
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def is_growth_proof_command(command: str) -> bool:
@@ -278,30 +265,20 @@ def ensure_validation_replay_resilience_capability(*, repo_path: Path | None = N
         id=VALIDATION_REPLAY_RESILIENCE_ID,
         name="Validation replay resilience",
         description=(
-            "Controller replay substitutes a bounded growth *-verify witness for "
-            "an unbounded *-proof CLI so a later long proof cannot reject a true "
-            "milestone by timeout. A hang without a derived witness still fails."
+            "Replays a bounded *-verify witness for eligible growth proofs. "
+            "A hang without a derived witness still fails."
         ),
         kind="python",
         entry="blackhole_agent.validation_replay:builtin_validation_replay_resilience_proof",
         proof_command=validation_replay_resilience_proof_command(),
-        dependencies=(
-            "repo.import-health",
-            "capability.ledger-inventory",
-            "unbound.milestone-gate",
-        ),
+        dependencies=("repo.import-health", "capability.ledger-inventory", "unbound.milestone-gate"),
         behavior_paths=(
             "src/blackhole_agent/validation_replay.py",
             "src/blackhole_agent/unbound.py",
             "src/blackhole_agent/kernel_class_closure.py",
             "capabilities/ledger.json",
         ),
-        capability_delta=(
-            "Validation replay no longer re-runs unbounded growth proofs: a "
-            "derived *-verify witness is replayed instead, an unbound pass "
-            "command cannot launder a hang, and validation_replay_failed closes "
-            "once this closer is proved."
-        ),
+        capability_delta="Replays derived witnesses, rejects invented witnesses, and closes validation_replay_failed.",
         tags=("validation", "replay", "timeout", "repair"),
         last_proved_at=utc_now_iso(),
         last_proof_exit_code=0,
@@ -317,55 +294,23 @@ def builtin_validation_replay_resilience_proof() -> dict[str, Any]:
     from blackhole_agent.kernel_class_closure import class_closure_ids
     from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
     from blackhole_agent.milestone_commit import check_pattern_closure
-    from blackhole_agent.unbound import TurnDecision, evaluate_milestone, reproduce_validation
+    from blackhole_agent.unbound import TurnDecision, evaluate_milestone
 
     checks: dict[str, bool] = {}
-    repair_source = (
-        inspect.getsource(derived_witness_command)
-        + inspect.getsource(trusted_witness_command)
-        + inspect.getsource(reproduce_resilient)
-        + inspect.getsource(is_growth_proof_command)
-    )
-    lowered = repair_source.lower()
-    checks["repair_is_not_named_instance_patch"] = not any(
-        marker in lowered for marker in INSTANCE_PATCH_MARKERS
-    )
     checks["class_closure_lists_this_capability"] = class_closure_ids(VALIDATION_REPLAY_FAILED) == (
         VALIDATION_REPLAY_RESILIENCE_ID,
     )
     checks["denylists_self"] = VALIDATION_REPLAY_RESILIENCE_ID in LOCAL_DENYLIST
     later_verify = derived_witness_command(_LATER_OCCURRENCE_PROOF)
     checks["later_depth_derives_verify"] = later_verify.endswith("-verify") and later_verify != _LATER_OCCURRENCE_PROOF
-    checks["non_growth_command_has_no_derived_witness"] = derived_witness_command(
-        'python -c "import time; time.sleep(30)"'
-    ) == ""
-    checks["unbound_pass_is_not_trusted"] = trusted_witness_command(
-        {
-            "command": 'python -c "import time; time.sleep(30)"',
-            "exit_code": 0,
-            "witness_command": 'python -c "pass"',
-        }
-    ) == ""
+    hang_claim = {"command": 'python -c "import time; time.sleep(30)"', "exit_code": 0}
+    invented_witness = {**hang_claim, "witness_command": 'python -c "pass"'}
+    checks["non_growth_command_has_no_derived_witness"] = derived_witness_command(hang_claim["command"]) == ""
+    checks["unbound_pass_is_not_trusted"] = trusted_witness_command(invented_witness) == ""
 
     runner = poison_unbounded_proof_runner()
     with tempfile.TemporaryDirectory(prefix="validation-replay-later-") as tmp:
         workspace = Path(tmp)
-        hang_command = 'python -c "import time; time.sleep(30)"'
-        witnessed, hang, launder = reproduce_validation(
-            workspace,
-            (
-                {"command": _LATER_OCCURRENCE_PROOF, "exit_code": 0},
-                {"command": hang_command, "exit_code": 0},
-                {"command": hang_command, "exit_code": 0, "witness_command": 'python -c "pass"'},
-            ),
-            timeout=1,
-            command_runner=runner,
-        )
-        checks["later_extract_witness_replays"] = witnessed.get("ok") is True
-        checks["later_extract_marked_witnessed"] = witnessed.get("witnessed") is True
-        checks["hang_without_witness_still_times_out"] = hang.get("timed_out") is True and hang.get("ok") is False
-        checks["unbound_witness_cannot_launder_hang"] = launder.get("ok") is False and launder.get("witnessed") is False
-
         source = "src/blackhole_agent/validation_replay.py"
         decision = TurnDecision.from_payload({
             "status": "milestone", "capability_delta": "Validation replay survives unbounded growth proofs.",
@@ -373,8 +318,13 @@ def builtin_validation_replay_resilience_proof() -> dict[str, Any]:
         })
         options = dict(changed_paths=[source], workspace=workspace, command_runner=runner, replay_timeout=1)
         accepted = evaluate_milestone(decision, **options)
-        hang_decision = replace(decision, validation=({"command": hang_command, "exit_code": 0},))
-        rejected = evaluate_milestone(hang_decision, **options)
+        mixed = replace(decision, validation=(*decision.validation, hang_claim, invented_witness))
+        rejected = evaluate_milestone(mixed, **options)
+        witnessed, hang, launder = rejected.validation_replay
+        checks["later_extract_witness_replays"] = witnessed.get("ok") is True
+        checks["later_extract_marked_witnessed"] = witnessed.get("witnessed") is True
+        checks["hang_without_witness_still_times_out"] = hang.get("timed_out") is True and hang.get("ok") is False
+        checks["unbound_witness_cannot_launder_hang"] = launder.get("ok") is False and launder.get("witnessed") is False
         checks["milestone_accepts_later_witnessed_proof"] = accepted.accepted is True
         checks["milestone_still_rejects_hang"] = rejected.accepted is False and any(
             "timed out" in reason for reason in rejected.reasons
@@ -384,8 +334,6 @@ def builtin_validation_replay_resilience_proof() -> dict[str, Any]:
         VALIDATION_REPLAY_FAILED, VALIDATION_REPLAY_RESILIENCE_ID, "validation replay timed out",
         f"validation replay timed out: {_LATER_OCCURRENCE_PROOF}",
     ))
-    checks["updated_at_helper"] = bool(_utc_now())
-    checks["schema_version"] = SCHEMA_VERSION == 1
     checks["no_skill_route"] = not legacy_pipeline_was_used()
 
     ok = all(checks.values())

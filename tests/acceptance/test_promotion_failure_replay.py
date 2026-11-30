@@ -42,15 +42,15 @@ def invoice(rate):
     if rate == 'transient' and promotion:
         raise RuntimeError('invoice store temporarily busy')
 
-if name == 'invoice':
-    @pytest.mark.parametrize('rate', rates)
-    def test_invoice(rate, invoice):
-        assert sys.prefix == os.environ['REPLAY_PREFIX']
-        cents = rates[rate] - int(rate == 'special' and promotion)
-        revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-        trace(revision, rate, cents)
-        assert cents == 125
-else:
+@pytest.mark.parametrize('rate', rates)
+def test_invoice(rate, invoice):
+    assert sys.prefix == os.environ['REPLAY_PREFIX']
+    cents = rates[rate] - int(rate == 'special' and promotion)
+    trace(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), rate, cents)
+    assert cents == 125
+
+if name != 'invoice':
+    del test_invoice
     def test_unselected():
         trace(version, name, 'call')
 """
@@ -92,20 +92,16 @@ def observe(root):
                             "-p", "no:cacheprovider", *args, str(tests), REPLAY_PROMOTION_DAY="1")
         return {"returncode": check.returncode, "stdout_tail": check.stdout}
 
-    collection = health("--collect-only")
-    mixed = health("--continue-on-collection-errors")
+    collection, mixed = map(health, ("--collect-only", "--continue-on-collection-errors"))
     (tests / "test_invoice.py").unlink()
     fixture.commit("retire the original invoice suite")
-    catalog.write_text("staged operator edit", encoding="ascii")
-    fixture.git("add", str(catalog))
-    catalog.write_text("unstaged operator edit", encoding="ascii")
+    initial = fixture.dirty(catalog)
 
     def replay(check):
         trace.write_bytes(b"")
         code, report = fixture.replay(commits["target"], commits["candidate"], check)
         return code, report, [json.loads(line) for line in trace.read_bytes().splitlines()]
 
-    initial = fixture.state()
     collect_code, collect_report, imports = replay(collection)
     code, report, trace_events = replay(mixed)
     unchanged = fixture.state() == initial
@@ -119,19 +115,18 @@ def observe(root):
     expected_imports = sorted([version, name, "collect"]
                               for version, errors in (("target", old_errors), ("candidate", new_errors))
                               for name in COLLECTION_OUTCOMES if name in errors)
-    invoice_cases = {}
-    for case in report["cases"]:
-        if "::" in case["reported"]:
-            rate = case["candidate"].get("nodeid", "").partition("[")[2].removesuffix("]")
-            invoice_cases[f"{rate}/{case.get('phase', 'call')}"] = case
-    outcomes = {name: case["outcome"] for name, case in invoice_cases.items()}
+    invoice_cases = {
+        (case["candidate"].get("nodeid", "").partition("[")[2].removesuffix("]"), case.get("phase", "call")): case
+        for case in report["cases"] if "::" in case["reported"]
+    }
+    outcomes = {f"{rate}/{phase}": case["outcome"] for (rate, phase), case in invoice_cases.items()}
     calls = sorted(event for event in trace_events if event[-1] != "collect")
     expected_calls = sorted([commits[version], rate, cents]
                             for version, rates in (("target", before), ("candidate", after))
                             for rate, cents in rates.items() if rate != "unrelated"
                             and (version, rate) != ("candidate", "setup"))
-    details = {name: invoice_cases.get(name, {}).get("candidate", {}).get("message")
-               for name in ("setup/setup", "weekend - pair/teardown")}
+    details = {f"{rate}/{phase}": invoice_cases[rate, phase]["candidate"].get("message")
+               for rate, phase in (("setup", "setup"), ("weekend - pair", "teardown"))}
     collection_ok = (module_outcomes == COLLECTION_OUTCOMES and sorted(imports) == expected_imports
                      and collected["optional"]["target"]["status"] == "skipped"
                      and collected["added"]["target"]["status"] == "not_collected"

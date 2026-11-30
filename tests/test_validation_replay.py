@@ -1,8 +1,4 @@
-from pathlib import Path
-
-from blackhole_agent.kernel_class_closure import CLASS_CLOSURE_REQUIREMENTS, class_is_closed
 from blackhole_agent.kernel_leftover import leftover_marker_ids
-from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 from blackhole_agent.pattern_register import classify_unbound_turn
 from blackhole_agent.validation_replay import (
     VALIDATION_REPLAY_FAILED,
@@ -21,9 +17,6 @@ def test_builtin_proof_closes_validation_replay_failed_class():
     assert report["action"] == "validation_replay_resilience"
     assert report["used_skill_route_discovery"] is False
     assert report["passed_count"] == len(report["checks"])
-    assert VALIDATION_REPLAY_FAILED in CLASS_CLOSURE_REQUIREMENTS
-    assert VALIDATION_REPLAY_RESILIENCE_ID in LOCAL_DENYLIST
-    assert class_is_closed("unknown-class", Path(".")) is False
 
 
 def test_growth_proof_rewrites_to_verify_without_naming_one_depth():

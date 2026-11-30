@@ -13,10 +13,8 @@ from blackhole_agent import suite_shards
 def observe(root):
     helper = Path(suite_shards.__file__).resolve().parents[2] / "tests/acceptance/test_promotion_locked_dependencies.py"
     fixture = runpy.run_path(str(helper))["PromotionFixture"](root, XDG_CONFIG_HOME=str(root / "config"))
-    repo = fixture.repo
-    config = repo / "ruff.toml"
-    config.write_text('fix = true\n[lint]\nselect = ["F821"]\n', encoding="ascii")
-    source = repo / "pricing.py"
+    (fixture.repo / "ruff.toml").write_text('fix = true\n[lint]\nselect = ["F821"]\n', encoding="ascii")
+    source = fixture.repo / "pricing.py"
     source.write_text("import unused\nprint(missing_shared)\nprint(missing_old)\n", encoding="ascii")
     target = fixture.commit("old catalog")
     source.write_text("import unused\n# prices\n\nprint(missing_shared)\nprint(missing_new)\n", encoding="ascii")
@@ -24,13 +22,9 @@ def observe(root):
     refusal = fixture.run(sys.executable, "-I", "-m", "ruff", "check", ".")
     source.write_text("print('current catalog')\n", encoding="ascii")
     fixture.commit("replacement catalog")
-    source.write_text("staged change\n", encoding="ascii")
-    fixture.git("add", "pricing.py")
-    source.write_text("unstaged change\n", encoding="ascii")
-
+    initial = fixture.dirty(source)
     check = {"returncode": refusal.returncode, "command": ["uv", "run", "ruff", "check", "."],
              "stdout_tail": refusal.stdout[-200:]}
-    initial = fixture.state()
     code, report = fixture.replay(target, candidate, check)
     unknown_code, unknown = fixture.replay(target, "a" * len(candidate), check)
     findings = sorted((item["outcome"], *[

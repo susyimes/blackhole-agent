@@ -42,12 +42,21 @@ class PromotionFixture:
         return [self.git(*command) for command in (("show-ref",), ("rev-parse", "HEAD"), ("diff", "--cached"),
                 ("diff",), ("status", "--porcelain=v1", "--untracked-files=all"), ("worktree", "list", "--porcelain"))]
 
-    def replay(self, target, candidate, check, **env):
-        record = {"target_before": target, "candidate_head": candidate, "health_checks": [check]}
-        self.receipt.write_text(json.dumps({"pass_id": "promotion-fixture", "promotion_result": record}), encoding="utf-8")
+    def dirty(self, path):
+        path.write_text("# staged operator edit\n", encoding="ascii")
+        self.git("add", str(path))
+        path.write_text("# unstaged operator edit\n", encoding="ascii")
+        return self.state()
+
+    def diagnose(self, **env):
         result = self.run(sys.executable, "-m", "blackhole_agent.suite_shards", "--replay-promotion",
                           str(self.receipt), "--shard-timeout", "15", **env)
         return result.returncode, json.loads(result.stdout)
+
+    def replay(self, target, candidate, check, **env):
+        record = {"target_before": target, "candidate_head": candidate, "health_checks": [check]}
+        self.receipt.write_text(json.dumps({"pass_id": "promotion-fixture", "promotion_result": record}), encoding="utf-8")
+        return self.diagnose(**env)
 
 
 def invoice_wheel(root, version, rate, extra_files=None):

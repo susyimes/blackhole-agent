@@ -20,8 +20,7 @@ def observe(root, *, transient=False):
     source = fixture.repo / "src/pricing.py"
     source.parent.mkdir()
     source.write_text("RATE = 125\n", encoding="ascii")
-    tests = fixture.repo / "tests"
-    (tests / "acceptance").mkdir(parents=True)
+    (fixture.repo / "tests/acceptance").mkdir(parents=True)
     marker = root / "unavailable"
     setup = """
 from pathlib import Path
@@ -35,10 +34,10 @@ def invoice():
         raise RuntimeError('invoice store temporarily busy')
 """ % str(marker)
     test = "from src.pricing import RATE\n\ndef test_invoice():\n    assert RATE in %r\n" % ((125, 999) if transient else (125,),)
-    (tests / "test_invoice.py").write_text((setup if transient else "") + test, encoding="utf-8")
+    (fixture.repo / "tests/test_invoice.py").write_text((setup if transient else "") + test, encoding="utf-8")
     if transient:
         (fixture.repo / "pytest.ini").write_text("[pytest]\naddopts = -rN\n", encoding="ascii")
-    (tests / "acceptance/quote.py").write_text(
+    (fixture.repo / "tests/acceptance/quote.py").write_text(
         "import json\nfrom pricing import RATE\nprint(json.dumps({'passed': RATE == 999, 'observed': RATE}))\n",
         encoding="ascii",
     )
@@ -52,9 +51,9 @@ def invoice():
         "validation": [{"command": "python -m pytest -q tests/test_invoice.py", "exit_code": 0}],
     })
     path = os.pathsep.join((str(Path(sys.executable).parent), os.environ.get("PATH", os.defpath)))
-    if transient:
-        marker.touch()
     with patch.dict(os.environ, {**fixture.env, "PATH": path}):
+        if transient:
+            marker.touch()
         gate = evaluate_milestone(decision, changed_paths=["src/pricing.py"], workspace=fixture.repo, autonomous=True,
                                   baseline_ref=baseline, candidate_tree=candidate, turn_dir=root, replay_timeout=15)
     acceptance, original = gate.validation_replay
@@ -67,23 +66,18 @@ def invoice():
     fixture.git("branch", "-D", old_branch)
     fixture.git("reflog", "expire", "--expire=now", "--all")
     fixture.git("gc", "--prune=now")
-    source.write_text("# staged operator edit\n", encoding="ascii")
-    fixture.git("add", "src/pricing.py")
-    source.write_text("# unstaged operator edit\n", encoding="ascii")
-    before = fixture.state()
-    run = fixture.run(sys.executable, "-m", "blackhole_agent.suite_shards", "--replay-promotion",
-                      str(fixture.receipt), "--shard-timeout", "15")
-    report = json.loads(run.stdout)
+    before = fixture.dirty(source)
+    exit_code, report = fixture.diagnose()
     old, new = (report.get(name, {}) for name in ("target", "candidate"))
     cases = [(row["phase"], row["outcome"], row["candidate"].get("nodeid")) for row in report["cases"]]
-    observed = dict(original_exit=original["reproduced_exit_code"], replay_exit=run.returncode,
+    observed = dict(original_exit=original["reproduced_exit_code"], replay_exit=exit_code,
                     baseline_exit=old.get("exit_code"), candidate_exit=new.get("exit_code"), cases=cases,
                     checkout_preserved=fixture.state() == before, replay_error=new.get("error") or report.get("error"),
                     retention_error=acceptance.get("retention_error"))
-    node = "tests/test_invoice.py::test_invoice"
     phase, outcome, candidate_exit = ("setup", "not_reproduced", 0) if transient else ("call", "introduced", 1)
+    node = "tests/test_invoice.py::test_invoice"
     passed = (not gate.accepted and acceptance["ok"] and original["reproduced_exit_code"] == 1
-              and run.returncode == 0 and (old.get("exit_code"), new.get("exit_code")) == (0, candidate_exit)
+              and exit_code == 0 and (old.get("exit_code"), new.get("exit_code")) == (0, candidate_exit)
               and (old.get("commit"), new.get("tree")) == (baseline, candidate)
               and cases == [(phase, outcome, node)]
               and observed["checkout_preserved"])

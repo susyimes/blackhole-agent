@@ -231,18 +231,13 @@ def test_powershell_validation_replay_keeps_cmd_commands_on_cmd():
 
     from blackhole_agent.unbound import powershell_replay_argv
 
-    harvested = "$env:PYTHONPATH = 'src'; & 'C:\\Python\\python.exe' probe.py"
-    assignment = "$env:PYTHONPATH = 'src'; python probe.py"
-    bare_call = "& 'C:\\Python\\python.exe' -m ruff check src\\pkg.py"
-    assert powershell_replay_argv(harvested) is not None
-    assert powershell_replay_argv(assignment) is not None
-    assert powershell_replay_argv(assignment)[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
-    assert "$env:" not in bare_call.lower()
-    assert powershell_replay_argv(bare_call) is not None
-    assert powershell_replay_argv(bare_call)[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
-    prefixed = "Set-Location src; $env:PYTHONPATH = 'src'; python probe.py"
-    assert powershell_replay_argv(prefixed) is not None
-    assert powershell_replay_argv(prefixed)[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
+    for command in (
+        "$env:PYTHONPATH = 'src'; & 'C:\\Python\\python.exe' probe.py",
+        "$env:PYTHONPATH = 'src'; python probe.py",
+        "& 'C:\\Python\\python.exe' -m ruff check src\\pkg.py",
+        "Set-Location src; $env:PYTHONPATH = 'src'; python probe.py",
+    ):
+        assert powershell_replay_argv(command)[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
     assert powershell_replay_argv("set PYTHONPATH=src&& python probe.py") is None
     assert powershell_replay_argv('set PYTHONPATH=C:\\Temp\\x&& "C:\\Python\\python.exe" probe.py') is None
     assert powershell_replay_argv('echo hi & "C:\\Python\\python.exe" probe.py') is None

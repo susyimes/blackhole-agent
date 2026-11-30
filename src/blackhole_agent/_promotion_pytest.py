@@ -46,14 +46,11 @@ def pytest_runtest_logreport(report):
 
 class RecordedCases:
     def __init__(self, rows, contextual):
-        self.rows = [row for row in rows if "::" in row]
-        self.modules = dict.fromkeys(row for row in rows if "::" not in row)
-        self.selected = {}
         self.contextual = contextual
         self.discover = contextual and not rows
-        self.pending = {}
-        self.cases = {}
-        self.collection_errors = {}
+        self.rows = [row for row in rows if "::" in row]
+        self.modules = dict.fromkeys(row for row in rows if "::" not in row)
+        self.selected, self.pending, self.cases, self.collection_errors = {}, {}, {}, {}
 
     def pytest_collectreport(self, report):
         if report.nodeid in self.modules:
@@ -104,11 +101,11 @@ class RecordedCases:
 
     def pytest_runtest_logfinish(self, nodeid):
         phases = self.pending.pop(nodeid, {})
-        if self.discover and any(phase["status"] == "failed" for phase in phases.values()):
-            self.cases[nodeid] = (nodeid, phases)
-        elif phases:
-            for row in self.selected.get(nodeid, ()):
-                self.cases[row] = (nodeid, phases)
+        if phases:
+            rows = self.selected.get(nodeid, ())
+            if self.discover and any(phase["status"] == "failed" for phase in phases.values()):
+                rows = (nodeid,)
+            self.cases.update(dict.fromkeys(rows, (nodeid, phases)))
 
     def results(self):
         for module, status in self.modules.items():
