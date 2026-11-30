@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import re
 import secrets
-import tempfile
 import threading
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,7 +37,7 @@ from blackhole_agent.mcp_handshake_isolation import (
     McpPluginSpec,
     connect_mcp_plane,
 )
-from blackhole_agent.mcp_http_transport import McpHttpSession
+from blackhole_agent.mcp_http_transport import McpHttpSession, _McpHttpHandler, _running_http_fixture, _transport_catalog_trial
 from blackhole_agent.smtp_actuation import SMTP_ACTUATION_GOAL, SMTP_ACTUATION_ID
 
 SCHEMA_VERSION = 1
@@ -202,16 +201,13 @@ class _ProtectedMcpServer(ThreadingHTTPServer):
         return f"{self.origin}/mcp"
 
 
-class _ProtectedMcpHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A003 - stdlib signature
-        return
+class _ProtectedMcpHandler(_McpHttpHandler):
+    offer_post_sse = False
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib
         path = self.path.split("?", 1)[0]
         if path == "/.well-known/oauth-protected-resource":
-            self._write_json(
+            self._write_rpc(
                 {
                     "resource": self.server.mcp_url,  # type: ignore[attr-defined]
                     "authorization_servers": [self.server.origin],  # type: ignore[attr-defined]
@@ -221,7 +217,7 @@ class _ProtectedMcpHandler(BaseHTTPRequestHandler):
             return
         if path == "/.well-known/oauth-authorization-server":
             origin = self.server.origin  # type: ignore[attr-defined]
-            self._write_json(
+            self._write_rpc(
                 {
                     "issuer": origin,
                     "token_endpoint": f"{origin}/token",
@@ -243,35 +239,21 @@ class _ProtectedMcpHandler(BaseHTTPRequestHandler):
             self.send_error(404, "not an MCP endpoint")
             return
         # Consume the request before challenging, including on connections that close after the 401.
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length > 0 else b"{}"
+        raw = self._read_body()
         if not self._bearer_ok():
             self._challenge()
             return
-        try:
-            message = json.loads(raw.decode("utf-8") or "{}")
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._write_json(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}},
-                status=400,
-            )
-            return
-        if not isinstance(message, dict):
-            self._write_json(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}},
-                status=400,
-            )
+        message = self._parse_post(raw)
+        if message is None:
             return
         response = _protect_response(message, handle_message(message))
         if response is None:
-            self.send_response(202)
-            self.end_headers()
-            return
-        self._write_json(response)
+            self._accepted("")
+        else:
+            self._write_rpc(response)
 
     def _token(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length > 0 else b""
+        raw = self._read_body()
         fields = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
         grant = (fields.get("grant_type") or [""])[0]
         client_id = (fields.get("client_id") or [""])[0]
@@ -279,18 +261,18 @@ class _ProtectedMcpHandler(BaseHTTPRequestHandler):
         resource = (fields.get("resource") or [""])[0]
         server: _ProtectedMcpServer = self.server  # type: ignore[assignment]
         if grant != "client_credentials":
-            self._write_json({"error": "unsupported_grant_type"}, status=400)
+            self._write_rpc({"error": "unsupported_grant_type"}, status=400)
             return
         if client_id != server.client_id or client_secret != server.client_secret:
-            self._write_json({"error": "invalid_client"}, status=401)
+            self._write_rpc({"error": "invalid_client"}, status=401)
             return
         if resource != server.mcp_url:
-            self._write_json({"error": "invalid_target"}, status=400)
+            self._write_rpc({"error": "invalid_target"}, status=400)
             return
         token = secrets.token_hex(16)
         with server.lock:
             server.tokens.add(token)
-        self._write_json({"access_token": token, "token_type": "Bearer", "expires_in": 3600})
+        self._write_rpc({"access_token": token, "token_type": "Bearer", "expires_in": 3600})
 
     def _bearer_ok(self) -> bool:
         header = self.headers.get("Authorization") or ""
@@ -313,15 +295,6 @@ class _ProtectedMcpHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-
-    def _write_json(self, payload: Mapping[str, Any], *, status: int = 200) -> None:
-        body = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
 
 def _protect_response(message: Mapping[str, Any], response: dict[str, Any] | None) -> dict[str, Any] | None:
     if response is None:
@@ -347,22 +320,9 @@ def _protect_response(message: Mapping[str, Any], response: dict[str, Any] | Non
 @contextmanager
 def start_protected_mcp_server() -> Iterator[HttpAuthHandle]:
     """Serve OAuth metadata, a token endpoint, and a bearer-gated MCP POST."""
-
     server = _ProtectedMcpServer(("127.0.0.1", 0), _ProtectedMcpHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    handle = HttpAuthHandle(
-        origin=server.origin,
-        mcp_url=server.mcp_url,
-        server=server,
-        thread=thread,
-    )
-    try:
-        yield handle
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    with _running_http_fixture(server) as thread:
+        yield HttpAuthHandle(origin=server.origin, mcp_url=server.mcp_url, server=server, thread=thread)
 
 
 def is_mcp_http_unauthorized(exc: BaseException) -> bool:
@@ -442,12 +402,7 @@ def ensure_mcp_http_auth_capability(*, repo_path: Path | None = None) -> Capabil
 def builtin_mcp_http_auth_proof() -> dict[str, Any]:
     """Hermetic proof: 401 WWW-Authenticate unlocks after a bearer token exchange."""
 
-    from blackhole_agent.kernel_genesis_bind import _register_proved as register_catalog_proved
-    from blackhole_agent.kernel_genesis_diversify import (
-        DIVERSITY_CATALOG,
-        _prepare_exhausted_catalog,
-        bind_gate_passing_successor,
-    )
+    from blackhole_agent.kernel_genesis_diversify import DIVERSITY_CATALOG
     from blackhole_agent.mcp_http_transport import MCP_HTTP_GOAL, MCP_HTTP_ID, start_http_echo_server
     from blackhole_agent.mcp_tools_list_changed import MCP_TOOLS_CHANGED_GOAL, MCP_TOOLS_CHANGED_ID
     from blackhole_agent.mission_selection import (
@@ -500,15 +455,9 @@ def builtin_mcp_http_auth_proof() -> dict[str, Any]:
     )
 
     with start_http_echo_server() as open_http:
-        open_session = McpHttpSession(open_http.url, timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS)
-        try:
-            open_session.start()
+        with McpHttpSession(open_http.url, timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS) as open_session:
             echoed = _extract_text(open_session.call_tool(GATED_TOOL_NAME, {"text": "open"}))
-            checks["open_http_still_serves_without_bearer"] = (
-                echoed == "open" and bool(open_session.session_id)
-            )
-        finally:
-            open_session.kill()
+            checks["open_http_still_serves_without_bearer"] = echoed == "open" and bool(open_session.session_id)
 
     with start_protected_mcp_server() as hosted:
         for check, options, expect_challenge in (
@@ -525,16 +474,14 @@ def builtin_mcp_http_auth_proof() -> dict[str, Any]:
             finally:
                 rejected.kill()
 
-        live = McpHttpSession(
+        with McpHttpSession(
             hosted.mcp_url,
             timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS,
             client_id=DEFAULT_CLIENT_ID,
             client_secret=DEFAULT_CLIENT_SECRET,
             authorize_on_401=True,
             listen_event_stream=False,
-        )
-        try:
-            live.start()
+        ) as live:
             tools = live.list_tools()
             names = tuple(
                 str(item.get("name") or "")
@@ -542,36 +489,20 @@ def builtin_mcp_http_auth_proof() -> dict[str, Any]:
                 if isinstance(item, Mapping)
             )
             served = _extract_text(live.call_tool(GATED_TOOL_NAME, {"text": "gate-me"}))
-            checks["live_discovers_resource_metadata"] = (
-                live.resource_metadata_url == hosted.resource_metadata_url
-            )
+            checks["live_discovers_resource_metadata"] = live.resource_metadata_url == hosted.resource_metadata_url
             checks["live_exchanges_client_credentials"] = (
                 bool(live.access_token) and live.token_endpoint == hosted.token_url
             )
-            checks["live_initialize_names_protected_server"] = (
-                live.server_info.get("name") == PROTECTED_SERVER_NAME
-            )
+            checks["live_initialize_names_protected_server"] = live.server_info.get("name") == PROTECTED_SERVER_NAME
             checks["live_lists_echo"] = GATED_TOOL_NAME in names
             checks["bearer_gated_tool_call_succeeds"] = served == f"gate-me|{UNLOCK_TOKEN}"
-        finally:
-            live.kill()
 
-        mixed = connect_mcp_plane(
-            [
-                McpPluginSpec(
-                    "hosted",
-                    timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS,
-                    url=hosted.mcp_url,
-                    client_id=DEFAULT_CLIENT_ID,
-                    client_secret=DEFAULT_CLIENT_SECRET,
-                    authorize_on_401=True,
-                ),
-                McpPluginSpec("live", echo_server_command(), timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS),
-            ],
-            isolate_dead=True,
-            isolate_hung_calls=True,
+        sibling_spec = McpPluginSpec("live", echo_server_command())
+        authorized = McpPluginSpec(
+            "hosted", url=hosted.mcp_url,
+            client_id=DEFAULT_CLIENT_ID, client_secret=DEFAULT_CLIENT_SECRET, authorize_on_401=True,
         )
-        try:
+        with connect_mcp_plane([authorized, sibling_spec], isolate_dead=True, isolate_hung_calls=True) as mixed:
             hosted_echo = _extract_text(mixed.call_tool("hosted", GATED_TOOL_NAME, {"text": "from-hosted"}))
             sibling = _extract_text(mixed.call_tool("live", GATED_TOOL_NAME, {"text": "from-echo"}))
             checks["mixed_bearer_http_and_stdio_serve"] = (
@@ -580,22 +511,9 @@ def builtin_mcp_http_auth_proof() -> dict[str, Any]:
                 and hosted_echo == f"from-hosted|{UNLOCK_TOKEN}"
                 and sibling == "from-echo"
             )
-        finally:
-            mixed.close()
 
-        skipped = connect_mcp_plane(
-            [
-                McpPluginSpec(
-                    "hosted",
-                    timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS,
-                    url=hosted.mcp_url,
-                ),
-                McpPluginSpec("live", echo_server_command(), timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS),
-            ],
-            isolate_dead=True,
-            isolate_hung_calls=True,
-        )
-        try:
+        anonymous = McpPluginSpec("hosted", url=hosted.mcp_url)
+        with connect_mcp_plane([anonymous, sibling_spec], isolate_dead=True, isolate_hung_calls=True) as skipped:
             sibling = _extract_text(skipped.call_tool("live", GATED_TOOL_NAME, {"text": "still-here"}))
             checks["skip_token_isolates_protected_plugin"] = (
                 skipped.plane_failed is False
@@ -603,21 +521,12 @@ def builtin_mcp_http_auth_proof() -> dict[str, Any]:
                 and "hosted" in skipped.isolated_names
                 and sibling == "still-here"
             )
-        finally:
-            skipped.close()
 
-    with tempfile.TemporaryDirectory(prefix="mcp-http-auth-bind-") as tmp:
-        root = Path(tmp)
-        _prepare_exhausted_catalog(root)
-        for item in catalog:
-            if item["id"] != MCP_HTTP_AUTH_ID:
-                register_catalog_proved(root, item["id"])
-        from blackhole_agent.mission_selection import assess_mission_selection
-
-        gate = assess_mission_selection(root, MCP_HTTP_AUTH_GOAL, MCP_HTTP_AUTH_DONE_WHEN, history=[])
-        live_goal, live_done, live_source = bind_gate_passing_successor(root)
+    accepted, (live_goal, live_done, live_source) = _transport_catalog_trial(
+        MCP_HTTP_AUTH_ID, MCP_HTTP_AUTH_GOAL, MCP_HTTP_AUTH_DONE_WHEN,
+    )
     checks["exhausted_catalog_rejects_ledger_only_http_auth"] = (
-        not gate.accepted
+        not accepted
         and live_goal != MCP_HTTP_AUTH_GOAL
         and MCP_HTTP_AUTH_ID not in live_done
         and live_source != "genesis_bind_http_auth"

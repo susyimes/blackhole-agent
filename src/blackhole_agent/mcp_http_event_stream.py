@@ -16,10 +16,8 @@ This module closes that hole:
 
 from __future__ import annotations
 
-import json
 import queue
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -56,7 +54,11 @@ from blackhole_agent.mcp_handshake_isolation import (
 from blackhole_agent.mcp_http_transport import (
     MCP_HTTP_GOAL,
     MCP_HTTP_ID,
+    HttpEchoHandle,
     McpHttpSession,
+    _McpHttpHandler,
+    _running_http_fixture,
+    _transport_catalog_trial,
     encode_sse_jsonrpc,
 )
 from blackhole_agent.mcp_reverse_channel import MCP_REVERSE_GOAL, MCP_REVERSE_ID
@@ -104,13 +106,8 @@ ELICITATION_SCHEMA = {
 }
 
 
-class HttpEventHandle:
+class HttpEventHandle(HttpEchoHandle):
     """Loopback streamable-HTTP MCP server that elicits over GET SSE."""
-
-    def __init__(self, url: str, server: ThreadingHTTPServer, thread: threading.Thread) -> None:
-        self.url = url
-        self.server = server
-        self.thread = thread
 
 
 class _EventSessionState:
@@ -159,13 +156,10 @@ def _session_state(handler: BaseHTTPRequestHandler) -> _EventSessionState | None
         return server.sessions.get(session_id)
 
 
-class _McpHttpEventHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+class _McpHttpEventHandler(_McpHttpHandler):
+    offer_post_sse = False
     disable_nagle_algorithm = True
     wbufsize = 0
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A003 - stdlib signature
-        return
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib
         if self.path.rstrip("/") not in {"", "/mcp"}:
@@ -206,26 +200,7 @@ class _McpHttpEventHandler(BaseHTTPRequestHandler):
         finally:
             state.stream_connected.clear()
 
-    def do_POST(self) -> None:  # noqa: N802 - stdlib
-        if self.path.rstrip("/") not in {"", "/mcp"}:
-            self.send_error(404, "not an MCP endpoint")
-            return
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length > 0 else b"{}"
-        try:
-            message = json.loads(raw.decode("utf-8") or "{}")
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._write_rpc(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}},
-                status=400,
-            )
-            return
-        if not isinstance(message, dict):
-            self._write_rpc(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}},
-                status=400,
-            )
-            return
+    def _dispatch_post(self, message: dict[str, Any]) -> None:
         if "method" not in message and "id" in message:
             self._accept_client_reply(message)
             return
@@ -249,15 +224,7 @@ class _McpHttpEventHandler(BaseHTTPRequestHandler):
             if name == GATED_TOOL_NAME:
                 self._handle_gated_call(message)
                 return
-        response = handle_message(message)
-        session = str(self.headers.get("Mcp-Session-Id") or "")
-        if response is None:
-            self.send_response(202)
-            if session:
-                self.send_header("Mcp-Session-Id", session)
-            self.end_headers()
-            return
-        self._write_rpc(response, session=session)
+        super()._dispatch_post(message)
 
     def _handle_initialize(self, message: Mapping[str, Any]) -> None:
         session_id = uuid.uuid4().hex
@@ -285,10 +252,7 @@ class _McpHttpEventHandler(BaseHTTPRequestHandler):
             pending = state.pending.get(reply_id)
             if pending is not None:
                 pending.set()
-        self.send_response(202)
-        if session:
-            self.send_header("Mcp-Session-Id", session)
-        self.end_headers()
+        self._accepted(session)
 
     def _handle_gated_call(self, message: Mapping[str, Any]) -> None:
         state = _session_state(self)
@@ -346,39 +310,13 @@ class _McpHttpEventHandler(BaseHTTPRequestHandler):
         payload = _text_result(f"{text}|approved" if approved else "declined", is_error=not approved)
         self._write_rpc({"jsonrpc": "2.0", "id": request_id, "result": payload}, session=session)
 
-    def _write_rpc(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        status: int = 200,
-        session: str = "",
-    ) -> None:
-        body = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        if session:
-            self.send_header("Mcp-Session-Id", session)
-        self.end_headers()
-        self.wfile.write(body)
-
-
 @contextmanager
 def start_http_elicitation_server() -> Iterator[HttpEventHandle]:
     """Serve gated echo over loopback streamable HTTP with a GET event stream."""
-
     server = _McpHttpEventServer(("127.0.0.1", 0), _McpHttpEventHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    host, port = server.server_address[:2]
-    handle = HttpEventHandle(url=f"http://{host}:{port}/mcp", server=server, thread=thread)
-    try:
-        yield handle
-    finally:
-        server.close_sessions()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    with _running_http_fixture(server, before_shutdown=server.close_sessions) as thread:
+        host, port = server.server_address[:2]
+        yield HttpEventHandle(url=f"http://{host}:{port}/mcp", server=server, thread=thread)
 
 
 def mcp_http_event_stream_proof_command() -> str:
@@ -445,12 +383,7 @@ def ensure_mcp_http_event_stream_capability(*, repo_path: Path | None = None) ->
 def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
     """Hermetic proof: GET SSE elicitation unblocks a gated HTTP plugin."""
 
-    from blackhole_agent.kernel_genesis_bind import _register_proved
-    from blackhole_agent.kernel_genesis_diversify import (
-        DIVERSITY_CATALOG,
-        _prepare_exhausted_catalog,
-        bind_gate_passing_successor,
-    )
+    from blackhole_agent.kernel_genesis_diversify import DIVERSITY_CATALOG
     from blackhole_agent.mcp_call_isolation import MCP_CALL_GOAL
     from blackhole_agent.mcp_handshake_isolation import MCP_HANDSHAKE_GOAL
 
@@ -589,18 +522,11 @@ def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
         finally:
             mixed.close()
 
-    with tempfile.TemporaryDirectory(prefix="mcp-http-event-stream-bind-") as tmp:
-        root = Path(tmp)
-        _prepare_exhausted_catalog(root)
-        for item in catalog:
-            if item["id"] != MCP_HTTP_EVENT_ID:
-                _register_proved(root, item["id"])
-        from blackhole_agent.mission_selection import assess_mission_selection
-
-        gate = assess_mission_selection(root, MCP_HTTP_EVENT_GOAL, MCP_HTTP_EVENT_DONE_WHEN, history=[])
-        live_goal, live_done, live_source = bind_gate_passing_successor(root)
+    accepted, (live_goal, live_done, live_source) = _transport_catalog_trial(
+        MCP_HTTP_EVENT_ID, MCP_HTTP_EVENT_GOAL, MCP_HTTP_EVENT_DONE_WHEN,
+    )
     checks["exhausted_catalog_rejects_ledger_only_event_stream"] = (
-        not gate.accepted
+        not accepted
         and live_goal != MCP_HTTP_EVENT_GOAL
         and MCP_HTTP_EVENT_ID not in live_done
         and live_source != "genesis_bind_http_event_stream"
