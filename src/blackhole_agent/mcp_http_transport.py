@@ -364,10 +364,9 @@ class McpHttpSession:
             except HTTPError as error:
                 www = str(error.headers.get("WWW-Authenticate") or error.headers.get("www-authenticate") or "")
                 status_code = int(error.code)
-                try:
-                    error.read()
-                except Exception:  # noqa: BLE001 - drain the HTTPError body
-                    pass
+                # urllib opens each POST on a fresh connection. The challenge is complete at the headers.
+                with suppress(OSError):
+                    error.close()
                 if www:
                     self.last_www_authenticate = www
                 if (

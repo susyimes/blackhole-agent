@@ -1,20 +1,8 @@
-"""Complete MCP HTTP initialize after a 401 WWW-Authenticate bearer challenge.
+"""Bearer authorization for MCP Streamable HTTP.
 
-Streamable HTTP already POSTs JSON-RPC. A spec-compliant hosted plugin that
-protects ``/mcp`` with OAuth 2.1 still cannot complete initialize: the client
-never reads ``WWW-Authenticate``, never fetches RFC 9728 resource metadata,
-never exchanges ``client_credentials``, and never retries with
-``Authorization: Bearer``.
-
-This module closes that hole:
-
-- parse 401 ``WWW-Authenticate`` for ``resource_metadata``
-- GET protected-resource metadata and authorization-server metadata
-- POST ``client_credentials`` to the token endpoint with the resource indicator
-- retry initialize and tools/call with ``Authorization: Bearer``
-- keep a skip-token path so the 401 challenge stays falsifiable
-- let a bearer-gated HTTP plugin and a stdio sibling serve together
-- bind this family as the next diversity-catalog successor after SMTP
+Discover the OAuth token endpoint from the advertised resource metadata,
+exchange client credentials for the target resource, and provide a loopback
+peer for exercising authorized and unauthorized sessions.
 """
 
 from __future__ import annotations
@@ -24,11 +12,11 @@ import re
 import secrets
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator, Mapping
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -123,12 +111,10 @@ def _json_request(url: str, *, timeout_seconds: float, data: bytes | None = None
             raw = response.read()
     except HTTPError as error:
         status = int(error.code)
-        try:
-            error.read()
-        except Exception:  # noqa: BLE001 - drain the HTTPError body
-            pass
+        with suppress(OSError):
+            error.close()
         raise McpProtocolError(f"http {status} for {url}", status_code=status) from error
-    except (TimeoutError, URLError, OSError) as error:
+    except OSError as error:
         raise McpProtocolError(f"timeout fetching {url}") from error
     try:
         payload = json.loads(raw.decode("utf-8") or "{}")
@@ -474,29 +460,20 @@ def builtin_mcp_http_auth_proof() -> dict[str, Any]:
     catalog = DIVERSITY_CATALOG
     checks: dict[str, bool] = {}
     checks["denylists_self"] = MCP_HTTP_AUTH_ID in LOCAL_DENYLIST
-    checks["leftover_marker"] = leftover_marker_ids(MCP_HTTP_AUTH_GOAL) == (MCP_HTTP_AUTH_ID,)
-    checks["smtp_goal_is_not_http_auth"] = leftover_marker_ids(SMTP_ACTUATION_GOAL) == (
-        SMTP_ACTUATION_ID,
-    )
-    checks["http_goal_is_not_http_auth"] = leftover_marker_ids(MCP_HTTP_GOAL) == (MCP_HTTP_ID,)
-    checks["tools_changed_goal_is_not_http_auth"] = leftover_marker_ids(MCP_TOOLS_CHANGED_GOAL) == (
-        MCP_TOOLS_CHANGED_ID,
-    )
-    checks["webhook_goal_is_not_http_auth"] = leftover_marker_ids(WEBHOOK_ACTUATION_GOAL) == (
-        WEBHOOK_ACTUATION_ID,
-    )
-    checks["http_auth_goal_is_not_smtp"] = SMTP_ACTUATION_ID not in leftover_marker_ids(
-        MCP_HTTP_AUTH_GOAL
-    )
-    checks["http_auth_goal_is_not_http_transport"] = MCP_HTTP_ID not in leftover_marker_ids(
-        MCP_HTTP_AUTH_GOAL
-    )
-    checks["http_auth_goal_is_not_tools_changed"] = MCP_TOOLS_CHANGED_ID not in leftover_marker_ids(
-        MCP_HTTP_AUTH_GOAL
-    )
-    checks["http_auth_goal_is_not_webhook"] = WEBHOOK_ACTUATION_ID not in leftover_marker_ids(
-        MCP_HTTP_AUTH_GOAL
-    )
+    auth_markers = leftover_marker_ids(MCP_HTTP_AUTH_GOAL)
+    checks["leftover_marker"] = auth_markers == (MCP_HTTP_AUTH_ID,)
+    signature = semantic_signature(MCP_HTTP_AUTH_GOAL)
+    for label, goal, marker in (
+        ("smtp", SMTP_ACTUATION_GOAL, SMTP_ACTUATION_ID),
+        ("http", MCP_HTTP_GOAL, MCP_HTTP_ID),
+        ("tools_changed", MCP_TOOLS_CHANGED_GOAL, MCP_TOOLS_CHANGED_ID),
+        ("webhook", WEBHOOK_ACTUATION_GOAL, WEBHOOK_ACTUATION_ID),
+    ):
+        other = "http_transport" if label == "http" else label
+        checks[f"{label}_goal_is_not_http_auth"] = leftover_marker_ids(goal) == (marker,)
+        checks[f"http_auth_goal_is_not_{other}"] = marker not in auth_markers
+        if label != "webhook":
+            checks[f"not_a_{other}_duplicate"] = semantic_similarity(signature, semantic_signature(goal)) < 0.82
     checks["smtp_marker_stays_smtp"] = MCP_HTTP_AUTH_ID not in leftover_marker_ids(SMTP_ACTUATION_GOAL)
     checks["http_marker_stays_http"] = MCP_HTTP_AUTH_ID not in leftover_marker_ids(MCP_HTTP_GOAL)
     checks["schema_version"] = SCHEMA_VERSION == 1
@@ -512,27 +489,6 @@ def builtin_mcp_http_auth_proof() -> dict[str, Any]:
     checks["family_is_not_catalog"] = "catalog" not in family
     checks["family_is_not_webhook"] = "webhook" not in family
     checks["family_is_not_timeout"] = "timeout" not in family
-    checks["not_a_smtp_duplicate"] = (
-        semantic_similarity(
-            semantic_signature(MCP_HTTP_AUTH_GOAL),
-            semantic_signature(SMTP_ACTUATION_GOAL),
-        )
-        < 0.82
-    )
-    checks["not_a_http_transport_duplicate"] = (
-        semantic_similarity(
-            semantic_signature(MCP_HTTP_AUTH_GOAL),
-            semantic_signature(MCP_HTTP_GOAL),
-        )
-        < 0.82
-    )
-    checks["not_a_tools_changed_duplicate"] = (
-        semantic_similarity(
-            semantic_signature(MCP_HTTP_AUTH_GOAL),
-            semantic_signature(MCP_TOOLS_CHANGED_GOAL),
-        )
-        < 0.82
-    )
 
     challenge = parse_www_authenticate(
         'Bearer realm="mcp", resource_metadata="http://127.0.0.1:9/.well-known/oauth-protected-resource"'
@@ -555,45 +511,19 @@ def builtin_mcp_http_auth_proof() -> dict[str, Any]:
             open_session.kill()
 
     with start_protected_mcp_server() as hosted:
-        naive = McpHttpSession(hosted.mcp_url, timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS)
-        naive_unauthorized = False
-        try:
-            naive.start()
-        except McpProtocolError as exc:
-            naive_unauthorized = is_mcp_http_unauthorized(exc) and bool(exc.www_authenticate)
-        finally:
-            naive.kill()
-        checks["naive_without_token_is_401"] = naive_unauthorized
-
-        missing_secret = McpHttpSession(
-            hosted.mcp_url,
-            timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS,
-            client_id=DEFAULT_CLIENT_ID,
-            client_secret="",
-            authorize_on_401=True,
-        )
-        missing_unauthorized = False
-        try:
-            missing_secret.start()
-        except McpProtocolError as exc:
-            missing_unauthorized = is_mcp_http_unauthorized(exc)
-        finally:
-            missing_secret.kill()
-        checks["missing_client_secret_stays_401"] = missing_unauthorized
-
-        wrong = McpHttpSession(
-            hosted.mcp_url,
-            timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS,
-            access_token="forged-token",
-        )
-        wrong_unauthorized = False
-        try:
-            wrong.start()
-        except McpProtocolError as exc:
-            wrong_unauthorized = is_mcp_http_unauthorized(exc)
-        finally:
-            wrong.kill()
-        checks["wrong_bearer_is_401"] = wrong_unauthorized
+        for check, options, expect_challenge in (
+            ("naive_without_token_is_401", {}, True),
+            ("missing_client_secret_stays_401", {"client_id": DEFAULT_CLIENT_ID, "authorize_on_401": True}, False),
+            ("wrong_bearer_is_401", {"access_token": "forged-token"}, False),
+        ):
+            checks[check] = False
+            rejected = McpHttpSession(hosted.mcp_url, timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS, **options)
+            try:
+                rejected.start()
+            except McpProtocolError as exc:
+                checks[check] = is_mcp_http_unauthorized(exc) and (not expect_challenge or bool(exc.www_authenticate))
+            finally:
+                rejected.kill()
 
         live = McpHttpSession(
             hosted.mcp_url,

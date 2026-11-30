@@ -42,28 +42,15 @@ from blackhole_agent.webhook_actuation import WEBHOOK_ACTUATION_GOAL, WEBHOOK_AC
 def test_goal_binds_http_auth_plane() -> None:
     assert leftover_marker_ids(MCP_HTTP_AUTH_GOAL) == (MCP_HTTP_AUTH_ID,)
     assert MCP_HTTP_AUTH_ID in LOCAL_DENYLIST
-    assert leftover_marker_ids(SMTP_ACTUATION_GOAL) == (SMTP_ACTUATION_ID,)
-    assert leftover_marker_ids(MCP_HTTP_GOAL) == (MCP_HTTP_ID,)
-    assert leftover_marker_ids(MCP_TOOLS_CHANGED_GOAL) == (MCP_TOOLS_CHANGED_ID,)
-    assert leftover_marker_ids(WEBHOOK_ACTUATION_GOAL) == (WEBHOOK_ACTUATION_ID,)
-    assert SMTP_ACTUATION_ID not in leftover_marker_ids(MCP_HTTP_AUTH_GOAL)
-    assert MCP_HTTP_ID not in leftover_marker_ids(MCP_HTTP_AUTH_GOAL)
-    assert MCP_HTTP_AUTH_ID not in leftover_marker_ids(SMTP_ACTUATION_GOAL)
-    assert MCP_HTTP_AUTH_ID not in leftover_marker_ids(MCP_HTTP_GOAL)
-    assert (
-        semantic_similarity(
-            semantic_signature(MCP_HTTP_AUTH_GOAL),
-            semantic_signature(SMTP_ACTUATION_GOAL),
-        )
-        < 0.82
-    )
-    assert (
-        semantic_similarity(
-            semantic_signature(MCP_HTTP_AUTH_GOAL),
-            semantic_signature(MCP_HTTP_GOAL),
-        )
-        < 0.82
-    )
+    for goal, marker in (
+        (SMTP_ACTUATION_GOAL, SMTP_ACTUATION_ID),
+        (MCP_HTTP_GOAL, MCP_HTTP_ID),
+        (MCP_TOOLS_CHANGED_GOAL, MCP_TOOLS_CHANGED_ID),
+        (WEBHOOK_ACTUATION_GOAL, WEBHOOK_ACTUATION_ID),
+    ):
+        assert leftover_marker_ids(goal) == (marker,)
+    for goal in (SMTP_ACTUATION_GOAL, MCP_HTTP_GOAL):
+        assert semantic_similarity(semantic_signature(MCP_HTTP_AUTH_GOAL), semantic_signature(goal)) < 0.82
 
 
 def test_parse_www_authenticate_extracts_resource_metadata() -> None:
