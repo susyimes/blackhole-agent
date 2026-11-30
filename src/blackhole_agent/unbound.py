@@ -52,7 +52,12 @@ from blackhole_agent.kernel_resume import (
 from blackhole_agent.genesis_rollback import GenesisRollback, restore_unaccepted_workspace as restore_unaccepted_workspace
 from blackhole_agent.loop_reboot_restore import RestoreAttempt, read_restore_checkpoint
 from blackhole_agent.loop_reboot_restore import restore_orphaned_loop_on_startup as restore_orphaned_continuous_loop
-from blackhole_agent.milestone_commit import ensure_git_longpaths, preview_milestone_tree, stage_milestone_tree
+from blackhole_agent.milestone_commit import (
+    ensure_git_longpaths,
+    guarded_hook_index,
+    preview_milestone_tree,
+    stage_milestone_tree,
+)
 from blackhole_agent.mission_journal_bound import PENDING_TURN, append_jsonl, checkpoint_turn
 from blackhole_agent.mission_prompt import TurnPrompt, compact_text, decision_only_prompt
 from blackhole_agent.mission_selection import (
@@ -1978,19 +1983,22 @@ def commit_milestone(
     ensure_git_longpaths(workspace, command_runner=command_runner)
     if expected is not None and preview_milestone_tree(workspace, command_runner) != expected:
         raise RuntimeError("Git candidate changed during milestone validation. Recheck the pending edits.")
-    head, tree = stage_milestone_tree(workspace, command_runner)
-    if expected is not None and (head, tree) != expected:
-        raise RuntimeError("Git candidate changed while staging the validated milestone.")
-    trailer = prepare(head, tree) if prepare else ""
-    if tree == git_text(workspace, ["git", "rev-parse", head + "^{tree}"], command_runner=command_runner):
-        return head
-    message = semantic_commit_message(decision, milestone_number)
-    run_command(["git", "commit", "-m", message, *(["-m", trailer] if trailer else [])],
-                cwd=workspace, command_runner=command_runner)
-    commit = git_head(workspace, command_runner=command_runner)
-    if expected is not None and tree != git_text(workspace, ["git", "rev-parse", commit + "^{tree}"],
-                                                 command_runner=command_runner):
-        raise RuntimeError("Git recorded a different tree from the validated milestone.")
+    with guarded_hook_index(workspace, command_runner) as (options, env):
+        head, tree = stage_milestone_tree(workspace, command_runner, env)
+        if expected is not None and (head, tree) != expected:
+            raise RuntimeError("Git candidate changed while staging the validated milestone.")
+        trailer = prepare(head, tree) if prepare else ""
+        if tree == git_text(workspace, ["git", "rev-parse", head + "^{tree}"], command_runner=command_runner):
+            return head
+        message = semantic_commit_message(decision, milestone_number)
+        if env is not None:
+            env.update(BH_MILESTONE_PARENT=head, BH_MILESTONE_TREE=tree)
+        run_command(["git", *options, "commit", "-m", message, *(["-m", trailer] if trailer else [])],
+                    cwd=workspace, command_runner=command_runner, env=env)
+        commit = git_head(workspace, command_runner=command_runner)
+        if expected is not None and tree != git_text(workspace, ["git", "rev-parse", commit + "^{tree}"],
+                                                     command_runner=command_runner):
+            raise RuntimeError("Git recorded a different tree from the validated milestone.")
     return commit
 
 

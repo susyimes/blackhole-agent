@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -211,6 +213,103 @@ def preview_milestone_tree(workspace: Path, runner: Callable[..., Any]) -> tuple
         if real_index.exists():
             shutil.copy2(real_index, index)  # Git compares the index timestamp to cached file timestamps.
         return stage_milestone_tree(workspace, runner, {**os.environ, "GIT_INDEX_FILE": str(index)})
+
+
+_FORWARD_HOOK = """#!/bin/sh
+exec "$BH_MILESTONE_HOOKS/${0##*/}" "$@"
+"""
+_GUARD_REFERENCE = r"""#!/bin/sh
+updates=$(cat) || exit 1
+if [ "$1" = prepared ]; then
+    while read -r old new ref; do
+        case "$ref" in
+            HEAD|refs/heads/*)
+                actual=$(git --no-replace-objects rev-parse --verify "$new^{tree}") || exit 1
+                if [ "$ref" != "$BH_MILESTONE_REF" ] || [ "$old" != "$BH_MILESTONE_PARENT" ] ||
+                   [ "$actual" != "$BH_MILESTONE_TREE" ]; then
+                    echo 'A Git hook changed the reviewed milestone tree or branch.' >&2
+                    exit 1
+                fi ;;
+        esac
+    done <<EOF
+$updates
+EOF
+fi
+hook="$BH_MILESTONE_HOOKS/reference-transaction"
+if [ -x "$hook" ]; then
+    printf '%s\n' "$updates" | "$hook" "$@"
+fi
+"""
+
+
+def _read_index(index: Path) -> bytes | None:
+    try:
+        return index.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _install_hook_index(index: Path, staged: Path, previous: bytes | None) -> None:
+    lock = index.with_name(index.name + ".lock")
+    try:
+        output = lock.open("xb")
+    except FileExistsError:
+        return  # Another Git operation owns the index.
+    installed = False
+    try:
+        with output:
+            if _read_index(index) != previous:
+                return  # Preserve staging work saved while hooks were running.
+            output.write(staged.read_bytes())
+        os.replace(lock, index)
+        installed = True
+    finally:
+        if not installed:
+            lock.unlink(missing_ok=True)
+
+
+@contextmanager
+def guarded_hook_index(
+    workspace: Path, runner: Callable[..., Any],
+) -> Iterator[tuple[list[str], dict[str, str] | None]]:
+    """Isolate hook staging and let Git reject a changed tree before updating refs."""
+    from blackhole_agent.unbound import git_text
+
+    original = Path(git_text(workspace, ["git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+                             command_runner=runner))
+    names = ("pre-commit", "prepare-commit-msg", "commit-msg")
+    if not any(os.access(original / name, os.X_OK) and (original / name).is_file() for name in names):
+        yield [], None
+        return
+
+    index = git_index_path(workspace, runner)
+    with tempfile.TemporaryDirectory(prefix="bh-milestone-hooks-") as directory:
+        scratch = Path(directory)
+        staged = scratch / "index"
+        try:
+            shutil.copy2(index, staged)
+        except FileNotFoundError:
+            pass
+        previous = _read_index(staged)
+        hooks = scratch / "hooks"
+        hooks.mkdir()
+        for path in original.iterdir():
+            if path.name != "reference-transaction" and path.is_file() and os.access(path, os.X_OK):
+                wrapper = hooks / path.name
+                wrapper.write_bytes(_FORWARD_HOOK.encode())
+                wrapper.chmod(0o755)
+        guard = hooks / "reference-transaction"
+        guard.write_bytes(_GUARD_REFERENCE.encode())
+        guard.chmod(0o755)
+        yield ["-c", f"core.hooksPath={hooks.as_posix()}"], {
+            **os.environ,
+            "GIT_INDEX_FILE": str(staged),
+            "BH_MILESTONE_HOOKS": original.as_posix(),
+            "BH_MILESTONE_REF": git_text(workspace, ["git", "rev-parse", "--symbolic-full-name", "HEAD"],
+                                         command_runner=runner),
+        }
+        if staged.is_file():
+            _install_hook_index(index, staged, previous)
 
 
 def poison_tree_walking_git_add(
