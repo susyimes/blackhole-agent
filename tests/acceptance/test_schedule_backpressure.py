@@ -1,18 +1,15 @@
+# replay-input: tests/acceptance/test_schedule_ownership.py
 """Run three daily timers behind one real foreground tool and replace the scheduler."""
 
 import json
-import os
-import queue
-import subprocess
-import sys
+import runpy
 import tempfile
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from urllib.request import Request, urlopen
+
+from blackhole_agent import capability_service as service
 
 CAPABILITY = "capability.absorbed-timer-witness"
 TOOL = """import json, os, sys, time
@@ -44,42 +41,16 @@ def install_tool(root):
     }), encoding="utf-8")
 
 
-@contextmanager
-def server(root, *flags):
-    import blackhole_agent
-
-    env = {key: value for key, value in os.environ.items() if not key.startswith("BLACKHOLE_")}
-    env.update(PYTHONPATH=str(Path(blackhole_agent.__file__).resolve().parents[1]), PYTHONUTF8="1")
-    command = [sys.executable, "-m", "blackhole_agent.capability_service", "serve", "--root", str(root),
-               "--port", "0", "--max-inflight", "1", *flags]
-    with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-        try:
-            lines = queue.Queue()
-            threading.Thread(target=lambda: lines.put(process.stdout.readline()), daemon=True).start()
-            port = json.loads(lines.get(timeout=15))["listening"]
-            yield f"http://127.0.0.1:{port}"
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=10)
+fixture = Path(service.__file__).resolve().parents[2] / "tests/acceptance/test_schedule_ownership.py"
+helpers = runpy.run_path(str(fixture))
+server, until = helpers["live_service"], helpers["_until"]
 
 
 def call(url, method="GET", payload=None, expected=200):
-    data = json.dumps(payload).encode() if payload is not None else None
-    request = Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
-    with urlopen(request, timeout=50) as response:
-        if response.status != expected:
-            raise RuntimeError(f"{method} {url} returned {response.status}")
-        return json.load(response)
-
-
-def until(read, ready, timeout=12):
-    deadline = time.monotonic() + timeout
-    while True:
-        value = read()
-        if ready(value) or time.monotonic() >= deadline:
-            return value
-        time.sleep(0.05)
+    status, body = service._http_request(method, url, payload, timeout=50)
+    if status != expected:
+        raise RuntimeError(f"{method} {url} returned {status}")
+    return body
 
 
 def records(url):
@@ -95,14 +66,16 @@ def observe(root, evidence):
     install_tool(root)
     artifacts = root / ".blackhole-agent" / "invocation-artifacts"
     body = {"capability_id": CAPABILITY, "input": {"label": "foreground"}}
-    with server(root) as foreground, ThreadPoolExecutor(1) as client:
+    with server(root, "--max-inflight", "1") as instance, ThreadPoolExecutor(1) as client:
+        foreground = instance["url"]
         running = client.submit(call, foreground + "/invoke", "POST", body)
         marker = until(lambda: next(artifacts.glob("*/*-foreground.started"), None), lambda path: path or running.done())
         if marker is None:
             raise RuntimeError(f"foreground tool produced no effect: {running.result(timeout=5)}")
         release = marker.parent / "release"
         try:
-            with server(root, "--schedule") as owner:
+            with server(root, "--max-inflight", "1", "--schedule") as instance:
+                owner = instance["url"]
                 created = {}
                 for label in ("first", "cancel", "last"):
                     timer = {"capability_id": CAPABILITY, "input": {"label": label}, "every_seconds": 86400}
@@ -110,7 +83,8 @@ def observe(root, evidence):
                 time.sleep(0.7)  # Allow several scheduler polls while capacity is occupied.
                 evidence["before_exit"] = snapshot(records(owner), created)
                 call(owner + "/schedules/" + created["cancel"]["schedule_id"], "DELETE")
-            with server(root, "--schedule") as successor:
+            with server(root, "--max-inflight", "1", "--schedule") as instance:
+                successor = instance["url"]
                 health = until(lambda: call(successor + "/health"), lambda h: h.get("scheduler_role") == "owner")
                 evidence["occupied"] = [health["scheduler_role"], health["inflight"], health["max_inflight"]]
                 evidence["after_restart"] = snapshot(records(successor), created)

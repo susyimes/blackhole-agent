@@ -1,10 +1,4 @@
-"""Real HTTP peers must not overlap scheduled tools sharing a service root.
-
-The tool emits timestamped reports through the ordinary artifact surface.
-The same script runs unchanged against baseline and candidate source. An
-unmet outcome returns JSON passed=false and exits zero, without assertions
-on source, ledger flags, or a builtin proof.
-"""
+"""Real HTTP peers must not overlap scheduled tools sharing a service root."""
 
 from __future__ import annotations
 
@@ -15,9 +9,10 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from urllib import request
-from urllib.error import HTTPError
+
+from blackhole_agent import capability_service as service
 
 CAPABILITY = "capability.absorbed-schedule-reporter"
 TOOL = """import json, sys, tempfile, time, uuid
@@ -40,36 +35,23 @@ def _write_tool(root: Path) -> None:
         "command": ["python", "tool.py"], "requires": ["label", "seconds"], "provides": ["echo"],
         "cases": [{"input": {"label": word, "seconds": 0}, "expect": {"echo": word}} for word in ("a", "b")],
     }), encoding="utf-8")
-    entry = {
-        "id": CAPABILITY, "name": "schedule reporter", "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "python -c pass", "dependencies": [], "behavior_paths": [],
-        "capability_delta": "", "tags": [], "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z", "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
     (root / "capabilities" / "ledger.json").write_text(json.dumps({
-        "schema_version": 1, "updated_at": "", "capabilities": {CAPABILITY: entry},
+        "schema_version": 1, "capabilities": {CAPABILITY: {"id": CAPABILITY, "last_proof_exit_code": 0}},
     }), encoding="utf-8")
 
 
 def _request(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
-    data = None if payload is None else json.dumps(payload).encode()
-    req = request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
-    try:
-        with request.urlopen(req, timeout=15) as response:
-            return response.status, json.loads(response.read())
-    except HTTPError as exc:
-        return exc.code, json.loads(exc.read())
+    return service._http_request(method, url, payload, timeout=15)
 
 
-def _start(src: Path, root: Path) -> dict:
+def _start(root: Path, *flags: str) -> dict:
     env = {key: value for key, value in os.environ.items() if not key.startswith("BLACKHOLE_")}
+    src = Path(service.__file__).resolve().parents[1]
     env.update(PYTHONPATH=str(src), PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     log = tempfile.TemporaryFile()
     process = subprocess.Popen(
         [sys.executable, "-m", "blackhole_agent.capability_service", "serve", "--root", str(root),
-         "--port", "0", "--schedule"],
+         "--port", "0", *flags],
         stdout=subprocess.PIPE, stderr=log, env=env, text=True,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
@@ -80,7 +62,8 @@ def _start(src: Path, root: Path) -> dict:
     reader.join(timeout=20)
     try:
         ready = json.loads(lines[0]) if lines else {}
-        result["url"] = f"http://127.0.0.1:{ready['listening']}"
+        result["port"] = ready["listening"]
+        result["url"] = f"http://127.0.0.1:{result['port']}"
     except (ValueError, KeyError):
         _stop(result)
         raise RuntimeError("HTTP service did not report readiness") from None
@@ -95,6 +78,15 @@ def _stop(server: dict) -> None:
     if process.stdout:
         process.stdout.close()
     server["log"].close()
+
+
+@contextmanager
+def live_service(root: Path, *flags: str):
+    server = _start(root, *flags)
+    try:
+        yield server
+    finally:
+        _stop(server)
 
 
 def _until(read, predicate, *, timeout: float = 18):
@@ -140,20 +132,17 @@ def _execution_count(root: Path) -> int:
 
 
 def main() -> dict:
-    from blackhole_agent import capability_service
-
     observed = {}
     servers = []
     scratch = tempfile.TemporaryDirectory(prefix="blackhole-schedule-ownership-")
     try:
-        src = Path(capability_service.__file__).resolve().parents[1]
         root = Path(scratch.name) / "repo"
         _write_tool(root)
-        owner = _start(src, root)
+        owner = _start(root, "--schedule")
         servers.append(owner)
         slow = _schedule(owner["url"], "overlap", 4, 1)
         _until(lambda: _record(owner["url"], slow), lambda row: row.get("last_status") == "running")
-        standby = _start(src, root)
+        standby = _start(root, "--schedule")
         servers.append(standby)
         observed["status_after_standby_start"] = _record(standby["url"], slow).get("last_status")
         _until(lambda: _reports(root, "overlap"), lambda rows: len(rows) >= 2)
@@ -176,10 +165,7 @@ def main() -> dict:
                 downloaded.get(key) == reports[0][key] for key in ("id", "start", "end", "label")
             )
 
-        # Exit the owner between fires; the standby must continue this
-        # existing schedule, preserving its saved output and run count.
-        # Leave ample room for sandbox setup/teardown before the next fire,
-        # so this tests an idle-owner exit rather than an uncertain run.
+        # Leave enough time between fires to test an idle-owner exit.
         quick = _schedule(owner["url"], "failover", 0.05, 8)
         completed = _until(lambda: _record(owner["url"], quick), lambda row: row.get("last_status") == "completed")
         count = completed.get("run_count", 0)
@@ -199,7 +185,7 @@ def main() -> dict:
         _stop(standby)
         servers.remove(standby)
         after_crash = _execution_count(root)
-        successor = _start(src, root)
+        successor = _start(root, "--schedule")
         servers.append(successor)
         time.sleep(1.4)
         interrupted = _record(successor["url"], uncertain)

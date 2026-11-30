@@ -1,9 +1,7 @@
 """Durable interval jobs for the opt-in HTTP schedules API.
 
-One elected owner starts due jobs in deadline order as governed tool slots
-become available. Waiting jobs retain their deadlines across ownership changes.
-Completed governed invocations commit their result before returning control.
-A successor pauses reserved fires whose effects are still uncertain.
+One elected owner starts due jobs in deadline order and retries failed outcome writes.
+A successor pauses reserved fires whose outcomes are still uncertain.
 """
 
 from __future__ import annotations
@@ -126,6 +124,7 @@ class SchedulePlane:
         self._dispatch_lock = threading.Lock()
         self._guard: ExitStack | None = None
         self._in_flight: set[str] = set()
+        self._deferred: dict[str, tuple[Any, ...]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         if self.enabled:
@@ -294,6 +293,9 @@ class SchedulePlane:
         with self._dispatch_lock:
             if self._stop.is_set() or not self._acquire_ownership():
                 return 0
+            with self._lock:
+                for schedule_id in tuple(self._deferred):
+                    self._write_outcome(schedule_id)
             moment = time.time() if now is None else float(now)
             started = 0
             for schedule_id in self._due(moment):
@@ -305,7 +307,7 @@ class SchedulePlane:
 
     def _start_due(self, schedule_id: str, now: float | None) -> bool:
         with self._lock:
-            if schedule_id in self._in_flight:
+            if schedule_id in self._in_flight or schedule_id in self._deferred:
                 return False
         with ExitStack() as pending:
             slot = ADMISSION.sequence(self.root)
@@ -356,6 +358,8 @@ class SchedulePlane:
     def _release_if_idle(self) -> None:
         with self._lock:
             if not self._in_flight:
+                # The next owner must treat any still-unwritten outcomes as uncertain.
+                self._deferred.clear()
                 self._release_ownership()
 
     def _loop(self) -> None:
@@ -412,13 +416,21 @@ class SchedulePlane:
         invocation_id: str | None = None,
     ) -> None:
         output_text = None if output is None else json.dumps(output, sort_keys=True, separators=(",", ":"))
-        with self._lock, self._database() as connection:
-            connection.execute(
-                "UPDATE schedules SET last_status = ?, last_error = ?, last_output = ?, "
-                "last_invocation_id = ?, last_run_at = ?, run_count = run_count + 1 "
-                "WHERE schedule_id = ? AND last_status = 'running'",
-                (status, error, output_text, invocation_id, time.time(), schedule_id),
-            )
+        with self._lock:
+            self._deferred[schedule_id] = (status, error, output_text, invocation_id, time.time(), schedule_id)
+            self._write_outcome(schedule_id)
+
+    def _write_outcome(self, schedule_id: str) -> None:
+        try:
+            with self._database() as connection:
+                connection.execute(
+                    "UPDATE schedules SET last_status = ?, last_error = ?, last_output = ?, "
+                    "last_invocation_id = ?, last_run_at = ?, run_count = run_count + 1 "
+                    "WHERE schedule_id = ? AND last_status = 'running'", self._deferred[schedule_id],
+                )
+        except (sqlite3.Error, OSError):
+            return  # The live owner retries this write without invoking the tool again.
+        del self._deferred[schedule_id]
 
     def _due(self, now: float) -> list[str]:
         with self._lock, self._database() as connection:

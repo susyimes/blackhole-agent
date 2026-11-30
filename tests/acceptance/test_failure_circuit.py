@@ -1,18 +1,12 @@
+# replay-input: tests/acceptance/test_schedule_ownership.py
 """Exercise the persisted circuit through HTTP, with overlapping real tool runs."""
 
 import json
-import os
-import queue
-import subprocess
-import sys
+import runpy
 import tempfile
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 from blackhole_agent import capability_service
 
@@ -52,32 +46,12 @@ def setup(root):
     (caps / "ledger.json").write_text(json.dumps({"schema_version": 1, "capabilities": ledger}), encoding="utf-8")
 
 
-@contextmanager
-def server(root):
-    env = {key: value for key, value in os.environ.items() if not key.startswith("BLACKHOLE_")}
-    env["PYTHONPATH"] = str(Path(capability_service.__file__).resolve().parents[1])
-    with subprocess.Popen(
-        [sys.executable, "-m", "blackhole_agent.capability_service", "serve", "--root", str(root),
-         "--port", "0", "--max-inflight", "8"], cwd=root, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as process:
-        try:
-            ready = queue.Queue()
-            threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True).start()
-            yield f"http://127.0.0.1:{json.loads(ready.get(timeout=15))['listening']}"
-        finally:
-            process.kill()
-            process.wait(timeout=5)
+fixture = Path(capability_service.__file__).resolve().parents[2] / "tests/acceptance/test_schedule_ownership.py"
+server = runpy.run_path(str(fixture))["live_service"]
 
 
 def request(url, data=None):
-    body = json.dumps(data).encode() if data is not None else None
-    try:
-        response = urlopen(Request(url, data=body, headers={"Content-Type": "application/json"}), timeout=35)
-    except HTTPError as error:
-        response = error
-    with response:
-        return response.status, json.load(response)
+    return capability_service._http_request("GET" if data is None else "POST", url, data, timeout=35)
 
 
 def invoke(url, text, ident=PRIMARY):
@@ -109,7 +83,9 @@ def release(held):
 
 def observe(root, observed):
     journal = root / ".blackhole-agent" / "invocation-history.jsonl"
-    with server(root) as owner, server(root) as peer, ThreadPoolExecutor(max_workers=3) as pool:
+    with server(root, "--max-inflight", "8") as primary, server(root, "--max-inflight", "8") as replica, \
+            ThreadPoolExecutor(max_workers=3) as pool:
+        owner, peer = primary["url"], replica["url"]
         status, health = request(peer + "/health")
         observed["health"] = [status, health.get("failure_circuit"), health.get("failure_circuit_threshold")]
         observed["ordinary_reset"] = [invoke(peer, text)[0] for text in ("fail", "fail", "ok")]
@@ -134,7 +110,8 @@ def observe(root, observed):
         finally:
             for _, marker in held:
                 marker.touch()
-    with server(root) as restarted:
+    with server(root, "--max-inflight", "8") as replacement:
+        restarted = replacement["url"]
         observed["persisted"] = [circuit(restarted), invoke(restarted, "blocked")[0]]
         observed["restart_close"] = circuit(restarted, close=True)
         status, result = invoke(restarted, "recovered")

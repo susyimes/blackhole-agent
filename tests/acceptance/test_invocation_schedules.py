@@ -1,21 +1,18 @@
 # replay-input: capabilities/absorbed/text-reverser
+# replay-input: tests/acceptance/test_schedule_ownership.py
 """Lose a schedule creation response and retry through live service replicas."""
 
 import json
-import os
-import queue
+import runpy
 import shutil
-import subprocess
-import sys
 import tempfile
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 
-from blackhole_agent.capability_service import _http_request_ex
+from blackhole_agent import capability_service as service
 
 KEY = {"Idempotency-Key": "daily-report"}
 TOOL = "capability.absorbed-text-reverser"
@@ -23,28 +20,13 @@ PAYLOAD = {"capability_id": TOOL, "input": {"raw_text": "night train"}, "every_s
 EXPECTED = {"reversed_text": "niart thgin"}
 
 
-@contextmanager
-def server(root, *flags):
-    import blackhole_agent
-
-    env = {key: value for key, value in os.environ.items() if not key.startswith("BLACKHOLE_")}
-    env.update(PYTHONPATH=str(Path(blackhole_agent.__file__).resolve().parents[1]), PYTHONUTF8="1")
-    command = [sys.executable, "-m", "blackhole_agent.capability_service", "serve", "--port", "0",
-               "--root", str(root), *flags]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as process:
-        try:
-            ready = queue.Queue()
-            threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True).start()
-            yield json.loads(ready.get(timeout=15))["listening"]
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=10)
+fixture = Path(service.__file__).resolve().parents[2] / "tests/acceptance/test_schedule_ownership.py"
+server = runpy.run_path(str(fixture))["live_service"]
 
 
 def call(port, method="GET", suffix="", payload=None, headers=None):
-    return _http_request_ex(method, f"http://127.0.0.1:{port}/schedules{suffix}",
-                            payload, headers=headers, timeout=10)
+    return service._http_request_ex(method, f"http://127.0.0.1:{port}/schedules{suffix}",
+                                    payload, headers=headers, timeout=10)
 
 
 def completed(port):
@@ -63,14 +45,13 @@ def retry(port, payload=PAYLOAD, headers=KEY):
 
 
 def observe(root, evidence):
-    import blackhole_agent
-
     tool = Path("capabilities/absorbed/text-reverser")
-    shutil.copytree(Path(blackhole_agent.__file__).resolve().parents[2] / tool, root / tool)
+    shutil.copytree(fixture.parents[2] / tool, root / tool)
     (root / "capabilities/ledger.json").write_text(json.dumps({
         "schema_version": 1, "capabilities": {TOOL: {"id": TOOL, "last_proof_exit_code": 0}},
     }), encoding="utf-8")
-    with server(root, "--schedule") as original, server(root, "--schedule") as peer:
+    with server(root, "--schedule") as primary, server(root, "--schedule") as replica:
+        original, peer = primary["port"], replica["port"]
         with closing(HTTPConnection("127.0.0.1", original, timeout=10)) as disconnected:
             disconnected.request("POST", "/schedules", json.dumps(PAYLOAD), KEY)
         first = completed(peer)
@@ -85,7 +66,8 @@ def observe(root, evidence):
         evidence["jobs_after_retries"] = [
             [r["schedule_id"], r["run_count"], r["last_invocation_id"], r["last_output"]] for r in rows
         ]
-    with server(root, "--schedule") as restarted:
+    with server(root, "--schedule") as second:
+        restarted = second["port"]
         evidence["restart_retry"] = retry(restarted)
         evidence["conflict"] = retry(restarted, {**PAYLOAD, "every_seconds": 43200})[0]
         evidence["delete"] = call(restarted, "DELETE", "/" + ident)[0]

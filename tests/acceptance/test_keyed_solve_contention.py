@@ -1,15 +1,12 @@
+# replay-input: tests/acceptance/test_schedule_ownership.py
 """Issue and deliver one ticket under competing load, then retry after a server restart."""
 
 import json
-import os
-import queue
-import subprocess
-import sys
+import runpy
 import tempfile
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 
 from blackhole_agent import capability_service as service
@@ -51,21 +48,8 @@ def install(root):
     (root / 'capabilities/ledger.json').write_text(json.dumps({'capabilities': entries}), encoding='utf-8')
 
 
-@contextmanager
-def server(root):
-    env = {k: v for k, v in os.environ.items() if not k.startswith('BLACKHOLE_')}
-    env.update(PYTHONPATH=str(Path(service.__file__).resolve().parents[1]), PYTHONUTF8='1')
-    cmd = [sys.executable, '-m', 'blackhole_agent.capability_service', 'serve',
-           '--port', '0', '--max-inflight', '1', '--root', str(root)]
-    with subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-        try:
-            ready = queue.Queue()
-            threading.Thread(target=lambda: ready.put(proc.stdout.readline()), daemon=True).start()
-            port = json.loads(ready.get(timeout=15))['listening']
-            yield f'http://127.0.0.1:{port}'
-        finally:
-            proc.kill()
-            proc.wait(timeout=10)
+fixture = Path(service.__file__).resolve().parents[2] / "tests/acceptance/test_schedule_ownership.py"
+server = runpy.run_path(str(fixture))["live_service"]
 
 
 def solve(url, transport):
@@ -102,7 +86,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='ticket-desk-') as tmp, ThreadPoolExecutor(max_workers=1) as worker:
         root = Path(tmp)
         install(root)
-        with server(root) as url:
+        with server(root, "--max-inflight", "1") as instance:
+            url = instance["url"]
             for transport in ('http', 'mcp'):
                 row = observed[transport] = {}
                 with peer.slot(root):
@@ -129,7 +114,8 @@ def main():
                                 row['peer_admitted_between_steps'] = True
                                 break
                     row['first'] = attempt.result(timeout=20)
-        with server(root) as replacement:
+        with server(root, "--max-inflight", "1") as instance:
+            replacement = instance["url"]
             for transport, row in observed.items():
                 row['retry'] = solve(replacement, transport)
                 with peer.slot(root):
