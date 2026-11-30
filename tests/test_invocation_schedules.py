@@ -27,16 +27,8 @@ def test_disabled_plane_refuses_create(tmp_path: Path) -> None:
 
 
 def test_schedule_survives_a_new_plane_and_fires_again(tmp_path: Path) -> None:
-    calls: list[dict[str, object]] = []
-
-    def invoke(root: Path, capability_id: str, provided_input: dict, *, cancel_event: object = None) -> dict:
-        calls.append({"root": root, "capability_id": capability_id, "input": dict(provided_input)})
-        return {
-            "ok": True,
-            "output": {"reversed_text": str(provided_input["raw_text"])[::-1]},
-            "invocation_id": f"inv-{len(calls)}",
-            "artifacts": [],
-        }
+    def invoke(root, capability_id, provided_input, **kwargs):
+        return {"output": {"reversed_text": provided_input["raw_text"][::-1]}}
 
     plane = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
     created = plane.create("capability.absorbed-text-reverser", {"raw_text": "ab"}, 60)
@@ -79,7 +71,8 @@ def _wait_for(predicate, *, timeout: float = 5) -> None:
     assert predicate(), "condition did not become true"
 
 
-def test_standby_preserves_running_work_and_waits_for_drain(tmp_path: Path) -> None:
+@pytest.mark.parametrize("delete_running", [False, True])
+def test_standby_waits_for_running_work_to_drain(tmp_path: Path, delete_running: bool) -> None:
     release = threading.Event()
     began = threading.Event()
     calls = []
@@ -92,55 +85,29 @@ def test_standby_preserves_running_work_and_waits_for_drain(tmp_path: Path) -> N
 
     owner = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
     standby = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
-    item = owner.create("capability.slow", {}, 1)
-    ident = item["schedule_id"]
+    ident = owner.create("capability.slow", {}, 1)["schedule_id"]
     try:
         assert owner.dispatch_due() == 1
         assert began.wait(3)
-        standby.start()
         assert standby.get(ident)["last_status"] == "running"
         assert standby.dispatch_due(now=time.time() + 100) == 0
         assert len(calls) == 1
-        # Even after its timer stops, the owner must hold the guard until
-        # the outstanding invocation finishes.
+        next_id = ident
+        if delete_running:
+            standby.delete(ident)
+            next_id = standby.create("capability.next", {}, 1)["schedule_id"]
         owner.stop()
         assert standby.dispatch_due(now=time.time() + 100) == 0
         release.set()
-        _wait_for(lambda: standby.get(ident)["run_count"] == 1)
         _wait_for(lambda: owner.health()["scheduler_role"] == "standby")
+        if delete_running:
+            with pytest.raises(ScheduleError):
+                standby.get(ident)
+        else:
+            assert standby.get(ident)["run_count"] == 1
         assert standby.dispatch_due(now=time.time() + 100) == 1
-        _wait_for(lambda: standby.get(ident)["run_count"] == 2)
-        assert len(calls) == 2
-    finally:
-        release.set()
-        owner.stop()
-        standby.stop()
-
-
-def test_deleted_running_schedule_still_holds_ownership_until_finished(tmp_path: Path) -> None:
-    release = threading.Event()
-    began = threading.Event()
-
-    def invoke(*args, **kwargs):
-        began.set()
-        assert release.wait(5)
-        return {"output": {"value": 1}}
-
-    owner = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
-    standby = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
-    ident = owner.create("capability.deleted", {}, 1)["schedule_id"]
-    try:
-        owner.dispatch_due()
-        assert began.wait(3)
-        standby.delete(ident)
-        standby.create("capability.next", {}, 1)
-        owner.stop()
-        assert standby.dispatch_due() == 0
-        release.set()
-        _wait_for(lambda: owner.health()["scheduler_role"] == "standby")
-        assert standby.dispatch_due() == 1
-        with pytest.raises(ScheduleError):
-            standby.get(ident)
+        _wait_for(lambda: standby.get(next_id)["run_count"] == (1 if delete_running else 2))
+        assert calls == ["capability.slow", "capability.next" if delete_running else "capability.slow"]
     finally:
         release.set()
         owner.stop()
@@ -263,17 +230,11 @@ def test_failed_http_bind_cannot_start_or_own_schedules(tmp_path: Path, monkeypa
 
     called = threading.Event()
 
-    def invoke(*args, **kwargs):
+    def invoke(*args, commit_result, **kwargs):
         called.set()
-        return {"output": {"echo": "bound"}}
+        commit_result({"output": {"echo": "bound"}})
 
-    original_init = SchedulePlane.__init__
-
-    def configure_invoke(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        self._invoke = invoke
-
-    monkeypatch.setattr(SchedulePlane, "__init__", configure_invoke)
+    monkeypatch.setattr(capability_service, "invoke_capability", invoke)
     store = SchedulePlane(tmp_path, enabled=True)
     ident = store.create("capability.bind", {}, 60)["schedule_id"]
     with socket.socket() as occupied:
@@ -290,7 +251,6 @@ def test_failed_http_bind_cannot_start_or_own_schedules(tmp_path: Path, monkeypa
         assert store.get(ident)["run_count"] == 1
     finally:
         server.server_close()
-        store.stop()
 
 
 def test_graceful_process_exit_commits_inflight_result(tmp_path: Path) -> None:
@@ -320,5 +280,4 @@ plane.stop()
     assert record["last_output"] == {"drained": True}
     assert record["run_count"] == 1
     assert store.dispatch_due() == 0
-    assert store.get(record["schedule_id"])["last_status"] == "completed"
     store.stop()

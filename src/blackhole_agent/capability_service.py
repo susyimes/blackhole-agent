@@ -926,6 +926,8 @@ def accept_schedule_post(
     plane: SchedulePlane,
     body: Mapping[str, Any],
     root: Path,
+    *,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Create a persisted interval schedule after validating the target tool."""
 
@@ -936,19 +938,17 @@ def accept_schedule_post(
     capability_id = body.get("capability_id")
     if not isinstance(capability_id, str) or not capability_id.strip():
         raise ScheduleError(400, "capability_id must be a non-empty string")
-    if not tool_is_allowed(capability_id):
-        raise ScheduleError(403, TOOL_NOT_ALLOWED, extra={"capability_id": capability_id})
-    if capability_id not in load_invocable_capabilities(root):
-        raise ScheduleError(404, f"unknown or non-invocable capability: {capability_id}")
-    provided_input = body.get("input") if "input" in body else {}
-    return plane.create(capability_id, provided_input, body.get("every_seconds"))
 
+    def validate_tool(ident: str) -> None:
+        if not tool_is_allowed(ident):
+            raise ScheduleError(403, TOOL_NOT_ALLOWED, extra={"capability_id": ident})
+        if ident not in load_invocable_capabilities(root):
+            raise ScheduleError(404, f"unknown or non-invocable capability: {ident}")
 
-def list_schedule_records(plane: SchedulePlane) -> dict[str, Any]:
-    """Return the public schedule collection for ``GET /schedules``."""
-
-    items = plane.list_schedules()
-    return {"ok": True, "count": len(items), "schedules": items}
+    return plane.create(
+        capability_id, body.get("input", {}), body.get("every_seconds"),
+        idempotency_key=idempotency_key, validate_tool=validate_tool,
+    )
 
 
 def import_bundle_http_request(root: Path, body: Mapping[str, Any], *, enabled: bool) -> dict[str, Any]:
@@ -2687,7 +2687,11 @@ def build_server(
             if name is None:
                 return False
             try:
-                result = schedule_plane.get(name) if name else list_schedule_records(schedule_plane)
+                if name:
+                    result = schedule_plane.get(name)
+                else:
+                    items = schedule_plane.list_schedules()
+                    result = {"ok": True, "count": len(items), "schedules": items}
             except ScheduleError as exc:
                 _json_response(self, exc.status, exc.payload)
                 return True
@@ -2724,15 +2728,22 @@ def build_server(
             body = self._read_json_object()
             if body is None:
                 return True
+            keys = self.headers.get_all("Idempotency-Key", [])
+            if keys and (reconcile or len(keys) != 1):
+                _json_response(self, 400, {"ok": False, "error": "send one Idempotency-Key on schedule creation"})
+                return True
             try:
                 if reconcile:
                     result = schedule_plane.reconcile(name, body.get("interruption_id"))
                 else:
-                    result = accept_schedule_post(schedule_plane, body, service_root)
-            except ScheduleError as exc:
+                    result = accept_schedule_post(
+                        schedule_plane, body, service_root, idempotency_key=keys[0] if keys else None,
+                    )
+            except (ScheduleError, ReceiptError) as exc:
                 _json_response(self, exc.status, exc.payload)
                 return True
-            _json_response(self, 200 if reconcile else 201, result)
+            replayed = result.pop("idempotency_replayed", False) if keys else None
+            _json_response(self, 200 if reconcile or replayed else 201, result, replayed=replayed)
             return True
 
         def _handle_schedule_delete(self, path: str) -> bool:

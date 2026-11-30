@@ -43,14 +43,11 @@ input. A missing key returns 404.
 | `receipt_store_unavailable` | Persistence failed. HTTP 503 may occur before execution or while recording its result. Keep the same key when checking recovery. |
 
 Keys accept 1–128 ASCII letters, digits, `.`, `_`, `:`, and `-`. Empty,
-invalid, or multiple key headers return 400. The header is supported on
-`POST /invoke` and `POST /solve`. A solve key binds initial state plus goal,
+invalid, or multiple key headers return 400 on supported routes. A solve key binds initial state plus goal,
 so a dropped declarative solve can be retried without running the planned
 program twice. MCP `tools/call` (including `solve_goal`) uses
 `_meta.idempotencyKey` against the same receipt store; a replayed MCP
-result includes `_meta.idempotencyReplayed: true`. Sending the header to
-another POST route returns 400 instead of implying retry protection.
-Unkeyed requests retain their existing behavior.
+result includes `_meta.idempotencyReplayed: true`.
 
 A keyed HTTP or MCP solve reserves one execution slot when its first tool
 starts and holds it across the remaining steps. If the service is already
@@ -78,3 +75,17 @@ starts independent service processes, executes an actual append tool,
 drops a response, and kills a service after an append. It checks effects
 and HTTP responses without reading the receipt database. The same probe
 fails behaviorally against the pre-change implementation.
+
+## Retrying schedule creation
+
+With interval schedules enabled, send a stable `Idempotency-Key` on
+`POST /schedules`. The first request returns HTTP 201. An identical retry
+returns HTTP 200, the current record for the same schedule ID, and
+`Idempotency-Replayed: true`. The key binds the capability ID, input, and
+interval. A different definition with the same key returns HTTP 409.
+
+After deletion, retrying the same creation returns HTTP 410 with the
+cancelled schedule ID. Use a new key for a new schedule. Schedule keys have
+their own namespace and are committed with their schedule in
+`<root>/.blackhole-agent/invocation-schedules.sqlite3` so replicas can resolve
+retries after a lost response or restart.

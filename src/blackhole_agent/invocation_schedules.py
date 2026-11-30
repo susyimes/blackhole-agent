@@ -23,6 +23,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from blackhole_agent.file_guard import try_file_guard
 from blackhole_agent.invocation_admission import ADMISSION, AdmissionLimited, AdmissionSequence
+from blackhole_agent.invocation_receipts import payload_digest, validate_key
 
 SCHEMA_VERSION = 1
 SCHEDULE_ENV = "BLACKHOLE_SCHEDULE"
@@ -72,14 +73,10 @@ def parse_schedules_path(path: str) -> str | None:
     """Return ``''`` for the collection, an id for ``/schedules/{id}``, or None."""
 
     raw = str(path or "").split("?", 1)[0]
-    if raw in {SCHEDULES_PATH, f"{SCHEDULES_PATH}/"}:
+    if raw == SCHEDULES_PATH:
         return ""
-    if not raw.startswith(SCHEDULES_PATH_PREFIX):
-        return None
-    rest = raw[len(SCHEDULES_PATH_PREFIX) :]
-    if not rest or "/" in rest:
-        return None
-    return rest
+    name = raw.removeprefix(SCHEDULES_PATH_PREFIX)
+    return name if name != raw and "/" not in name else None
 
 
 def public_schedule_record(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -178,6 +175,9 @@ class SchedulePlane:
         capability_id: str,
         provided_input: Mapping[str, Any],
         every_seconds: Any,
+        *,
+        idempotency_key: str | None = None,
+        validate_tool: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         if not self.enabled:
             raise ScheduleError(400, "schedules_disabled")
@@ -188,7 +188,7 @@ class SchedulePlane:
             raise ScheduleError(422, "input must be a JSON object")
         try:
             interval = int(every_seconds)
-        except (TypeError, ValueError) as exc:
+        except (OverflowError, TypeError, ValueError) as exc:
             raise ScheduleError(400, "every_seconds must be an integer") from exc
         if isinstance(every_seconds, bool) or interval < MIN_EVERY_SECONDS or interval > MAX_EVERY_SECONDS:
             raise ScheduleError(
@@ -198,7 +198,25 @@ class SchedulePlane:
         schedule_id = uuid.uuid4().hex
         payload = {str(key): value for key, value in provided_input.items()}
         input_text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        digest = None
+        if idempotency_key is not None:
+            validate_key(idempotency_key)
+            digest = payload_digest([ident, payload, interval])
         with self._lock, self._database() as connection:
+            if digest is not None:
+                prior = connection.execute(
+                    "SELECT s.*, k.schedule_id AS created_id, k.request_digest FROM schedule_creation_keys k "
+                    "LEFT JOIN schedules s ON s.schedule_id = k.schedule_id WHERE k.key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if prior is not None:
+                    if digest != prior["request_digest"]:
+                        raise ScheduleError(409, "idempotency_conflict")
+                    if prior["schedule_id"] is None:
+                        raise ScheduleError(410, "schedule_cancelled", {"schedule_id": prior["created_id"]})
+                    return {**public_schedule_record(self._row_to_record(prior)), "idempotency_replayed": True}
+            if validate_tool is not None:
+                validate_tool(ident)
             if connection.execute("SELECT COUNT(*) FROM schedules").fetchone()[0] >= MAX_SCHEDULES:
                 raise ScheduleError(429, "schedule_limit", extra={"max_schedules": MAX_SCHEDULES})
             now = time.time()
@@ -207,6 +225,11 @@ class SchedulePlane:
                 " VALUES (?, ?, ?, ?, ?, ?)",
                 (schedule_id, ident, input_text, interval, _iso_from_unix(now), now),
             )
+            if digest is not None:
+                # Keep this receipt after DELETE so a delayed retry cannot rearm the job.
+                connection.execute(
+                    "INSERT INTO schedule_creation_keys VALUES (?, ?, ?)", (idempotency_key, digest, schedule_id),
+                )
             return self._read_schedule(connection, schedule_id)
 
     def _checked_id(self, schedule_id: str) -> str:
@@ -466,6 +489,10 @@ def _schedule_database(path: Path, *, initialize: bool = False) -> Iterator[sqli
         connection.execute("PRAGMA synchronous=FULL")
         connection.execute("BEGIN IMMEDIATE")
         if initialize:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS schedule_creation_keys "
+                "(key TEXT PRIMARY KEY, request_digest TEXT NOT NULL, schedule_id TEXT NOT NULL)"
+            )
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS schedules (schedule_id TEXT PRIMARY KEY, capability_id TEXT NOT NULL, "
                 "input_json TEXT NOT NULL, every_seconds INTEGER NOT NULL, created_at TEXT NOT NULL, "
