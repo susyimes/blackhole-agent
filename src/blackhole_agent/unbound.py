@@ -31,7 +31,7 @@ import typer
 from rich.console import Console
 
 from blackhole_agent import validation_env
-from blackhole_agent.durable_state import durable_overlay_session
+from blackhole_agent.durable_state import OVERLAY_ENV, durable_overlay_session
 from blackhole_agent.process_capture import run_captured_process, run_text_command
 from blackhole_agent.process_lifetime import pid_is_running, process_started_after
 from blackhole_agent.behavior_acceptance import replay_behavior_acceptance
@@ -1607,13 +1607,9 @@ def replay_validation_command(
     *,
     timeout: float = VALIDATION_REPLAY_TIMEOUT_SECONDS,
     command_runner: Callable[..., Any] = subprocess.run,
+    durable_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Re-execute one agent-reported validation command under controller authority.
-
-    On Windows each replay selects a shell before the validation starts.
-    A true shell_fallback records selection of the agent shell for an
-    unclassified command. The receipt keeps the exit and output of that run.
-    """
+    """Replay one command in the selected shell and record its exit and output."""
 
     receipt: dict[str, Any] = {
         "command": command, "reported_exit_code": 0, "reproduced_exit_code": None,
@@ -1630,6 +1626,8 @@ def replay_validation_command(
     try:
         deadline = time.monotonic() + timeout
         overlay, run_command = split_posix_env_prefix(command) or (None, command)
+        if durable_root is not None:
+            overlay = {OVERLAY_ENV: str(durable_root), **(overlay or {})}
         environment = validation_env.validation_process_env(workspace, overlay)
         if command_runner is subprocess.run:
             argv = powershell_replay_argv(run_command)

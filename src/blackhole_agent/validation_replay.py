@@ -190,7 +190,9 @@ def reproduce_resilient(
         if remaining > 0 and not setup_error:
             token = replay_failure_archive.set(archive if retain else None)
             try:
-                return replay_validation_command(workspace, command, timeout=remaining, command_runner=command_runner)
+                return replay_validation_command(
+                    workspace, command, timeout=remaining, command_runner=command_runner, durable_root=Path(state_dir),
+                )
             finally:
                 replay_failure_archive.reset(token)
         return {
@@ -200,18 +202,22 @@ def reproduce_resilient(
         }
 
     replays = []
-    for command in commands:
-        witness = derived_witness_command(command) if not setup_error else ""
-        if witness:
-            witnessed = attempt(witness, witness_timeout, retain=False)
-            if witnessed.get("ok"):
-                replays.append({**witnessed, "original_command": command, "witnessed": True, "derived_witness": witness})
-                continue
-        original = attempt(command, timeout)
-        original["witnessed"] = False
-        if witness:
-            original["derived_witness"] = witness
-        replays.append(original)
+    # Keep outputs available to later commands in this batch, then discard them.
+    with tempfile.TemporaryDirectory(prefix="blackhole-validation-state-") as state_dir:
+        for command in commands:
+            witness = derived_witness_command(command) if not setup_error else ""
+            if witness:
+                witnessed = attempt(witness, witness_timeout, retain=False)
+                if witnessed.get("ok"):
+                    replays.append({
+                        **witnessed, "original_command": command, "witnessed": True, "derived_witness": witness,
+                    })
+                    continue
+            original = attempt(command, timeout)
+            original["witnessed"] = False
+            if witness:
+                original["derived_witness"] = witness
+            replays.append(original)
     return replays
 
 
