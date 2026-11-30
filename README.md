@@ -737,7 +737,9 @@ limits each run.
 
 The same command accepts a rejected Unbound `turn.json` with a recorded baseline and candidate
 tree. For a failed `python -m pytest [-q] FILE...` replay, it runs the original file selection in
-order at both snapshots and reports the original named failures in that context. New receipts
+order at both snapshots. When the receipt has no usable test summary, replay discovers the
+candidate's failing pytest phases and compares those same cases on the baseline. If the candidate
+replay yields no named failures, the command reports that and exits nonzero. New receipts
 keep both snapshots reachable across Git garbage collection using local
 `refs/blackhole-agent/rejected/` refs. The receipt lists the retained refs or records a retention
 error. Older receipts can be replayed while their Git objects are still available.

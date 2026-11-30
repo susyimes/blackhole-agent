@@ -148,10 +148,6 @@ def observe(root):
             "receipt_case_rows": fixture_rows, "exit": code}}
 
 
-def main():
-    with tempfile.TemporaryDirectory(prefix="promotion-replay-") as directory:
-        return observe(Path(directory))
-
-
 if __name__ == "__main__":
-    print(json.dumps(main()))
+    with tempfile.TemporaryDirectory(prefix="promotion-replay-") as directory:
+        print(json.dumps(observe(Path(directory))))

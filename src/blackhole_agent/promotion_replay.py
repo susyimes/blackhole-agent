@@ -138,8 +138,10 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
             worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
             process = run_captured_process([*command, str(worker), str(output)], input=json.dumps(request),
                                            cwd=tree, env=env, timeout=timeout, read_output=_output_tail)
-            if output.is_file() and process.returncode in (0, 1, 5):
-                return {**result, **json.loads(output.read_bytes()), "exit_code": process.returncode}
+            if output.is_file():
+                observed = json.loads(output.read_bytes())
+                if process.returncode in (0, 1, 5) or (process.returncode == 2 and observed.get("collection_errors")):
+                    return {**result, **observed, "exit_code": process.returncode}
             detail = (process.stderr or process.stdout)[-1200:] or "pytest worker did not return observations"
             return {**result, "exit_code": process.returncode, "error": detail}
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -284,13 +286,13 @@ def _unbound_context(record: dict) -> tuple[Any, str, list[str], list[dict]]:
         raise ValueError("receipt has no recorded baseline commit and candidate tree")
     for row in replays:
         if files := _failed_pytest_files(row):
-            return revision, tree, files, [{**row, "returncode": 1}]
+            return revision, tree, files, [{**row, "returncode": row["reproduced_exit_code"]}]
     raise ValueError("no failed standalone 'python -m pytest [-q] FILE...' replay in receipt")
 
 
 def _failed_pytest_files(row: dict) -> list[str]:
     command = row.get("command")
-    if row.get("reproduced_exit_code") == 1 and isinstance(command, str):
+    if row.get("reproduced_exit_code") in (1, 2) and isinstance(command, str):
         return _pytest_files(command)
     return []
 
@@ -316,12 +318,22 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict
                 return {"ok": True, **identity, "target": {"commit": target_id},
                         "candidate": {"commit": candidate_id}, "cases": [],
                         "lint": {"findings": _compare_lint(before, after, old[0], new[0])}}
-        rows = _failed_tests(checks)
-        if not rows:
+        rows, candidate = _failed_tests(checks), None
+        if not rows and context is not None:
+            # A quiet or truncated receipt may never have named the original failures.
+            # Run the candidate shard once and use its structured phase reports as selectors.
+            candidate = _observe(repo, candidate_id, [], timeout, context=context, candidate_tree=candidate_tree)
+            rows = [(phase, node) for node, (_, phases) in candidate["cases"].items()
+                    for phase, observation in phases.items() if observation["status"] == "failed"]
+            if not rows:
+                return {"ok": False, **identity, "cases": [], "candidate": candidate,
+                        "error": candidate.get("error") or "no named pytest failures reproduced in the recorded shard"}
+        elif not rows:
             raise ValueError("no named pytest failures or supported Ruff check in the recorded summary")
         selections = list(dict.fromkeys(row for _, row in rows))
         target = _observe(repo, target_id, selections, timeout, context=context)
-        candidate = _observe(repo, candidate_id, selections, timeout, context=context, candidate_tree=candidate_tree)
+        if candidate is None:
+            candidate = _observe(repo, candidate_id, selections, timeout, context=context, candidate_tree=candidate_tree)
         cases = _compare_cases(rows, target, candidate)
         del target["cases"], candidate["cases"]
         return {"ok": all(case["outcome"] != "inconclusive" for case in cases), **identity,

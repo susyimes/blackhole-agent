@@ -38,20 +38,9 @@ def test_growth_proof_rewrites_to_verify_without_naming_one_depth():
 
 
 def test_classify_timeout_stays_validation_replay_failed():
-    events = classify_unbound_turn(
-        {
-            "iteration": 286,
-            "milestone_gate": {
-                "requested": True,
-                "accepted": False,
-                "reasons": [
-                    "validation replay timed out: uv run python -m "
-                    "blackhole_agent.capability_application_growth "
-                    "python-nonuple-nested-instance-proof"
-                ],
-            },
-        }
-    )
+    gate = {"requested": True, "accepted": False,
+            "reasons": [f"validation replay timed out: {_LATER_OCCURRENCE_PROOF}"]}
+    events = classify_unbound_turn({"iteration": 286, "milestone_gate": gate})
     assert events[0]["class_id"] == VALIDATION_REPLAY_FAILED
 
 
