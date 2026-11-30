@@ -1,4 +1,4 @@
-"""Discover pending terminal callbacks across services sharing the same session directory."""
+"""Discover pending work across service replicas using filesystem leases."""
 
 import logging
 import os
@@ -11,31 +11,34 @@ from typing import Callable
 
 from blackhole_agent.file_guard import try_file_guard
 
-_MAX_SENDERS = 4
+_MAX_WORKERS = 4
 
 
-class CallbackOutbox:
-    """Marker times are wakeup hints. The sender rechecks the session receipt under its delivery lease."""
+class PendingOutbox:
+    """Marker times are wakeup hints. The worker rechecks durable state under its lease."""
 
-    def __init__(self, sessions: Path, send: Callable[[str], None]):
-        self.directory = sessions / ".notify-pending"
-        self.send = send
+    def __init__(self, directory: Path, deliver: Callable[[str], None], *, lease_suffix: str,
+                 eligible: Callable[[str], bool] | None = None):
+        self.directory = directory
+        self.deliver = deliver
+        self.lease_suffix = lease_suffix
+        self.eligible = eligible
         self._changed = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._watch = False
         self._closed = False
 
-    def mark(self, session_id: str) -> None:
+    def mark(self, item_id: str) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         try:
-            (self.directory / f"{session_id}.pending").touch(exist_ok=False)
+            (self.directory / f"{item_id}.pending").touch(exist_ok=False)
         except FileExistsError:
             pass
 
-    def reschedule(self, session_id: str, due: float | None) -> None:
+    def reschedule(self, item_id: str, due: float | None) -> None:
         """Update the wakeup hint under the same record lock as the delivery decision."""
-        marker = self.directory / f"{session_id}.pending"
+        marker = self.directory / f"{item_id}.pending"
         if due is None:
             marker.unlink(missing_ok=True)
         else:
@@ -50,8 +53,9 @@ class CallbackOutbox:
             self._watch |= watch
             self._changed.set()
             if self._thread is None:
-                self._thread = threading.Thread(target=self._run, daemon=True, name="session-outbox")
-                self._thread.start()
+                thread = threading.Thread(target=self._run, daemon=True, name=self.directory.name)
+                thread.start()
+                self._thread = thread
 
     def close(self) -> None:
         with self._lock:
@@ -62,7 +66,7 @@ class CallbackOutbox:
             thread.join()
 
     def _run(self) -> None:
-        with ThreadPoolExecutor(max_workers=_MAX_SENDERS, thread_name_prefix="session-notify") as pool:
+        with ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix=self.directory.name) as pool:
             active = set()
             while True:
                 self._changed.clear()
@@ -74,18 +78,20 @@ class CallbackOutbox:
                 active = {task for task in active if not task.done()}
                 wait = 0.5  # Discover work left by peers, including a process that exited before its wakeup.
                 for marker in markers:
-                    if len(active) >= _MAX_SENDERS:
+                    if len(active) >= _MAX_WORKERS:
                         break
                     try:
                         remaining = marker.stat().st_mtime - time.time()
                         if remaining > 0:
                             wait = min(wait, remaining)
                             continue
-                        lease = try_file_guard(self.directory.parent / f"{marker.stem}.delivery")
+                        if self.eligible is not None and not self.eligible(marker.stem):
+                            continue
+                        lease = try_file_guard(self.directory.parent / (marker.stem + self.lease_suffix))
                     except FileNotFoundError:
                         continue  # Another sender finished it.
                     except OSError:
-                        logging.getLogger(__name__).exception("Could not open pending callback %s", marker.stem)
+                        logging.getLogger(__name__).exception("Could not open pending item %s", marker)
                         continue
                     if lease is not None:
                         try:
@@ -100,8 +106,8 @@ class CallbackOutbox:
     def _attempt(self, marker: Path, lease: ExitStack) -> None:
         with lease:
             try:
-                self.send(marker.stem)
+                self.deliver(marker.stem)
             except Exception:
-                logging.getLogger(__name__).exception("Could not checkpoint callback %s", marker.stem)
+                logging.getLogger(__name__).exception("Could not checkpoint pending item %s", marker)
                 if marker.exists():
                     self.reschedule(marker.stem, time.time() + 1)

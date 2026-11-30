@@ -1,26 +1,4 @@
-"""Outcome probe: signed inbound webhooks start a governed live-plane invoke.
-
-POST /invoke currently occupies the HTTP client for the whole tool runtime,
-so CI that can only deliver a signed callback cannot start a governed tool.
-This probe starts the invocation plane as a separate OS process and requires:
-
-1. GET /health reports webhook_hooks true when started with --webhook-secret
-   and --webhook-hook shout=capability.absorbed-webhook-shout.
-2. POST /hooks/shout with a valid X-Hub-Signature-256 returns HTTP 202 with a
-   nonempty run_id in under one second while the mapped tool still sleeps.
-3. GET /hooks/{run_id} eventually returns HTTP 200 with status completed and
-   the declared shout_output.
-4. A POST with a missing or wrong signature is HTTP 401 and writes no run
-   files.
-5. POST /hooks/unknown with a valid signature is HTTP 404.
-6. A plane started without --webhook-secret reports webhook_hooks false and
-   POST /hooks/shout is HTTP 404.
-7. POST /invoke of the sibling text-reverser still returns the declared reverse.
-
-On the pre-mission plane --webhook-secret is unknown or GET /health omits
-webhook_hooks, so the probe reports passed=false. Both outcomes exit 0 with
-JSON passed and nonempty observed.
-"""
+"""Verify signed webhook admission, tool completion, and disabled routes over HTTP."""
 
 from __future__ import annotations
 
@@ -137,8 +115,6 @@ def _request(
     if data is not None:
         req.add_header("Content-Type", "application/json")
         req.add_header("Accept", "application/json")
-        if "X-Hub-Signature-256" not in extra and SIGNATURE_HEADER not in extra:
-            pass
     for key, value in extra.items():
         req.add_header(key, value)
     try:

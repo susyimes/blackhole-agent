@@ -63,9 +63,10 @@ terminal snapshot has been consumed, a reconnect returns HTTP 204.
 Webhook senders can recover a lost acknowledgment by resending the same signed
 bytes to the same hook. While the delivery is retained, HTTP 409 includes the
 original `run_id`. Poll `GET /hooks/{run_id}` through any server sharing the
-root. An `interrupted` run may already have produced effects. Drain older
-webhook servers before upgrading a shared root. Deliveries accepted before
-the upgrade return 409 without a run ID.
+root. If a worker exits before dispatch, a replica with the same hook binding
+can start the accepted job. An `interrupted` run may already have produced
+effects and requires reconciliation. Drain older webhook servers before
+upgrading a shared root.
 
 [Interval schedules](docs/invocation-schedules.md) share one execution owner
 per service root. Other service processes remain available as standbys and

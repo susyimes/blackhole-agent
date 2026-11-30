@@ -47,7 +47,7 @@ from blackhole_agent.session_notify import (
     public_session_record,
     should_retry_notify,
 )
-from blackhole_agent.session_outbox import CallbackOutbox
+from blackhole_agent.pending_outbox import PendingOutbox
 
 SESSION_SCHEMA_VERSION = 1
 SESSIONS_DIR_NAME = "capability-service-sessions"
@@ -243,7 +243,8 @@ class SessionManager:
         self.root = Path(root).resolve()
         self._listeners_lock = threading.Lock()
         self._event_listeners: dict[str, set[threading.Event]] = {}
-        self.outbox = CallbackOutbox(durable_write_path(sessions_dir(self.root)), self._deliver_notify)
+        self.outbox = PendingOutbox(durable_write_path(sessions_dir(self.root)) / ".notify-pending",
+                                    self._deliver_notify, lease_suffix=".delivery")
 
     # -- persistence ------------------------------------------------------
 

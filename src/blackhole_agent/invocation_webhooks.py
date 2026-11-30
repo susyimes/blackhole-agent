@@ -1,32 +1,4 @@
-"""HMAC-signed inbound webhooks that start a governed live-plane invoke.
-
-``POST /invoke`` needs a connected HTTP client for the whole tool runtime, so
-CI that can only deliver a signed callback cannot start a governed tool.
-This module is the opt-in inbound route:
-
-- ``--webhook-secret`` plus ``--webhook-hook NAME=id`` (or the matching env)
-  maps a URL name to one invocable tool id
-- ``POST /hooks/{name}`` with a valid ``X-Hub-Signature-256`` over the raw
-  body returns HTTP 202 with a run id and continues after the client hangs up
-- ``GET /hooks/{run_id}`` returns accepted/running/completed/failed plus the
-  tool output
-- missing or wrong signatures are HTTP 401 and never spawn, and they are
-  not recorded, so a later correct signature of that body can still run
-- an unknown hook name after a valid signature is HTTP 404 and is not recorded
-- a retry to the same hook returns HTTP 409 ``webhook_replayed`` with the
-  original run id, even through another server sharing the root. GET shows
-  the saved result or ``interrupted`` if its worker exited before saving it.
-  Older fingerprints still receive HTTP 409 without a run id.
-- a plane without the secret stays fail-closed: ``GET /health`` reports
-  ``webhook_hooks`` false and ``webhook_replay_guard`` false, and
-  ``POST /hooks`` is HTTP 404
-
-Honesty boundary: HMAC over the raw body is still the authenticator. The
-replay store keeps a bounded number of fingerprints and drops the oldest,
-so a body evicted from that store can be accepted again. Hook names are an
-allowlist, not a bearer. Runs persist under the service root; operators
-delete the workspace to drop them, matching receipts.
-"""
+"""Accept signed webhook jobs and dispatch them through the governed invocation plane."""
 
 from __future__ import annotations
 
@@ -34,15 +6,14 @@ import hashlib
 import json
 import os
 import re
-import threading
 import uuid
-from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from blackhole_agent.file_guard import atomic_write_json, file_guard, try_file_guard
+from blackhole_agent.pending_outbox import PendingOutbox
 from blackhole_agent.session_notify import (
     SIGNATURE_HEADER,
     sign_notify_body,
@@ -50,7 +21,7 @@ from blackhole_agent.session_notify import (
 )
 
 SCHEMA_VERSION = 1
-RUN_SCHEMA_VERSION = 2
+RUN_SCHEMA_VERSION = 3
 ACTIVE_STATUSES = frozenset({"accepted", "running"})
 INTERRUPTED_DETAIL = "Worker exited before saving its result. Check tool effects."
 RECEIPT_FIELDS = ("run_id", "hook", "capability_id", "created_at")
@@ -143,9 +114,9 @@ def parse_webhook_hook_clause(raw: str) -> tuple[str, str]:
     text = str(raw or "").strip()
     if not text:
         raise WebhookConfigError("webhook-hook clause is empty")
-    if "=" not in text:
+    name, separator, rest = text.partition("=")
+    if not separator:
         raise WebhookConfigError("webhook-hook clause must be NAME=capability_id")
-    name, _, rest = text.partition("=")
     name = name.strip()
     capability_id = rest.strip()
     if not HOOK_NAME_RE.fullmatch(name):
@@ -156,24 +127,17 @@ def parse_webhook_hook_clause(raw: str) -> tuple[str, str]:
 
 
 def _hooks_from_env_text(text: str) -> list[tuple[str, str]]:
-    stripped = text.strip()
-    if not stripped:
-        return []
-    if stripped.startswith("{") or stripped.startswith("["):
+    if text.startswith(("{", "[")):
         try:
-            payload = json.loads(stripped)
+            payload = json.loads(text)
         except json.JSONDecodeError as exc:
             raise WebhookConfigError(f"{WEBHOOK_HOOK_ENV} is not JSON: {exc}") from exc
         if isinstance(payload, dict):
-            parsed: list[tuple[str, str]] = []
-            for name, value in payload.items():
-                parsed.append(parse_webhook_hook_clause(f"{name}={value}"))
-            return parsed
+            return [parse_webhook_hook_clause(f"{name}={value}") for name, value in payload.items()]
         if isinstance(payload, list):
             return [parse_webhook_hook_clause(str(item)) for item in payload]
         raise WebhookConfigError(f"{WEBHOOK_HOOK_ENV} JSON must be an object or array")
-    parts = [part.strip() for part in re.split(r"[\n;]+", stripped) if part.strip()]
-    return [parse_webhook_hook_clause(part) for part in parts]
+    return [parse_webhook_hook_clause(part) for part in re.split(r"[\n;]+", text) if part.strip()]
 
 
 def resolve_webhook_config(
@@ -186,31 +150,22 @@ def resolve_webhook_config(
 
     source = env if env is not None else os.environ
     secret_text = str(secret if secret is not None else source.get(WEBHOOK_SECRET_ENV) or "").strip()
-    clauses = [str(item).strip() for item in (hooks or ()) if str(item).strip()]
+    clauses = [parse_webhook_hook_clause(str(item)) for item in (hooks or ()) if str(item).strip()]
     if not clauses:
-        env_text = str(source.get(WEBHOOK_HOOK_ENV) or "").strip()
-        if env_text.startswith("{") or env_text.startswith("["):
-            clauses = [f"{name}={capability_id}" for name, capability_id in _hooks_from_env_text(env_text)]
-        else:
-            clauses = [part.strip() for part in re.split(r"[\n;]+", env_text) if part.strip()]
-    secret_set = bool(secret_text)
-    hook_set = bool(clauses)
-    if not secret_set and not hook_set:
+        clauses = _hooks_from_env_text(str(source.get(WEBHOOK_HOOK_ENV) or "").strip())
+    if not secret_text and not clauses:
         return DISABLED_WEBHOOKS
-    if secret_set != hook_set:
+    if not secret_text or not clauses:
         raise WebhookConfigError("webhook secret and at least one hook must be supplied together")
     parsed_secret = validate_webhook_secret(secret_text)
-    parsed: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for clause in clauses:
-        name, capability_id = parse_webhook_hook_clause(clause)
-        if name in seen:
+    parsed: dict[str, str] = {}
+    for name, capability_id in clauses:
+        if name in parsed:
             raise WebhookConfigError(f"webhook-hook name is duplicated: {name}")
-        seen.add(name)
-        parsed.append((name, capability_id))
+        parsed[name] = capability_id
         if len(parsed) > MAX_HOOKS:
             raise WebhookConfigError(f"at most {MAX_HOOKS} webhook hooks are allowed")
-    return WebhookConfig(secret=parsed_secret, hooks=tuple(parsed))
+    return WebhookConfig(secret=parsed_secret, hooks=tuple(parsed.items()))
 
 
 def parse_hooks_path(path: str) -> str | None:
@@ -257,6 +212,9 @@ class WebhookPlane:
         self.root = Path(root).resolve()
         self.config = config
         self._invoke = invoke
+        self._runs = self.root / RUNS_RELATIVE
+        self._outbox = PendingOutbox(self._runs / ".dispatch-pending", self._dispatch,
+                                    lease_suffix=".json", eligible=self._eligible)
         self._delivery_limit = MAX_DELIVERIES if delivery_limit is None else int(delivery_limit)
         if self._delivery_limit < 1:
             raise ValueError("delivery_limit must be at least 1")
@@ -265,10 +223,15 @@ class WebhookPlane:
     def enabled(self) -> bool:
         return self.config.enabled
 
+    def start(self) -> None:
+        if self.enabled and self._invoke is not None:
+            self._outbox.wake(watch=True)
+
+    def stop(self) -> None:
+        self._outbox.close()
+
     def health(self) -> dict[str, Any]:
-        report = dict(self.config.health())
-        report["webhook_replay_guard"] = bool(self.enabled)
-        return report
+        return {**self.config.health(), "webhook_replay_guard": self.enabled}
 
     def get_run(self, run_id: str) -> dict[str, Any]:
         if not self.enabled:
@@ -276,9 +239,9 @@ class WebhookPlane:
         ident = str(run_id or "")
         if RUN_ID_RE.fullmatch(ident) is None:
             raise WebhookError(400, "run_id must be 1-128 ASCII letters, digits, ._:-")
-        path = self.root / RUNS_RELATIVE / f"{ident}.json"
+        path = self._runs / f"{ident}.json"
         record = self._read_run(path)
-        if record.get("schema_version") != RUN_SCHEMA_VERSION or record.get("status") not in ACTIVE_STATUSES:
+        if not self._may_be_interrupted(record):
             return public_run_record(record)
         try:
             lease = try_file_guard(path)
@@ -286,12 +249,20 @@ class WebhookPlane:
                 with lease:
                     # The worker could have finished between our first read and the lock.
                     record = self._read_run(path)
-                    if record["status"] in ACTIVE_STATUSES:
+                    if self._may_be_interrupted(record):
                         record.update(status="interrupted", error=INTERRUPTED_DETAIL)
                         atomic_write_json(path, record)
         except OSError as exc:
             raise WebhookError(500, "webhook_run_unavailable") from exc
         return public_run_record(record)
+
+    @staticmethod
+    def _may_be_interrupted(record: Mapping[str, Any]) -> bool:
+        return (
+            record.get("schema_version") in {2, RUN_SCHEMA_VERSION}
+            and record.get("status") in ACTIVE_STATUSES
+            and "pending_input" not in record
+        )
 
     def accept_post(self, name: str, raw_body: bytes, signature_header: str | None) -> dict[str, Any]:
         if not self.enabled:
@@ -333,41 +304,54 @@ class WebhookPlane:
             "run_id": run_id,
             "status": "accepted",
         }
-        path = self.root / RUNS_RELATIVE / f"{run_id}.json"
-        lease = ExitStack()
+        path = self._runs / f"{run_id}.json"
+        self._reserve(raw_body, dict(record, pending_input=provided_input), path)
         try:
-            self._reserve(raw_body, record, path, lease)
-            worker = threading.Thread(
-                target=self._run_tool, args=(path, dict(record), provided_input, self._invoke, lease),
-                name=f"webhook-run-{run_id[:8]}", daemon=True,
-            )
-            try:
-                worker.start()
-            except (RuntimeError, OSError) as exc:
-                raise WebhookError(503, "webhook_worker_unavailable", {"run_id": run_id}) from exc
-        except BaseException:
-            lease.close()
-            raise
+            self._outbox.wake()
+        except (RuntimeError, OSError) as exc:
+            raise WebhookError(503, "webhook_worker_unavailable", {"run_id": run_id}) from exc
         return public_run_record(record)
 
-    def _run_tool(
-        self, path: Path, record: dict[str, Any], inputs: dict[str, Any], invoke: InvokeFn, lease: ExitStack,
-    ) -> None:
-        with lease:
+    def _eligible(self, run_id: str) -> bool:
+        try:
+            record = self._read_run(self._runs / f"{run_id}.json")
+        except WebhookError:
+            return True  # The worker handles an absent or unreadable record under its lease.
+        return "pending_input" not in record or self.config.capability_id(record.get("hook")) == record.get("capability_id")
+
+    def _dispatch(self, run_id: str) -> None:
+        """Consume a pending job while the outbox owns the run lease."""
+        path = self._runs / f"{run_id}.json"
+        try:
+            record = self._read_run(path)
+        except WebhookError as error:
+            if error.status != 404:
+                raise
+            self._outbox.reschedule(run_id, None)
+            return
+        if record["status"] == "accepted" and "pending_input" in record:
+            if self._invoke is None or self.config.capability_id(record["hook"]) != record["capability_id"]:
+                return
+            # Consume the saved input before starting a tool. A lost response after this checkpoint is uncertain.
+            inputs = record.pop("pending_input")
             record["status"] = "running"
             atomic_write_json(path, record)
-            try:
-                result = invoke(self.root, record["capability_id"], inputs, cancel_event=None)
-                result = result if isinstance(result, Mapping) else {}
-                output = result.get("output")
-                record.update(
-                    status="completed", output=dict(output) if isinstance(output, Mapping) else output,
-                    artifacts=list(result.get("artifacts") or []), invocation_id=result.get("invocation_id"),
-                )
-            except Exception as exc:
-                error = str(getattr(exc, "error", None) or f"{type(exc).__name__}: {exc}")
-                record.update(status="failed", error=error[:400])
-            atomic_write_json(path, record, ensure_ascii=True)
+            self._run_tool(path, record, inputs, self._invoke)
+        self._outbox.reschedule(run_id, None)
+
+    def _run_tool(self, path: Path, record: dict[str, Any], inputs: dict[str, Any], invoke: InvokeFn) -> None:
+        try:
+            result = invoke(self.root, record["capability_id"], inputs, cancel_event=None)
+            result = result if isinstance(result, Mapping) else {}
+            output = result.get("output")
+            record.update(
+                status="completed", output=dict(output) if isinstance(output, Mapping) else output,
+                artifacts=list(result.get("artifacts") or []), invocation_id=result.get("invocation_id"),
+            )
+        except Exception as exc:
+            error = str(getattr(exc, "error", None) or f"{type(exc).__name__}: {exc}")
+            record.update(status="failed", error=error[:400])
+        atomic_write_json(path, record, ensure_ascii=True)
 
     @staticmethod
     def _delivery_index(path: Path) -> dict[str, dict[str, str] | None]:
@@ -393,18 +377,17 @@ class WebhookPlane:
         if original is None or any(original[key] != attempt[key] for key in ("hook", "capability_id")):
             return {}
         run_id = original["run_id"]
-        path = self.root / RUNS_RELATIVE / f"{run_id}.json"
+        path = self._runs / f"{run_id}.json"
         try:
             path.stat()
         except FileNotFoundError:
             # The index guard excludes a live admission. A crash in the
             # interval between its two writes cannot have dispatched a worker.
-            recovered = dict(attempt, run_id=run_id, created_at=original["created_at"],
-                             status="interrupted", error=INTERRUPTED_DETAIL)
-            atomic_write_json(path, recovered)
+            atomic_write_json(path, dict(original, schema_version=RUN_SCHEMA_VERSION,
+                                         status="interrupted", error=INTERRUPTED_DETAIL))
         return {"run_id": run_id}
 
-    def _reserve(self, raw: bytes, record: dict[str, Any], run_path: Path, lease: ExitStack) -> None:
+    def _reserve(self, raw: bytes, record: dict[str, Any], run_path: Path) -> None:
         index_path = self.root / DELIVERIES_RELATIVE
         fingerprint = hashlib.sha256(raw).hexdigest()
         try:
@@ -421,8 +404,9 @@ class WebhookPlane:
                     "schema_version": SCHEMA_VERSION, "fingerprints": retained,
                     "receipts": {key: deliveries[key] for key in retained if deliveries[key]},
                 })
-                lease.enter_context(file_guard(run_path))
-                atomic_write_json(run_path, record)
+                with file_guard(run_path):
+                    self._outbox.mark(record["run_id"])
+                    atomic_write_json(run_path, record)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise WebhookError(500, "webhook_replay_store_unreadable") from exc
 

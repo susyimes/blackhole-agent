@@ -293,23 +293,9 @@ module turns the ledger into a service:
   may CORS-call OAuth and ``/mcp`` so an MCP Inspector on another loopback
   port can complete the flow; ``POST /invoke`` keeps the same-origin CSRF
   guard.
-- Inbound HMAC-signed webhooks are opt-in. ``--webhook-secret`` with
-  ``--webhook-hook NAME=id`` (or ``BLACKHOLE_WEBHOOK_SECRET`` /
-  ``BLACKHOLE_WEBHOOK_HOOK``) maps a callback name to one invocable tool.
-  ``POST /hooks/{name}`` with a valid ``X-Hub-Signature-256`` over the raw
-  body returns HTTP 202 with a run id and continues after the client hangs
-  up. Missing or wrong signatures return HTTP 401 and an unknown name
-  returns HTTP 404. Retrying a retained body returns HTTP 409
-  ``webhook_replayed``. For a delivery accepted by an upgraded server, a
-  retry to the same hook and tool includes the original ``run_id``.
-  ``GET /hooks/{run_id}`` through any server sharing the root returns the
-  current result, including ``interrupted`` when the execution owner exited
-  before saving a terminal result. A different signed body can start new work.
-  The store keeps a bounded number of fingerprints and drops the oldest.
-  ``GET /health`` reports ``webhook_replay_guard``. A plane without the
-  secret stays fail-closed: ``GET /health`` reports ``webhook_hooks`` false
-  and ``webhook_replay_guard`` false, and ``POST /hooks`` is HTTP 404.
-  REST ``POST /invoke`` is unchanged.
+- ``--webhook-secret`` and ``--webhook-hook NAME=id`` enable signed
+  ``POST /hooks/{name}`` jobs. Replicas dispatch accepted jobs with matching
+  hook bindings. Poll ``GET /hooks/{run_id}`` for results or interruption.
 - Interval schedules are opt-in. ``--schedule`` (or ``BLACKHOLE_SCHEDULE``)
   enables ``POST /schedules``: the body names one invocable tool, its
   ``input``, and ``every_seconds``. The plane persists the cadence in
@@ -3375,6 +3361,7 @@ def build_server(
     def _close_with_watcher() -> None:
         catalog_watcher.stop()
         schedule_plane.stop()
+        webhook_plane.stop()
         sessions.outbox.close()
         configure_mcp_plugin_plane(None)
         configure_forage_root(None)
@@ -3387,6 +3374,7 @@ def build_server(
         sessions.outbox.wake(watch=True)
         catalog_watcher.start()
         schedule_plane.start()
+        webhook_plane.start()
     except BaseException:
         server.server_close()
         raise

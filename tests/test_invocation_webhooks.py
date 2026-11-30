@@ -32,11 +32,7 @@ def test_parse_clause_and_resolve_config() -> None:
     name, cap = parse_webhook_hook_clause("shout=capability.absorbed-webhook-shout")
     assert name == "shout"
     assert cap == "capability.absorbed-webhook-shout"
-    config = resolve_webhook_config(
-        "webhook-secret",
-        ["shout=capability.absorbed-webhook-shout"],
-        env={},
-    )
+    config = _config()
     assert config.enabled is True
     assert config.capability_id("shout") == "capability.absorbed-webhook-shout"
     assert config.health() == {"webhook_hooks": True, "webhook_hook_count": 1}
@@ -52,55 +48,11 @@ def test_resolve_config_fail_closed_without_pair() -> None:
 
 def test_disabled_plane_is_404(tmp_path: Path) -> None:
     plane = WebhookPlane(tmp_path, resolve_webhook_config(env={}))
+    assert plane.health()["webhook_replay_guard"] is False
     with pytest.raises(WebhookError) as caught:
         plane.accept_post("shout", b'{"input":{}}', "sha256=dead")
     assert caught.value.status == 404
     assert caught.value.error == "webhook_disabled"
-
-
-def test_wrong_signature_never_persists(tmp_path: Path) -> None:
-    config = resolve_webhook_config(
-        "webhook-secret",
-        ["shout=capability.absorbed-webhook-shout"],
-        env={},
-    )
-    plane = WebhookPlane(tmp_path, config, invoke=lambda *args, **kwargs: {"ok": True})
-    body = json.dumps({"input": {"text": "hi"}}).encode("utf-8")
-    with pytest.raises(WebhookError) as caught:
-        plane.accept_post("shout", body, "sha256=00")
-    assert caught.value.status == 401
-    assert caught.value.error == "webhook_signature_invalid"
-    runs = tmp_path / ".blackhole-agent" / "webhook-runs"
-    assert not runs.exists() or list(runs.glob("*.json")) == []
-
-
-def test_valid_signature_accepts_and_completes(tmp_path: Path) -> None:
-    config = resolve_webhook_config(
-        "webhook-secret",
-        ["shout=capability.absorbed-webhook-shout"],
-        env={},
-    )
-
-    def invoke(root, capability_id, provided_input, *, cancel_event=None):
-        assert capability_id == "capability.absorbed-webhook-shout"
-        assert provided_input == {"text": "hi"}
-        return {
-            "ok": True,
-            "capability_id": capability_id,
-            "output": {"shout_output": "HI!"},
-            "invocation_id": "inv-1",
-            "artifacts": [],
-        }
-
-    plane = WebhookPlane(tmp_path, config, invoke=invoke)
-    body = json.dumps({"input": {"text": "hi"}}).encode("utf-8")
-    accepted = plane.accept_post("shout", body, sign_webhook_body("webhook-secret", body))
-    assert accepted["status"] == "accepted"
-    run_id = accepted["run_id"]
-    record = _wait_completed(plane, run_id)
-    assert record["status"] == "completed"
-    assert record["output"] == {"shout_output": "HI!"}
-    assert record["invocation_id"] == "inv-1"
 
 
 def _config():
@@ -138,6 +90,7 @@ def test_identical_body_is_refused_across_process_restart(tmp_path: Path) -> Non
     calls: list[dict] = []
 
     def invoke(root, capability_id, provided_input, *, cancel_event=None):
+        assert capability_id == "capability.absorbed-webhook-shout"
         calls.append(dict(provided_input))
         return _invoke_ok(root, capability_id, provided_input, cancel_event=cancel_event)
 
@@ -147,7 +100,10 @@ def test_identical_body_is_refused_across_process_restart(tmp_path: Path) -> Non
     body = _body("once")
     signature = sign_webhook_body("webhook-secret", body)
     accepted = plane.accept_post("shout", body, signature)
-    assert _wait_completed(plane, accepted["run_id"])["status"] == "completed"
+    assert accepted["status"] == "accepted"
+    completed = _wait_completed(plane, accepted["run_id"])
+    assert completed["status"] == "completed" and completed["output"] == {"echo_output": "once"}
+    assert completed["invocation_id"] == "inv-1"
     with pytest.raises(WebhookError) as replayed:
         plane.accept_post("shout", body, signature)
     assert replayed.value.status == 409
@@ -172,7 +128,7 @@ def test_failed_signature_and_unknown_hook_do_not_burn_the_body(tmp_path: Path) 
     signature = sign_webhook_body("webhook-secret", body)
     with pytest.raises(WebhookError) as wrong:
         plane.accept_post("shout", body, "sha256=00")
-    assert wrong.value.status == 401
+    assert wrong.value.status == 401 and wrong.value.error == "webhook_signature_invalid"
     with pytest.raises(WebhookError) as unknown:
         plane.accept_post("other", body, signature)
     assert unknown.value.status == 404
@@ -180,6 +136,7 @@ def test_failed_signature_and_unknown_hook_do_not_burn_the_body(tmp_path: Path) 
     with pytest.raises(WebhookError) as malformed:
         plane.accept_post("shout", invalid, sign_webhook_body("webhook-secret", invalid))
     assert malformed.value.status == 400
+    assert not list((tmp_path / ".blackhole-agent" / "webhook-runs").glob("*.json"))
     accepted = plane.accept_post("shout", body, signature)
     assert accepted["status"] == "accepted"
     store = json.loads((tmp_path / ".blackhole-agent" / "webhook-deliveries.json").read_text(encoding="utf-8"))
@@ -188,27 +145,7 @@ def test_failed_signature_and_unknown_hook_do_not_burn_the_body(tmp_path: Path) 
     assert hashlib.sha256(invalid).hexdigest() not in fingerprints
 
 
-def test_oldest_fingerprint_is_evicted(tmp_path: Path) -> None:
-    config = _config()
-    plane = WebhookPlane(tmp_path, config, invoke=_invoke_ok, delivery_limit=2)
-    bodies = [_body(text) for text in ("a", "b", "c")]
-    signatures = [sign_webhook_body("webhook-secret", body) for body in bodies]
-    for body, signature in zip(bodies, signatures, strict=True):
-        assert plane.accept_post("shout", body, signature)["status"] == "accepted"
-    again = plane.accept_post("shout", bodies[0], signatures[0])
-    assert again["status"] == "accepted"
-    with pytest.raises(WebhookError) as still_held:
-        plane.accept_post("shout", bodies[2], signatures[2])
-    assert still_held.value.status == 409
-    assert still_held.value.error == "webhook_replayed"
-
-
-def test_disabled_plane_reports_replay_guard_off(tmp_path: Path) -> None:
-    plane = WebhookPlane(tmp_path, resolve_webhook_config(env={}))
-    assert plane.health()["webhook_replay_guard"] is False
-
-
-def test_legacy_fingerprint_keeps_its_place_when_new_receipts_are_added(tmp_path):
+def test_fingerprint_eviction_preserves_order_with_legacy_receipts(tmp_path):
     store = tmp_path / ".blackhole-agent" / "webhook-deliveries.json"
     store.parent.mkdir()
     body = _body("legacy")
@@ -227,6 +164,10 @@ def test_legacy_fingerprint_keeps_its_place_when_new_receipts_are_added(tmp_path
     assert _wait_completed(plane, next_run["run_id"])["status"] == "completed"
     accepted = post(body)
     assert _wait_completed(plane, accepted["run_id"])["output"] == {"echo_output": "legacy"}
+    with pytest.raises(WebhookError) as held:
+        post(_body("newer"))
+    assert held.value.status == 409 and held.value.extra == {"run_id": next_run["run_id"]}
+    assert post(_body("new"))["status"] == "accepted"
 
 
 @pytest.mark.parametrize("hook, clause", [
@@ -245,7 +186,7 @@ def test_duplicate_for_a_different_binding_does_not_disclose_original_run(tmp_pa
     assert mismatch.value.extra == {}
 
 
-def test_reserved_but_unstarted_run_is_pollable_and_never_dispatched_by_a_retry(tmp_path, monkeypatch):
+def test_worker_start_failure_keeps_the_private_job_for_a_matching_replica(tmp_path, monkeypatch):
     from threading import Thread
 
     def unavailable(_):
@@ -261,11 +202,24 @@ def test_reserved_but_unstarted_run_is_pollable_and_never_dispatched_by_a_retry(
             plane.accept_post("shout", body, signature)
     assert failure.value.status == 503
     run_id = failure.value.extra["run_id"]
-    assert plane.get_run(run_id)["status"] == "interrupted"
+    pending = plane.get_run(run_id)
+    assert pending["status"] == "accepted" and "pending_input" not in pending
     with pytest.raises(WebhookError) as retry:
         plane.accept_post("shout", body, signature)
     assert retry.value.status == 409 and retry.value.extra == {"run_id": run_id}
-    assert calls == []
+    wrong_route = resolve_webhook_config("webhook-secret", ["shout=other"], env={})
+    wrong = WebhookPlane(tmp_path, wrong_route, invoke=lambda *args, **kwargs: pytest.fail("wrong binding dispatched"))
+    survivor = WebhookPlane(tmp_path, _config(), invoke=lambda *args, **kwargs: calls.append(args))
+    try:
+        wrong.start()
+        survivor.start()
+        assert _wait_completed(survivor, run_id)["status"] == "completed"
+        assert len(calls) == 1 and calls[0][2] == {"text": "held"}
+        saved = tmp_path / ".blackhole-agent" / "webhook-runs" / f"{run_id}.json"
+        assert "pending_input" not in json.loads(saved.read_text(encoding="utf-8"))
+    finally:
+        survivor.stop()
+        wrong.stop()
 
 
 def test_failed_publication_cannot_start_a_tool_or_burn_the_next_attempt(tmp_path, monkeypatch):
