@@ -3,6 +3,7 @@
 import os
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -37,22 +38,22 @@ def _count_bytes(source: BinaryIO) -> int:
     return size
 
 
-def _output_bytes(command: list[str], repo: Path, env: dict[str, str], requests: bytes | bytearray) -> int:
+def _output_bytes(command: list[str], repo: Path, env: dict[str, str], requests: bytes | bytearray, timeout: float) -> int:
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb") as sink, ThreadPoolExecutor(1) as pool:
         count = pool.submit(_count_bytes, source)
         try:
             subprocess.run(command, cwd=repo, env=env, input=requests, stdout=sink, stderr=subprocess.PIPE,
-                           check=True, timeout=900)
+                           check=True, timeout=timeout)
         finally:
             sink.close()
         return count.result()
 
 
-def checkout_payload_bytes(repo: Path, commit: str) -> int:
+def checkout_payload_bytes(repo: Path, commit: str, *, timeout: float | None = None) -> int:
     """Price a full, non-recursive worktree at a pinned commit without writing its files."""
     with tempfile.TemporaryDirectory(prefix="blackhole-checkout-price-") as scratch:
-        checkout = RevisionCheckout(repo, commit, Path(scratch), for_pricing=True)
+        checkout = RevisionCheckout(repo, commit, Path(scratch), for_pricing=True, timeout=timeout)
         return _checkout_payload_bytes(checkout)
 
 
@@ -98,12 +99,14 @@ class RevisionCheckout:
 
     def __init__(
         self, repo: Path, commit: str, scratch: Path, command_runner: Callable = subprocess.run,
-        *, for_pricing: bool = False,
+        *, for_pricing: bool = False, timeout: float | None = None,
     ) -> None:
         scratch = scratch.absolute()
         self._runner = command_runner
+        self._deadline = time.monotonic() + timeout if timeout is not None else float("inf")
         location = command_runner(
-            ["git", "rev-parse", "--absolute-git-dir"], cwd=repo, capture_output=True, check=True, timeout=120,
+            ["git", "rev-parse", "--absolute-git-dir"], cwd=repo, capture_output=True, check=True,
+            timeout=self._timeout(120),
         )
         self._tree = scratch / "empty"
         self._tree.mkdir()
@@ -125,8 +128,11 @@ class RevisionCheckout:
         cwd = tree or self._tree
         return self._runner(
             [*self._options, f"--work-tree={cwd.absolute()}", *args], cwd=cwd, env=self._env,
-            input=b"".join(name + b"\0" for name in paths), capture_output=True, check=True, timeout=120,
+            input=b"".join(name + b"\0" for name in paths), capture_output=True, check=True, timeout=self._timeout(120),
         ).stdout
+
+    def _timeout(self, limit: float) -> float:
+        return min(limit, max(0, self._deadline - time.monotonic()))
 
     def modes(self, *paths: str) -> dict[bytes, bytes]:
         modes = {}
@@ -137,7 +143,7 @@ class RevisionCheckout:
 
     def filtered_bytes(self, *args: str, requests: bytes | bytearray = b"") -> int:
         command = [*self._options, f"--work-tree={self._tree}", "cat-file", "--filters", *args]
-        return _output_bytes(command, self._tree, self._env, requests)
+        return _output_bytes(command, self._tree, self._env, requests, self._timeout(900))
 
     def write(self, destination: Path, paths: Iterable[bytes]) -> None:
         self.git("checkout-index", f"--prefix={destination.absolute().as_posix()}/", "-z", "--stdin", paths=paths)

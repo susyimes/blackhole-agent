@@ -1007,7 +1007,12 @@ def authorize_mission_worktree(
                            command_runner=command_runner)
     pricing_details: dict[str, Any] = {"checkout_commit": target_head}
     try:
-        price = checkout_payload_bytes(repo, target_head)
+        try:
+            price = checkout_payload_bytes(repo, target_head)
+        except subprocess.TimeoutExpired:
+            # Restart from a clean scratch index, on the same pinned revision.
+            pricing_details["pricing_retried"] = True
+            price = checkout_payload_bytes(repo, target_head, timeout=120)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = getattr(error, "stderr", None)
         pricing_details["pricing_error"] = (detail.decode(errors="replace").strip() if detail else str(error))[-500:]

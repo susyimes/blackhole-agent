@@ -399,6 +399,9 @@ once in measured usage. Git metadata and subsequent environment setup fall outsi
 the tracked-file estimate. Link entries are charged at their literal length.
 When pricing requires an external checkout filter or a blob is unavailable, the
 creator records the diagnostic and refuses the checkout.
+A Git pricing timeout triggers one retry against the same commit, with a shared
+two-minute deadline across the retry's Git commands. The receipt records it in
+`expansion.pricing_retried`. A second timeout refuses the checkout.
 
 Worktree creation uses a dedicated 15-minute setup timeout. If Git reports a
 timeout after leaving the expected branch, commit, and clean tracked checkout,
