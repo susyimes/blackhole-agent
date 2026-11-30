@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,24 +22,19 @@ def observe(root, entry, change, size):
     (repo / "payload").write_bytes(b"checkout data")
     nested = change.startswith("nested_")
     owned = temp / "blackhole-acceptance-old"
-    old, new = (owned / "scratch", owned / "scratch") if nested else (owned, temp / "ba-replacement")
-    if nested:
-        owned.mkdir()
-        (owned / "keep").write_bytes(b"keep")
-    old.mkdir()
+    old = owned / "scratch" if nested else owned
+    new = old if nested or change == "reuse_name" else temp / "ba-replacement"
+    old.mkdir(parents=True)
     pending = root / "pending"
     pending.mkdir()
     (pending / "data").write_bytes(b"x" * size)
     trigger = repo
-    if change == "reuse_name":
-        new = old
-        trigger = old / "marker"
-        trigger.mkdir()
-        (pending / "marker").mkdir()
     if nested:
+        (owned / "keep").write_bytes(b"keep")
+        (old / "retired-bytes").write_bytes(b"r" * 64)
+    if new == old:
         trigger = old / "marker"
         trigger.mkdir()
-        (old / "retired-bytes").write_bytes(b"r" * 64)
         (pending / "marker").mkdir()
     destination = root / "worktrees"
     receipt = root / "receipt.json"
@@ -56,14 +52,12 @@ def observe(root, entry, change, size):
             return
         if change == "nested_unreadable":
             raise PermissionError("owned scratch access denied by fixture")
+        if mutations >= 12:
+            raise RuntimeError("inventory never settled or refused")
         if change == "churn":
-            if mutations >= 4:
-                raise RuntimeError("inventory did not settle or refuse")
             source, target = (new, old) if mutations % 2 else (old, new)
             source.rename(target)
         elif change == "nested_churn":
-            if mutations >= 12:
-                raise RuntimeError("nested inventory never settled or refused")
             retired = root / "retired"
             old.rename(retired)
             pending.rename(old)
@@ -99,11 +93,9 @@ def observe(root, entry, change, size):
                 head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
                 # Bind the configurable test cap to this Git checkout, as the controller does.
                 with patch.multiple(budget, LOADED_CONTROLLER_SHA=head, CAP_BYTES=131072, PREVENTIVE_BYTES=131072):
-                    try:
+                    with suppress(budget.StorageBudgetRefusal):
                         create_mission(repo_path=repo, goal="Inventory probe", done_when="checkout exists",
                                        worktree_parent=destination)
-                    except budget.StorageBudgetRefusal:
-                        pass
                 receipt = repo / ".blackhole-agent" / "unbound" / "storage-budget.json"
     finally:
         armed = False
@@ -114,6 +106,42 @@ def observe(root, entry, change, size):
     return dict(reason=report["expansion"]["reason"], allowed=report["expansion"]["allowed"],
                 complete=after["complete"], replacement_bytes=roots.get(owned if nested else new), checkout=checkout,
                 destination=destination.exists(), mutations=mutations, repository_walks=walks)
+
+
+def observe_relocation(root, split, mode):
+    size, cap = (60, 100) if mode == "miss" else (32, 80)
+    for name in ("first", "second"):
+        folder = root / name
+        folder.mkdir(parents=True)
+        (folder / name).write_bytes(b"x" * size)
+    earlier, later = root.iterdir()
+    source, target = (later, earlier) if mode == "miss" else (earlier, later)
+    moving, destination = source / source.name, target / source.name
+    trigger = later
+    if mode == "churn":
+        # Repeatedly move after both parent directories have been enumerated.
+        trigger = later / "after-enumeration"
+        trigger.mkdir()
+    moves = 0
+    armed = True
+
+    def rotate(event, args):
+        nonlocal moves, moving, destination
+        if armed and event == "os.scandir" and args[0] == str(trigger) and (not moves or mode == "churn"):
+            moving.rename(destination)
+            moving, destination = destination, moving
+            moves += 1
+
+    sys.addaudithook(rotate)
+    try:
+        roots = [earlier, later] if split else [root]
+        report = budget.govern_expansion(roots, policy=budget.BudgetPolicy(cap, cap))
+    finally:
+        armed = False
+    expansion = report["expansion"]
+    actual = sum(p.stat().st_size for p in root.glob("*/*") if p.is_file())
+    return dict(reason=expansion["reason"], allowed=expansion["allowed"], cap_satisfied=expansion["cap_satisfied"],
+                measured=report["bytes_after"], actual=actual, moves=moves)
 
 
 def main():
@@ -150,6 +178,16 @@ def main():
             missing = budget.govern_expansion([Path(folder) / "missing"])
             observed["declared_missing"] = missing["expansion"]["reason"]
             passed &= observed["declared_missing"] == "measurement_incomplete"
+            for split in (False, True):
+                for mode, reason in (("miss", "at_cap"), ("double", "within_cap"),
+                                     ("churn", "measurement_incomplete")):
+                    name = f"relocation_{split}_{mode}"
+                    row = observed[name] = observe_relocation(Path(folder) / name, split, mode)
+                    passed &= row["reason"] == reason and row["allowed"] == (mode == "double")
+                    if mode == "churn":
+                        passed &= row["moves"] == 2 and not row["cap_satisfied"]
+                    else:
+                        passed &= row["moves"] == 1 and row["measured"] == row["actual"]
     except Exception as exc:
         observed["error"] = f"{type(exc).__name__}: {exc}"
         passed = False
