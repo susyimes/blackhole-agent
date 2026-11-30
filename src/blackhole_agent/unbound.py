@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -2383,22 +2383,23 @@ def run_reloadable_tick(state_path: Path) -> int:
     state = load_mission(state_path)
     workspace = Path(state.workspace_path)
     env = os.environ.copy()
-    workspace_source = workspace / "src"
-    workspace_runtime = workspace_source / "blackhole_agent" / "unbound.py"
-    # A newly implemented but not-yet-committed controller can create a
-    # worktree from an older target branch. Keep that first mission runnable
-    # from the invoking checkout; once the worktree contains Unbound, future
-    # turns load the evolving copy.
-    source_path = str(
-        workspace_source if workspace_runtime.exists() else Path(__file__).resolve().parents[1]
-    )
-    existing_pythonpath = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = source_path + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+    source = workspace / "src"
+    if not (source / "blackhole_agent" / "unbound.py").exists():
+        source = Path(__file__).resolve().parents[1]  # Mission based on older code.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(source), env.get("PYTHONPATH"))))
     env["PYTHONIOENCODING"] = "utf-8"
     command = [sys.executable, "-m", "blackhole_agent.unbound", "tick", "--state-path", str(state_path.resolve())]
     with tempfile.TemporaryFile() as stderr:
         try:
-            code = subprocess.run(command, cwd=workspace, env=env, stderr=stderr, check=False).returncode
+            if os.name == "nt":
+                from blackhole_agent._windows_job import WindowsJob
+
+                # Controller death closes the job handle and ends the entire turn.
+                with closing(WindowsJob()) as job:
+                    code = job.start(command, cwd=workspace, env=env, stdout=None, stderr=stderr).wait()
+                    job.terminate()
+            else:
+                code = subprocess.run(command, cwd=workspace, env=env, stderr=stderr, check=False).returncode
         except OSError as error:
             code, detail = 1, str(error)
         else:

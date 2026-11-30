@@ -116,7 +116,7 @@ class WindowsJob:
         cwd: Path,
         stdout,
         stderr,
-        error_path: Path,
+        error_path: Path | None = None,
         stdin_path: Path | None = None,
         env: dict | None = None,
         shell: bool = False,
@@ -126,7 +126,7 @@ class WindowsJob:
         # Start the base interpreter directly; the bootstrap needs only stdlib.
         interpreter = getattr(sys, "_base_executable", None) or sys.executable
         process = subprocess.Popen(
-            [interpreter, "-I", str(Path(__file__).resolve()), str(error_path)],
+            [interpreter, "-I", str(Path(__file__).resolve()), *([str(error_path)] if error_path else [])],
             cwd=cwd, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
             creationflags=subprocess.CREATE_NO_WINDOW,
             env=env,
@@ -230,6 +230,17 @@ class WindowsJob:
             self.handle = None
 
 
+def _startup_failure(error: OSError) -> int:
+    if len(sys.argv) > 1:
+        Path(sys.argv[1]).write_text(json.dumps({
+            "errno": error.errno, "message": error.strerror,
+            "filename": error.filename, "winerror": getattr(error, "winerror", None),
+        }), encoding="utf-8")
+    else:
+        print(f"Unable to start owned process: {error}", file=sys.stderr)
+    return 1
+
+
 def _bootstrap() -> int:
     raw = sys.stdin.buffer.read()
     if not raw:  # Controller disappeared before granting ownership.
@@ -256,25 +267,16 @@ def _bootstrap() -> int:
                 rx_paths=[str(path) for path in (sandbox.get("rx_paths") or [])],
             )
         except OSError as error:
-            Path(sys.argv[1]).write_text(json.dumps({
-                "errno": error.errno, "message": error.strerror,
-                "filename": error.filename, "winerror": getattr(error, "winerror", None),
-            }), encoding="utf-8")
-            return 1
+            return _startup_failure(error)
 
     stdin = open(stdin_source, "rb") if stdin_source else subprocess.DEVNULL
     try:
         child = subprocess.Popen(command, stdin=stdin, shell=use_shell)
     except OSError as error:
+        return _startup_failure(error)
+    finally:
         if stdin is not subprocess.DEVNULL:
             stdin.close()
-        Path(sys.argv[1]).write_text(json.dumps({
-            "errno": error.errno, "message": error.strerror,
-            "filename": error.filename, "winerror": error.winerror,
-        }), encoding="utf-8")
-        return 1
-    if stdin is not subprocess.DEVNULL:
-        stdin.close()
     return child.wait()
 
 
