@@ -98,6 +98,18 @@ class McpRequestCancelled(McpProtocolError, ProcessCancelled):
     """The caller or peer cancelled an in-flight request."""
 
 
+class McpHttpTransportError(McpProtocolError):
+    """A hosted RPC failed at the HTTP transport, with a stable cause and operation."""
+
+    def __init__(self, kind: str, operation: str, request_id: Any) -> None:
+        self.kind = kind
+        self.operation = operation
+        detail = {"timeout": "timeout waiting for response", "invalid_http": "invalid HTTP response"}.get(
+            kind, kind.replace("_", " "),
+        )
+        super().__init__(f"MCP HTTP {operation}: {detail} (id={request_id})")
+
+
 def extract_next_cursor(payload: Mapping[str, Any] | None) -> str:
     """Return the MCP list ``nextCursor``, or empty when the page is complete."""
 
@@ -293,6 +305,8 @@ def paginate_mcp_list(
 def is_mcp_transport_failure(exc: BaseException) -> bool:
     """True for hung or dead JSON-RPC transport, not application-level tool errors."""
 
+    if isinstance(exc, McpHttpTransportError):
+        return True
     text = str(exc).lower()
     return any(
         marker in text

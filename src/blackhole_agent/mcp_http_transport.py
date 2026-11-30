@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from http.client import HTTPConnection, HTTPException, HTTPSConnection, HTTPResp
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
@@ -36,6 +37,7 @@ from blackhole_agent.mcp_client import (
     CLIENT_INFO,
     DEFAULT_ELICITATION_CONTENT,
     DEFAULT_PROTOCOL_VERSION,
+    McpHttpTransportError,
     McpProtocolError,
     McpRequestCancelled,
     McpStdioSession,
@@ -178,6 +180,22 @@ def _interrupt_socket(sock: socket.socket) -> None:
     # Do not clear an SSLSocket's state from the interrupting thread.
     with suppress(OSError):
         socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+def _http_failure_kind(error: OSError | HTTPException, ends_at: float) -> str:
+    cause = error.reason if isinstance(error, URLError) else error
+    if isinstance(cause, TimeoutError) or time.monotonic() >= ends_at:
+        return "timeout"
+    for error_type, kind in (
+        (ConnectionRefusedError, "connection_refused"),
+        (ConnectionError, "connection_closed"),
+        (socket.gaierror, "name_resolution"),
+        (ssl.SSLError, "tls_failure"),
+        (HTTPException, "invalid_http"),
+    ):
+        if isinstance(cause, error_type):
+            return kind
+    return "network_failure"
 
 
 class _ResponseDeadline:
@@ -639,7 +657,8 @@ class McpHttpSession(_McpRequestMethods):
             self._check_open()
             if deadline is not None and deadline.cancelled:
                 raise McpRequestCancelled(f"MCP tool request id={request_id} cancelled by caller") from error
-            raise McpProtocolError(f"timeout waiting for response id={request_id}") from error
+            kind = _http_failure_kind(error, deadline.ends_at if deadline is not None else deadline_at)
+            raise McpHttpTransportError(kind, str(payload.get("method") or "reverse response"), request_id) from error
         try:
             message = json.loads(raw.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as error:

@@ -1,3 +1,4 @@
+# replay-input: tests/acceptance/test_mcp_http_sse_progress_cancel.py
 """Acceptance probe: GET /mcp SSE resumes missed events via Last-Event-ID.
 
 Streamable HTTP MCP hosts open GET /mcp as a session event stream. CORS
@@ -45,8 +46,14 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib import request as urlrequest
-from urllib.error import HTTPError, URLError
+from runpy import run_path
+
+from blackhole_agent import __file__ as blackhole_file
+
+wire = run_path(str(Path(blackhole_file).parents[2] / "tests/acceptance/test_mcp_http_sse_progress_cancel.py"))
+_read_ready_line = wire["_read_ready_line"]
+_request = wire["_request"]
+_read_http_headers = wire["_read_http_headers"]
 
 _TOOL = (
     "import json, sys\n"
@@ -141,63 +148,6 @@ def _add_late_tool(root: Path, slug: str, capability_id: str, name: str, *, bump
     capabilities = dict(payload.get("capabilities") or {})
     capabilities[capability_id] = _ledger_entry(capability_id, name)
     _write_ledger(root, capabilities, bump=bump)
-
-
-def _read_ready_line(process: subprocess.Popen, sink: dict) -> None:
-    line = process.stdout.readline() if process.stdout is not None else ""
-    try:
-        sink["ready"] = json.loads(line)
-    except Exception:
-        sink["ready"] = None
-
-
-def _request(
-    method: str,
-    url: str,
-    payload: dict | None = None,
-    *,
-    headers: dict[str, str] | None = None,
-    timeout: int = 45,
-) -> tuple[int, object, dict[str, str]]:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urlrequest.Request(url, data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-        req.add_header("Accept", "application/json, text/event-stream")
-    for key, value in (headers or {}).items():
-        req.add_header(key, value)
-    try:
-        with urlrequest.urlopen(req, timeout=timeout) as response:
-            captured = {key.lower(): value for key, value in response.headers.items()}
-            raw = response.read().decode("utf-8")
-            try:
-                parsed: object = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = raw
-            return response.status, parsed, captured
-    except HTTPError as exc:
-        captured = {key.lower(): value for key, value in (exc.headers.items() if exc.headers else [])}
-        try:
-            return exc.code, json.loads(exc.read().decode("utf-8")), captured
-        except Exception:
-            return exc.code, None, captured
-    except (URLError, TimeoutError, OSError) as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}, {}
-
-
-def _read_http_headers(sock: socket.socket) -> tuple[int, bytes]:
-    buf = b""
-    sock.settimeout(10)
-    while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        buf += chunk
-    header, rest = buf.split(b"\r\n\r\n", 1) if b"\r\n\r\n" in buf else (buf, b"")
-    status_line = header.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
-    parts = status_line.split(" ", 2)
-    status = int(parts[1]) if len(parts) >= 2 else 0
-    return status, rest
 
 
 def _parse_sse_block(raw: bytes) -> tuple[str, dict | None]:
