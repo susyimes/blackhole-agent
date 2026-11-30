@@ -74,6 +74,13 @@ historical keyword arguments. The capture API can stream new chunks through
 `on_output(stream, text)` and still return the final output. `read_output` can
 read only a diagnostic tail, including on timeout.
 
+On a failed Unbound validation replay, the turn's `turn.json` lists the captured
+stdout and stderr in `milestone_gate.validation_replay[].failure_output`. A log
+path is relative to `turn.json`. Each log holds the original bytes from the start
+of its stream, capped at 256 KiB per stream and 1 MiB per replay batch. The receipt
+records the original and retained sizes, and the inline tails remain available.
+The next turn's prompt points to the latest rejecting receipt with archived logs.
+
 Invocation workers can restrict filesystem access through Windows AppContainer
 or Linux Landlock. The tool and working directory are read/execute roots.
 Per-run scratch and explicit writable roots are writable. Output limits apply

@@ -748,8 +748,13 @@ def run_captured_process(
     on_output: Callable[[str, str], None] | None = None,
     preserve_scratch_to: Path | None = None,
     read_output: Callable[[BinaryIO], str] | None = None,
+    on_failure_output: Callable[[BinaryIO, BinaryIO], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Capture UTF-8 output and stop the owned process tree within cleanup grace."""
+    """Capture output and stop the owned process tree within cleanup grace.
+
+    Before decoding a failed exit or timeout, pass the open capture files to
+    ``on_failure_output`` so the caller can retain original bytes.
+    """
     if timeout <= 0:
         raise ValueError("timeout must be positive")
     # Capture handles and the bootstrap's startup-error channel are temporary.
@@ -940,6 +945,10 @@ def run_captured_process(
             raise OutputLimitExceeded(cap_bytes, observed, exceeded_stream)
         if exceeded_scratch:
             raise ScratchLimitExceeded(scratch_cap, exceeded_scratch)
+        if on_failure_output is not None and (process.returncode or timed_out or cleanup_error):
+            on_failure_output(stdout, stderr)
+            stdout.seek(0)
+            stderr.seek(0)
         if read_output is None:
             out = stdout.read(cap_bytes or -1).decode("utf-8", errors=stdout_errors)
             err = stderr.read(cap_bytes or -1).decode("utf-8", errors="replace")

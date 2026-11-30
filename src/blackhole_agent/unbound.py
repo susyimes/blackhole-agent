@@ -9,7 +9,6 @@ treated as capability growth.
 
 from __future__ import annotations
 
-import codecs
 import importlib
 import json
 import os
@@ -71,6 +70,13 @@ from blackhole_agent.pattern_register import (
 )
 from blackhole_agent.protected_paths import evaluate_candidate_protected_paths
 from blackhole_agent.soul import read_soul_snapshot, render_soul_layer
+from blackhole_agent.validation_replay import (
+    VALIDATION_TAIL_CHARS,
+    WITNESS_TIMEOUT_SECONDS,
+    read_validation_tail,
+    replay_failure_archive,
+    reproduce_resilient,
+)
 from blackhole_agent.capability_compounder import (
     CONTEXT_ONLY_OUTCOME_KINDS,
     OUTCOME_PREDICATE_PATTERN,
@@ -1131,6 +1137,7 @@ def _prepare_turn_prompt(state: UnboundMission, state_path: Path) -> TurnPrompt:
     else:
         mission_block = f"Mission goal:\n{state.goal}\n\nDone when:\n{state.done_when}"
     history = []
+    replay_evidence = ""
     for item in state.recent_turns[-RECENT_TURN_LIMIT:]:
         row = {
             "iteration": item.get("iteration"),
@@ -1149,7 +1156,11 @@ def _prepare_turn_prompt(state: UnboundMission, state_path: Path) -> TurnPrompt:
                 row["gate_feedback"] = "paperwork milestone auto-declined at intake: " + "; ".join(gate_reasons)
             elif gate_row.get("requested") and not gate_row.get("accepted"):
                 row["gate_feedback"] = "milestone rejected: " + "; ".join(gate_reasons)
+                if any(stream.get("path") for replay in (gate_row.get("validation_replay") or ())
+                       for stream in replay.get("failure_output", {}).values()):
+                    replay_evidence = str(state_path.parent / "turns" / f"{item['iteration']:04d}" / "turn.json")
         history.append(row)
+    evidence_block = f"\nLatest failed validation replay receipt: {replay_evidence}\n" if replay_evidence else ""
     ledger_block = capability_ledger_for_prompt(Path(state.workspace_path))
     soul_body = soul_for_prompt(Path(state.workspace_path), Path(state.repo_path))
     soul_block = f"\n{soul_body}\n" if soul_body else ""
@@ -1163,7 +1174,7 @@ def _prepare_turn_prompt(state: UnboundMission, state_path: Path) -> TurnPrompt:
     mission = f"""You are Blackhole Unbound, the single long-running agent responsible for this mission.
 
 There are no child agents in this version. Do not spawn, delegate to, fork, or simulate subagents. Work directly.
-{soul_block}
+{evidence_block}{soul_block}
 
 {mission_block}
 
@@ -1401,7 +1412,6 @@ def successful_validation(validation: tuple[dict[str, Any], ...]) -> bool:
 
 
 VALIDATION_REPLAY_TIMEOUT_SECONDS = 300
-VALIDATION_TAIL_CHARS = 4000
 BEHAVIOR_ACCEPTANCE_COMMAND = "controller:behavior-acceptance"
 
 
@@ -1459,33 +1469,6 @@ def _powershell_source(command: str) -> bytes:
         f"$global:LASTEXITCODE = 0\n{command}\n"
         "if (-not $? -and -not $LASTEXITCODE) { exit 1 }; exit $LASTEXITCODE\n"
     ).encode("utf-8")
-
-
-def _decode_native_tail(stream: BinaryIO, encoding: str, errors: str) -> str:
-    stream.seek(0)
-    decoder = codecs.getincrementaldecoder(encoding)(errors)
-    tail = ""
-    while block := stream.read(64 * 1024):
-        tail = (tail + decoder.decode(block))[-VALIDATION_TAIL_CHARS:]
-    return (tail + decoder.decode(b"", final=True))[-VALIDATION_TAIL_CHARS:]
-
-
-def _read_validation_tail(stream: BinaryIO, *, native_shell: bool) -> str:
-    """Keep at most 4000 characters, preserving the shell's decoding and newline conventions."""
-    size = stream.seek(0, os.SEEK_END)
-    stream.seek(max(0, size - 4 * (VALIDATION_TAIL_CHARS + 1)))
-    data = stream.read()
-    if native_shell and os.name == "nt" and not data.isascii():
-        # The whole native stream selects UTF-8 or OEM. Seeking into a DBCS
-        # trail byte can garble every subsequent character, even at the very end.
-        try:
-            return _decode_native_tail(stream, "utf-8", "strict")
-        except UnicodeDecodeError:
-            return _decode_native_tail(stream, "oem", "replace")
-    text = data.decode("utf-8", errors="replace")
-    if not native_shell:
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return text[-VALIDATION_TAIL_CHARS:]
 
 
 def split_posix_env_prefix(command: str) -> tuple[dict[str, str], str] | None:
@@ -1636,6 +1619,13 @@ def replay_validation_command(
         "command": command, "reported_exit_code": 0, "reproduced_exit_code": None,
         "timed_out": False, "ok": False, "stdout_tail": "", "stderr_tail": "",
     }
+
+    archive_failure = replay_failure_archive.get()
+
+    def retain_failure(stdout: BinaryIO, stderr: BinaryIO) -> None:
+        if archive_failure is not None:
+            receipt["failure_output"] = archive_failure(stdout, stderr)
+
     shell_fallback = False
     try:
         deadline = time.monotonic() + timeout
@@ -1657,7 +1647,8 @@ def replay_validation_command(
             completed = run_captured_process(
                 invocation, cwd=workspace, timeout=remaining, shell=native_shell, env=environment,
                 input=None if native_shell else _powershell_source(run_command),
-                read_output=partial(_read_validation_tail, native_shell=native_shell),
+                read_output=partial(read_validation_tail, native_shell=native_shell),
+                on_failure_output=retain_failure if archive_failure is not None else None,
             )
         else:
             completed = command_runner(
@@ -1694,10 +1685,9 @@ def reproduce_validation(
     *,
     timeout: float = VALIDATION_REPLAY_TIMEOUT_SECONDS,
     command_runner: Callable[..., Any] = subprocess.run,
+    turn_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Replay reported successful validations with the workspace toolchain."""
-
-    from blackhole_agent.validation_replay import WITNESS_TIMEOUT_SECONDS, reproduce_resilient
 
     return reproduce_resilient(
         workspace,
@@ -1705,6 +1695,7 @@ def reproduce_validation(
         timeout=timeout,
         witness_timeout=min(timeout, WITNESS_TIMEOUT_SECONDS),
         command_runner=command_runner,
+        turn_dir=turn_dir,
     )
 
 
@@ -1753,6 +1744,7 @@ def evaluate_milestone(
     autonomous: bool = False,
     baseline_ref: str = "",
     candidate_tree: str | None = None,
+    turn_dir: Path | None = None,
 ) -> MilestoneGate:
     # Prefer worktree bytecode after agent edits within this tick.
     cc = reload_worktree_compounder() if workspace is not None else None
@@ -1855,6 +1847,7 @@ def evaluate_milestone(
             decision.validation,
             timeout=replay_timeout if replay_timeout is not None else VALIDATION_REPLAY_TIMEOUT_SECONDS,
             command_runner=command_runner or subprocess.run,
+            turn_dir=turn_dir,
         )
         validation_replays.extend(command_replays)
         for replay in command_replays:
@@ -2264,6 +2257,7 @@ def run_unbound_turn(
             autonomous=not state.operator_supplied,
             baseline_ref=state.last_milestone_head,
             candidate_tree=expected[1] if expected else None,
+            turn_dir=turn_dir,
         )
         if contract_changed:
             gate = replace(

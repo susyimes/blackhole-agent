@@ -1,70 +1,48 @@
-"""An unclassified PowerShell comparison takes the agent-shell fallback.
-
-The comparison exits 0. A native validator retains exit 4 and a cmd
-assignment chain retains exit 0.
-
-Prints JSON with boolean passed and nonempty observed. Exit 0 for both met
-and unmet outcomes.
-"""
-
-from __future__ import annotations
+"""An unclassified PowerShell comparison preserves its native branch exit."""
 
 import json
 import sys
 from pathlib import Path
 
+from blackhole_agent.unbound import powershell_replay_argv, replay_validation_command
 
-def observe() -> tuple[bool, dict]:
-    from blackhole_agent.unbound import powershell_replay_argv, replay_validation_command
 
+def observe(rejected_case=False):
     python = str(Path(sys.executable).resolve())
     comparison = "if (1 -eq 1) { exit 0 } else { exit 4 }"
-    native = f'"{python}" -c "import sys; raise SystemExit(4)"'
-    chain = (
-        f'set BH_FALLBACK_MARK=1&& "{python}" -c "import os,sys; '
-        "raise SystemExit(0 if os.environ.get('BH_FALLBACK_MARK')=='1' else 7)\""
-    )
-    comparison_result = replay_validation_command(Path("."), comparison, timeout=30)
-    native_result = replay_validation_command(Path("."), native, timeout=30)
-    chain_result = replay_validation_command(Path("."), chain, timeout=30)
-    observed = {
-        "comparison_unclassified": powershell_replay_argv(comparison) is None,
-        "comparison_exit": comparison_result.get("reproduced_exit_code"),
-        "comparison_ok": comparison_result.get("ok"),
-        "comparison_fallback": comparison_result.get("shell_fallback"),
-        "native_exit": native_result.get("reproduced_exit_code"),
-        "native_ok": native_result.get("ok"),
-        "native_fallback": native_result.get("shell_fallback"),
-        "chain_exit": chain_result.get("reproduced_exit_code"),
-        "chain_ok": chain_result.get("ok"),
-        "chain_fallback": chain_result.get("shell_fallback"),
-    }
-    passed = (
-        observed["comparison_unclassified"] is True
-        and observed["comparison_ok"] is True
-        and observed["comparison_exit"] == 0
-        and observed["comparison_fallback"] is True
-        and observed["native_ok"] is False
-        and observed["native_exit"] == 4
-        and observed["native_fallback"] is not True
-        and observed["chain_ok"] is True
-        and observed["chain_exit"] == 0
-        and observed["chain_fallback"] is not True
-    )
+    native = f'"{python}" -c "raise SystemExit(4)"'
+    if rejected_case:
+        traced = f'"{python}" -c "import sys; sys.stderr.write(\'traceback-marker\\n\'); raise SystemExit(1)"'
+        cases = {
+            "rejected": ("if (1 -eq 0) { exit 0 } else { exit 5 }", 5, True),
+            "native": (native, 4, False),
+            "traced": (traced, 1, False),
+            "satisfied": (comparison, 0, True),
+        }
+    else:
+        chain = (f'set BH_FALLBACK_MARK=1&& "{python}" -c "import os; '
+                 "raise SystemExit(0 if os.environ.get('BH_FALLBACK_MARK')=='1' else 7)\"")
+        cases = {"comparison": (comparison, 0, True), "native": (native, 4, False), "chain": (chain, 0, False)}
+    observed = {"comparison_unclassified": powershell_replay_argv(comparison) is None}
+    passed = observed["comparison_unclassified"] if not rejected_case else True
+    for name, (command, code, fallback) in cases.items():
+        row = replay_validation_command(Path("."), command, timeout=30)
+        observed.update({f"{name}_exit": row["reproduced_exit_code"], f"{name}_ok": row["ok"],
+                         f"{name}_fallback": row.get("shell_fallback")})
+        passed &= (row["reproduced_exit_code"], row["ok"], bool(row.get("shell_fallback"))) == (code, code == 0, fallback)
     return passed, observed
 
 
-def test_unclassified_comparison_falls_back_to_the_agent_shell() -> None:
+def test_unclassified_comparison_falls_back_to_the_agent_shell():
     passed, observed = observe()
     assert passed, observed
 
 
-def main() -> int:
+def main(rejected_case=False):
     try:
-        passed, observed = observe()
+        passed, observed = observe(rejected_case)
     except Exception as exc:  # noqa: BLE001 - unmet outcome must still exit 0
-        passed = False
-        observed = {"error": type(exc).__name__, "detail": str(exc)[:500]}
+        passed, observed = False, {"error": type(exc).__name__, "detail": str(exc)[:500]}
     print(json.dumps({"passed": passed, "observed": observed}))
     return 0
 

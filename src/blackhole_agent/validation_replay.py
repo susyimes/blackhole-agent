@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import codecs
 import inspect
 import json
+import os
 import re
 import subprocess
 import tempfile
 import time
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, BinaryIO, Callable, Sequence
 
 from blackhole_agent import validation_env
 from blackhole_agent.capability_compounder import legacy_pipeline_was_used
@@ -29,6 +32,12 @@ _GROWTH_PROOF_INVOCATION = re.compile(
 WITNESS_TIMEOUT_SECONDS = 30
 # Keep the old five-command runtime allowance, without a command count cutoff.
 BATCH_TIMEOUT_MULTIPLIER = 5
+VALIDATION_TAIL_CHARS = 4000
+FAILURE_STREAM_BYTES = 256 * 1024
+FAILURE_TURN_BYTES = 1024 * 1024
+FailureOutputWriter = Callable[[BinaryIO, BinaryIO], dict[str, Any]]
+# Scope the archive to the original replay without changing the replay hook's call signature.
+replay_failure_archive = ContextVar[FailureOutputWriter | None]("replay_failure_archive", default=None)
 
 VALIDATION_REPLAY_RESILIENCE_DONE_WHEN = (
     f"capability_exists:{VALIDATION_REPLAY_RESILIENCE_ID};"
@@ -90,6 +99,64 @@ def poison_unbounded_proof_runner() -> Callable[..., Any]:
     return runner
 
 
+def _decode_native_tail(stream: BinaryIO, encoding: str, errors: str) -> str:
+    stream.seek(0)
+    decoder = codecs.getincrementaldecoder(encoding)(errors)
+    tail = ""
+    while block := stream.read(64 * 1024):
+        tail = (tail + decoder.decode(block))[-VALIDATION_TAIL_CHARS:]
+    return (tail + decoder.decode(b"", final=True))[-VALIDATION_TAIL_CHARS:]
+
+
+def read_validation_tail(stream: BinaryIO, *, native_shell: bool) -> str:
+    """Keep at most 4000 characters, preserving the shell's decoding and newline conventions."""
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(max(0, size - 4 * (VALIDATION_TAIL_CHARS + 1)))
+    data = stream.read()
+    if native_shell and os.name == "nt" and not data.isascii():
+        # The whole native stream selects UTF-8 or OEM. Seeking into a DBCS
+        # trail byte can garble every subsequent character, even at the very end.
+        try:
+            return _decode_native_tail(stream, "utf-8", "strict")
+        except UnicodeDecodeError:
+            return _decode_native_tail(stream, "oem", "replace")
+    text = data.decode("utf-8", errors="replace")
+    if not native_shell:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text[-VALIDATION_TAIL_CHARS:]
+
+
+def failure_output_writer(turn_dir: Path) -> FailureOutputWriter:
+    """Archive raw output once, keeping a prefix and the total byte count for each stream."""
+    remaining = FAILURE_TURN_BYTES
+
+    def archive(stdout: BinaryIO, stderr: BinaryIO) -> dict[str, Any]:
+        nonlocal remaining
+        evidence: dict[str, Any] = {}
+        folder = None
+        for name, stream in (("stdout", stdout), ("stderr", stderr)):
+            saved = {"stored_bytes": 0}
+            evidence[name] = saved
+            try:
+                size = stream.seek(0, os.SEEK_END)
+                saved["total_bytes"] = size
+                keep = min(size, remaining, FAILURE_STREAM_BYTES)
+                if not keep:
+                    continue
+                if folder is None:
+                    folder = Path(tempfile.mkdtemp(prefix="validation-output-", dir=turn_dir))
+                stream.seek(0)
+                path = folder / f"{name}.log"
+                remaining -= keep
+                stored = path.write_bytes(stream.read(keep))
+                saved.update(path=path.relative_to(turn_dir).as_posix(), stored_bytes=stored)
+            except OSError as error:
+                saved["archive_error"] = str(error)
+        return evidence
+
+    return archive
+
+
 def reproduce_resilient(
     workspace: Path,
     validation: Sequence[dict[str, Any]],
@@ -97,6 +164,7 @@ def reproduce_resilient(
     timeout: float = 300,
     witness_timeout: float = WITNESS_TIMEOUT_SECONDS,
     command_runner: Callable[..., Any] = subprocess.run,
+    turn_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Account for each successful claim within the same replay deadline."""
 
@@ -107,6 +175,7 @@ def reproduce_resilient(
     if not commands:
         return []
     deadline = time.monotonic() + timeout * BATCH_TIMEOUT_MULTIPLIER
+    archive = failure_output_writer(turn_dir) if turn_dir is not None else None
     locked = (workspace / "uv.lock").is_file()
     setup_error = ""
     if locked or (workspace / "pyproject.toml").is_file():
@@ -116,10 +185,14 @@ def reproduce_resilient(
         if locked and not ready["ok"]:
             setup_error = ready.get("sync_error") or f"Missing development tools: {', '.join(ready['missing_tools'])}"
 
-    def attempt(command: str, per_attempt_timeout: float) -> dict[str, Any]:
+    def attempt(command: str, per_attempt_timeout: float, *, retain: bool = True) -> dict[str, Any]:
         remaining = min(per_attempt_timeout, deadline - time.monotonic())
         if remaining > 0 and not setup_error:
-            return replay_validation_command(workspace, command, timeout=remaining, command_runner=command_runner)
+            token = replay_failure_archive.set(archive if retain else None)
+            try:
+                return replay_validation_command(workspace, command, timeout=remaining, command_runner=command_runner)
+            finally:
+                replay_failure_archive.reset(token)
         return {
             "command": command, "reported_exit_code": 0, "reproduced_exit_code": None,
             "ok": False, "timed_out": False, "not_run": True, "stdout_tail": "", "stderr_tail": "",
@@ -130,7 +203,7 @@ def reproduce_resilient(
     for command in commands:
         witness = derived_witness_command(command) if not setup_error else ""
         if witness:
-            witnessed = attempt(witness, witness_timeout)
+            witnessed = attempt(witness, witness_timeout, retain=False)
             if witnessed.get("ok"):
                 replays.append({**witnessed, "original_command": command, "witnessed": True, "derived_witness": witness})
                 continue
