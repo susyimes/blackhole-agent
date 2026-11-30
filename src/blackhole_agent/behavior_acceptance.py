@@ -1,10 +1,7 @@
-"""Run the same acceptance script against a historical checkout and working-tree bytes.
+"""Compare the baseline and prospective Git checkouts with one acceptance script.
 
-Each snapshot includes src and any files or directories declared by leading
-``# replay-input: relative/path`` comments. The candidate reads tracked and
-nonignored new files from the working tree. Each run gets private durable state.
-``# replay-environment: uv-locked`` opts into the revision's own locked default
-dependencies. Declare local dependency sources with ``# replay-input:``.
+Snapshots include src and files declared by ``# replay-input: relative/path``.
+``# replay-environment: uv-locked`` opts into each revision's locked dependencies.
 """
 
 from __future__ import annotations
@@ -12,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +18,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+from blackhole_agent.milestone_commit import preview_milestone_tree
 from blackhole_agent.process_capture import run_captured_process
 from blackhole_agent.revision_checkout import RevisionCheckout
 from blackhole_agent.validation_env import venv_python
@@ -181,13 +178,14 @@ def _shared_inputs(directory: Path) -> list[str]:
 
 
 def historical_snapshot(root: Path, revision: str, paths: list[str], destination: Path) -> None:
-    checkout = RevisionCheckout(root, revision, destination.parent)
-    modes = checkout.modes(*paths)
-    for name, mode in modes.items():
-        path = destination / _relative_input(os.fsdecode(name))
-        if mode not in {b"100644", b"100755"} or not path.resolve().is_relative_to(destination):
-            raise ValueError(f"unsupported link/path in baseline: {os.fsdecode(name)}")
-    checkout.write(destination, modes)
+    with tempfile.TemporaryDirectory(prefix="index-", dir=destination.parent) as index:
+        checkout = RevisionCheckout(root, revision, Path(index))
+        modes = checkout.modes(*paths)
+        for name, mode in modes.items():
+            path = destination / _relative_input(os.fsdecode(name))
+            if mode not in {b"100644", b"100755"} or not path.resolve().is_relative_to(destination):
+                raise ValueError(f"unsupported link/path in {destination.name}: {os.fsdecode(name)}")
+        checkout.write(destination, modes)
 
 
 def read_probe(root: Path, probe_path: str | Path) -> tuple[bytes, list[str], list[str]]:
@@ -199,33 +197,13 @@ def read_probe(root: Path, probe_path: str | Path) -> tuple[bytes, list[str], li
     return source, _input_paths(source), _shared_inputs(directory)
 
 
-def _candidate_snapshot(root: Path, paths: list[str], destination: Path) -> None:
-    entries = subprocess.check_output(
-        ["git", "--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths],
-        cwd=root, stderr=subprocess.PIPE, timeout=60,
-    )
-    for raw in dict.fromkeys(entries.split(b"\0")[:-1]):
-        name = _relative_input(os.fsdecode(raw))
-        source = root / name
-        if source.resolve() != source:
-            raise ValueError(f"unsupported link/path in candidate: {name}")
-        if not source.exists():
-            continue  # An unstaged deletion is part of the candidate.
-        if source.is_dir() and not (source / ".git").exists():
-            continue  # A tracked file can be replaced by a directory of new files.
-        if not source.is_file():
-            raise ValueError(f"unsupported candidate file type: {name}")
-        target = destination / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-
-
 def replay_behavior_acceptance(
     workspace: Path,
     baseline_ref: str,
     probe_path: str,
     *,
     timeout: int = 120,
+    candidate_tree: str | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"ok": False, "baseline_ref": baseline_ref, "probe": probe_path}
     try:
@@ -238,18 +216,18 @@ def replay_behavior_acceptance(
             ["git", "rev-parse", "--verify", f"{baseline_ref}^{{commit}}"],
             cwd=root, stderr=subprocess.PIPE, timeout=30,
         ).decode("ascii").strip()
+        candidate_tree = candidate_tree or preview_milestone_tree(root, subprocess.run)[1]
         paths = list(dict.fromkeys([*required, *shared]))
-        result.update(baseline_commit=revision, required_inputs=required, shared_inputs=shared)
+        result.update(baseline_commit=revision, candidate_tree=candidate_tree, required_inputs=required, shared_inputs=shared)
         with tempfile.TemporaryDirectory(prefix="blackhole-acceptance-") as directory:
             scratch = Path(directory).resolve()
-            historical_snapshot(root, revision, paths, scratch / "baseline")
-            _candidate_snapshot(root, paths, scratch / "candidate")
-            labels = ("baseline", "candidate")
-            for label in labels:
-                for path in required:
-                    if not (scratch / label / path).exists():
-                        raise ValueError(f"{label} missing replay input: {path}")
-            for label in labels:
+            trees = {"baseline": revision, "candidate": candidate_tree}
+            for label, tree in trees.items():
+                destination = scratch / label
+                historical_snapshot(root, tree, paths, destination)
+                if missing := next((path for path in required if not (destination / path).exists()), None):
+                    raise ValueError(f"{label} missing replay input: {missing}")
+            for label in trees:
                 run_dir = scratch / f"run-{label}"
                 run_dir.mkdir()
                 script = run_dir / "outcome_probe.py"
@@ -260,10 +238,10 @@ def replay_behavior_acceptance(
                 )
             result["ok"] = (result["baseline"]["status"], result["candidate"]["status"]) == ("unmet", "met")
             if not result["ok"]:
-                errors = [f"{label} {result[label]['error']}" for label in labels if "error" in result[label]]
+                errors = [f"{label} {result[label]['error']}" for label in trees if "error" in result[label]]
                 result["error"] = " | ".join(errors) or "the same probe must show baseline passed=false and candidate passed=true"
     except subprocess.CalledProcessError as exc:
         result["error"] = (exc.stderr or b"").decode("utf-8", "replace").strip()[-2000:] or str(exc)
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
+    except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError) as exc:
         result["error"] = str(exc)
     return result

@@ -8,7 +8,6 @@ from pathlib import Path
 
 from blackhole_agent.behavior_acceptance import replay_behavior_acceptance
 
-
 PROBE = "tests/acceptance/invoice.py"
 CATALOG = "locales/[fr]/labels.json"
 TEMPLATE = "forms/invoice [plain].txt"
@@ -78,17 +77,15 @@ def observe(scratch):
     settled = commit("settled invoice")
     write(CATALOG, json.dumps({"paid": "en attente"}))
     pending = commit("pending invoice")
-    reference = scratch / "reference"
-    git(root, "worktree", "add", "-q", "--detach", "--no-checkout", str(reference), settled)
-
     def reference_receipt(revision):
-        git(reference, "checkout", "-q", "--detach", revision)
+        reference = scratch / revision[:12]
+        git(root, "worktree", "add", "-q", "--detach", str(reference), revision)
         return runpy.run_path(str(reference / "src/invoice.py"))["receipt"]()
 
     unreadable, due, paid = [reference_receipt(revision) for revision in (broken, pending, settled)]
 
     write("forms/.gitattributes", "*.txt -text\n")
-    git(root, "commit", "-qm", "retire the old export format", "--", "forms/.gitattributes")
+    git(root, "--literal-pathspecs", "add", "--renormalize", "--", TEMPLATE)
     write(CATALOG, json.dumps({"paid": "index"}))
     git(root, "--literal-pathspecs", "add", CATALOG)
     write(CATALOG, json.dumps({"paid": "réglée"}))
@@ -102,15 +99,33 @@ def observe(scratch):
     undeclared = replay(settled, plain)
     (root / TEMPLATE).unlink()
     missing_candidate = replay(pending)
+    staged_label = json.loads(git(root, "show", ":" + CATALOG))["paid"]
+    lf = paid.replace("\r\n", "\n")
+    exact = INVOICE_PROBE.replace("rendered.rstrip('\\r\\n') == 'Facture réglée'", f"rendered == {lf!r}")
+    write(plain, HEADERS + exact)
+    (root / TEMPLATE).write_bytes("Facture {status}\n".encode("utf-16"))
+
+    def delivery(eol):
+        write("forms/.gitattributes", f"*.txt text eol={eol} working-tree-encoding=UTF-16\n")
+        index = root / ".git/index"
+        before = index.read_bytes()
+        verdict = replay(pending, plain)
+        untouched = before == index.read_bytes() and runpy.run_path(str(root / "src/invoice.py"))["receipt"]() == lf
+        return verdict, reference_receipt(commit(f"deliver {eol}")), untouched
+
+    refused, crlf_checkout, crlf_untouched = delivery("crlf")
+    accepted, lf_checkout, lf_untouched = delivery("lf")
     observed = {
         "git_receipts": [unreadable, due, paid],
         "unchanged": unchanged,
         "changed": changed,
         "repaired": repaired,
-        "staged_label": json.loads(git(root, "show", ":" + CATALOG))["paid"],
+        "staged_label": staged_label,
         "undeclared": undeclared,
         "missing_baseline": missing_baseline,
         "missing_candidate": missing_candidate,
+        "delivery_crlf": [refused, crlf_checkout, crlf_untouched],
+        "delivery_lf": [accepted, lf_checkout, lf_untouched],
     }
     passed = (
         [unreadable, due, paid] == ["Unreadable invoice form", "Facture en attente\r\n", "Facture réglée\r\n"]
@@ -123,6 +138,9 @@ def observe(scratch):
         and missing_baseline["receipts"] == [None, None]
         and not missing_candidate["accepted"] and TEMPLATE in missing_candidate["error"]
         and missing_candidate["receipts"] == [None, None]
+        and crlf_untouched and lf_untouched and crlf_checkout == paid and lf_checkout == lf
+        and not refused["accepted"] and refused["receipts"] == [due, crlf_checkout]
+        and accepted["accepted"] and accepted["receipts"] == [due, lf_checkout]
     )
     return {"passed": passed, "observed": observed}
 

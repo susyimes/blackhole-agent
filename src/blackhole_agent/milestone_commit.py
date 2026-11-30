@@ -209,7 +209,7 @@ def preview_milestone_tree(workspace: Path, runner: Callable[..., Any]) -> tuple
     with tempfile.TemporaryDirectory(prefix="bh-milestone-index-") as scratch:
         index = Path(scratch) / "index"
         if real_index.exists():
-            shutil.copyfile(real_index, index)
+            shutil.copy2(real_index, index)  # Git compares the index timestamp to cached file timestamps.
         return stage_milestone_tree(workspace, runner, {**os.environ, "GIT_INDEX_FILE": str(index)})
 
 

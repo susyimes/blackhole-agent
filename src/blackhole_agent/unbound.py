@@ -1752,6 +1752,7 @@ def evaluate_milestone(
     replay_timeout: int | None = None,
     autonomous: bool = False,
     baseline_ref: str = "",
+    candidate_tree: str | None = None,
 ) -> MilestoneGate:
     # Prefer worktree bytecode after agent edits within this tick.
     cc = reload_worktree_compounder() if workspace is not None else None
@@ -1840,7 +1841,9 @@ def evaluate_milestone(
         if not decision.acceptance_probe:
             reasons.append("autonomous milestone requires a before/after acceptance_probe under tests/acceptance")
         elif workspace is not None and not reasons:
-            acceptance = replay_behavior_acceptance(workspace, baseline_ref, decision.acceptance_probe)
+            acceptance = replay_behavior_acceptance(
+                workspace, baseline_ref, decision.acceptance_probe, candidate_tree=candidate_tree,
+            )
             validation_replays.append({"command": BEHAVIOR_ACCEPTANCE_COMMAND, **acceptance})
             if not acceptance["ok"]:
                 reasons.append(f"behavior acceptance failed: {acceptance.get('error', 'unknown outcome')}")
@@ -2253,6 +2256,7 @@ def run_unbound_turn(
             kernel=kernel_result.kernel,
             autonomous=not state.operator_supplied,
             baseline_ref=state.last_milestone_head,
+            candidate_tree=expected[1] if expected else None,
         )
         if contract_changed:
             gate = replace(
