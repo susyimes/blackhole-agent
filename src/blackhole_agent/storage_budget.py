@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -82,7 +83,26 @@ def default_ba_roots(repo_path: Path, *, errors: list[dict[str, str]] | None = N
     managed = _matching_children(
         repo.parent, lambda name: name.startswith(f".{repo.name}-") and name.endswith("-worktrees"), errors,
     )
-    return [repo, *managed]
+    roots = [repo, *managed]
+    try:
+        try:
+            (repo / ".git").lstat()
+        except FileNotFoundError:
+            return roots
+        for record in _registered_worktrees(repo):
+            path = Path(record["worktree"])
+            # create_mission always uses the mission ID as the checkout basename.
+            if not re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", path.name) or any(_inside(root, path) for root in roots):
+                continue
+            if "prunable" in record and not os.path.lexists(path):
+                continue
+            if _reparse_between(path.anchor, str(path)):
+                raise ValueError(f"registered mission checkout crosses a reparse point: {path}")
+            roots.append(path)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if errors is not None:
+            errors.append({"path": str(repo), "reason": str(error)})
+    return roots
 
 
 # Discovery and reclamation share the same names for owned TEMP children.
@@ -544,32 +564,13 @@ def supervisor_evolution_parent(repo_path: Path) -> Path:
     return repo.parent / f".{repo.name}-blackhole-worktrees"
 
 
-def _parse_worktree_porcelain(payload: str) -> list[dict[str, str]]:
-    records: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    for line in str(payload or "").splitlines():
-        if not line.strip():
-            if current.get("worktree"):
-                records.append(current)
-            current = {}
-            continue
-        if line.startswith("worktree "):
-            if current.get("worktree"):
-                records.append(current)
-            current = {"worktree": line[len("worktree ") :].strip()}
-        elif line.startswith("HEAD "):
-            current["head"] = line[len("HEAD ") :].strip()
-        elif line.startswith("branch "):
-            current["branch"] = line[len("branch ") :].strip()
-        elif line.strip() == "detached":
-            current["detached"] = "1"
-    if current.get("worktree"):
-        records.append(current)
-    return records
-
-
-def _path_key(path: Path | str) -> str:
-    return os.path.normcase(os.path.abspath(path))
+def _registered_worktrees(repo: Path, runner: Callable[..., Any] = subprocess.run) -> list[dict[str, str]]:
+    result = runner(["git", "worktree", "list", "--porcelain", "-z"], cwd=repo, capture_output=True,
+                    timeout=30, check=True)
+    return [
+        dict(field.partition(" ")[::2] for field in record.split("\0"))
+        for record in os.fsdecode(result.stdout).split("\0\0") if record
+    ]
 
 
 def reclaim_supervisor_evolution_checkouts(
@@ -619,33 +620,18 @@ def reclaim_supervisor_evolution_checkouts(
             _record_supervisor_reclaim(repo, report)
         return report
 
-    listed = runner(
-        ["git", "worktree", "list", "--porcelain"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if getattr(listed, "returncode", 1) != 0:
+    try:
+        records = _registered_worktrees(repo, runner)
+    except (OSError, subprocess.SubprocessError) as error:
         report["ok"] = False
-        report["errors"].append(
-            {
-                "error": (getattr(listed, "stderr", "") or getattr(listed, "stdout", "") or "worktree list failed")[
-                    :400
-                ]
-            }
-        )
+        report["errors"].append({"error": (os.fsdecode(getattr(error, "stderr", None) or b"") or str(error))[:400]})
         if record_receipt:
             _record_supervisor_reclaim(repo, report)
         return report
 
     registered: dict[str, dict[str, str]] = {}
-    for record in _parse_worktree_porcelain(getattr(listed, "stdout", "") or ""):
-        workspace = Path(record.get("worktree") or "")
-        if not workspace:
-            continue
+    for record in records:
+        workspace = Path(record["worktree"])
         if _is_reparse(str(workspace)):
             report["kept"].append({"workspace": str(workspace), "reason": "reparse_point_present"})
             continue
@@ -655,7 +641,7 @@ def reclaim_supervisor_evolution_checkouts(
         except OSError:
             report["kept"].append({"workspace": str(workspace), "reason": "outside_owned_root"})
             continue
-        registered[_path_key(workspace)] = record
+        registered[_norm(workspace)] = record
 
     try:
         children = list(parent.iterdir())
@@ -671,11 +657,11 @@ def reclaim_supervisor_evolution_checkouts(
         if _is_reparse(str(child)):
             report["kept"].append({"workspace": str(child), "reason": "reparse_point_present"})
             continue
-        record = registered.get(_path_key(child))
+        record = registered.get(_norm(child))
         if record is None:
             report["kept"].append({"workspace": str(child), "reason": "not_a_registered_worktree"})
             continue
-        head = str(record.get("head") or "")
+        head = record.get("HEAD", "")
         branch = str(record.get("branch") or "")
         assessment = assess_worktree_removal(
             repo,
