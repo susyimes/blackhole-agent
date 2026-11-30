@@ -351,6 +351,18 @@ def start_http_echo_server() -> Iterator[HttpEchoHandle]:
         yield HttpEchoHandle(url=f"http://{host}:{port}/mcp", server=server, thread=thread)
 
 
+@dataclass
+class _HttpSessionState:
+    session_id: str = ""
+    protocol_version: str = ""
+    event_socket: socket.socket | None = None
+    retired: bool = False
+
+
+class _ExpiredHttpSession(McpProtocolError):
+    """The peer refused a POST bearing a session ID before dispatch."""
+
+
 class McpHttpSession(_McpRequestMethods):
     """A streamable HTTP client with an optional GET listener for server events."""
 
@@ -382,9 +394,8 @@ class McpHttpSession(_McpRequestMethods):
         self.client_secret = str(client_secret or "")
         self.authorize_on_401 = bool(authorize_on_401)
         self.validate_structured = bool(validate_structured)
-        self.session_id = ""
+        self._session = _HttpSessionState()
         self.server_info: dict[str, Any] = {}
-        self.protocol_version = ""
         self.event_stream_open = False
         self.answered_requests: list[dict[str, Any]] = []
         self.server_notifications: list[dict[str, Any]] = []
@@ -398,37 +409,68 @@ class McpHttpSession(_McpRequestMethods):
         self._next_id = 0
         self._closed = threading.Event()
         self._auth_lock = threading.Lock()
+        self._session_lock = threading.Lock()
         self.event_stream_error = ""
         self._transport_lock = threading.Lock()
         self._sockets: set[socket.socket] = set()
 
     def start(self) -> "McpHttpSession":
+        self._session_for(time.monotonic() + self.timeout_seconds, expired=self._session)
+        return self
+
+    @property
+    def session_id(self) -> str:
+        return self._session.session_id
+
+    @property
+    def protocol_version(self) -> str:
+        return self._session.protocol_version
+
+    def _session_for(self, deadline_at: float, *, expired: _HttpSessionState | None = None) -> _HttpSessionState:
+        if not self._session_lock.acquire(timeout=max(0, deadline_at - time.monotonic())):
+            raise McpProtocolError("timeout waiting for MCP HTTP session")
+        try:
+            return self._initialize(deadline_at) if self._session is expired else self._session
+        finally:
+            self._session_lock.release()
+
+    def _initialize(self, deadline_at: float) -> _HttpSessionState:
+        session = _HttpSessionState()
         client_capabilities: dict[str, Any] = {"roots": {}}
         if self.answer_elicitation:
             client_capabilities["elicitation"] = {}
-        handshake = self.request(
+        handshake = self._request(
+            session,
             "initialize",
             {
                 "protocolVersion": DEFAULT_PROTOCOL_VERSION,
                 "capabilities": client_capabilities,
                 "clientInfo": CLIENT_INFO,
-            },
+            }, deadline_at,
         )
         if not isinstance(handshake, Mapping) or "serverInfo" not in handshake:
             raise McpProtocolError(f"malformed initialize result: {handshake!r}")
-        self.server_info = dict(handshake.get("serverInfo") or {})
-        self.protocol_version = str(handshake.get("protocolVersion") or "")
-        self.notify("notifications/initialized", {})
+        session.protocol_version = str(handshake.get("protocolVersion") or "")
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                   session=session, expect_response=False, deadline_at=deadline_at)
+        with self._transport_lock:
+            self._check_open()
+            self._session.retired = True
+            if self._session.event_socket is not None:
+                _interrupt_socket(self._session.event_socket)
+            self._session = session
+            self.server_info = dict(handshake.get("serverInfo") or {})
+            self.event_stream_open, self.event_stream_error = False, ""
         if self.listen_event_stream:
-            self._try_open_event_stream()
-        return self
+            self._try_open_event_stream(session, deadline_at)
+        return session
 
-    def _headers(self, accept: str) -> dict[str, str]:
+    def _headers(self, accept: str, session: _HttpSessionState) -> dict[str, str]:
         headers = {"Accept": accept}
-        if self.session_id:
-            headers["Mcp-Session-Id"] = self.session_id
-        if self.protocol_version:
-            headers["MCP-Protocol-Version"] = self.protocol_version
+        if session.session_id:
+            headers["Mcp-Session-Id"] = session.session_id
+        if session.protocol_version:
+            headers["MCP-Protocol-Version"] = session.protocol_version
         if self.access_token:
             headers["Authorization"] = f"Bearer {self.access_token}"
         return headers
@@ -460,22 +502,27 @@ class McpHttpSession(_McpRequestMethods):
             self._sockets.add(sock)
         return connection
 
-    def _read_events(self, pending: Iterator[dict[str, Any]], owner: ExitStack, *, get_stream: bool = False) -> None:
+    def _read_events(self, pending: Iterator[dict[str, Any]], owner: ExitStack, session: _HttpSessionState,
+                     *, get_stream: bool = False) -> None:
         """Transfer response ownership to the reader, including its final close."""
 
         def pump() -> None:
             try:
                 with owner:
                     for message in pending:
-                        if self._closed.is_set():
+                        if self._closed.is_set() or session.retired:
                             return
-                        self._handle_event_message(message)
+                        self._handle_event_message(message, session)
             except (OSError, HTTPException) as error:
-                if get_stream and not self._closed.is_set():
-                    self.event_stream_error = str(error)
+                with self._transport_lock:
+                    if get_stream and not (self._closed.is_set() or session.retired):
+                        self.event_stream_error = str(error)
             finally:
                 if get_stream:
-                    self.event_stream_open = False
+                    with self._transport_lock:
+                        session.event_socket = None
+                        if not session.retired:
+                            self.event_stream_open = False
 
         try:
             threading.Thread(target=pump, daemon=True).start()
@@ -488,7 +535,7 @@ class McpHttpSession(_McpRequestMethods):
         return build_opener(ProxyHandler({}), handler).open(request, timeout=deadline.remaining())
 
     def _post_events(self, response: HTTPResponse, owner: ExitStack, request_id: Any,
-                     deadline: _ResponseDeadline) -> dict[str, Any] | None:
+                     deadline: _ResponseDeadline, session: _HttpSessionState) -> dict[str, Any] | None:
         cursor = _SseCursor()
         with ExitStack() as resumed:
             while True:
@@ -498,10 +545,10 @@ class McpHttpSession(_McpRequestMethods):
                         self._check_open()
                         if _matches_response(message, request_id):
                             deadline.cancel(delivering_result=True)
-                            self._read_events(pending, owner.pop_all())
+                            self._read_events(pending, owner.pop_all(), session)
                             return message
                         deadline.remaining()
-                        self._handle_event_message(message, deadline_at=deadline.ends_at)
+                        self._handle_event_message(message, session, deadline_at=deadline.ends_at)
                 except (OSError, HTTPException):
                     if not cursor.event_id:
                         raise
@@ -513,8 +560,8 @@ class McpHttpSession(_McpRequestMethods):
                 self._closed.wait(cursor.retry_seconds)
                 self._check_open()
                 owner = resumed
-                response, _ = self._get_event_response(owner, deadline.remaining(), last_event_id=cursor.event_id,
-                                                       deadline=deadline)
+                response, _ = self._get_event_response(owner, deadline.remaining(), session,
+                                                       last_event_id=cursor.event_id, deadline=deadline)
                 content_type = response.headers.get_content_type()
                 if response.status != 200 or content_type != SSE_ACCEPT:
                     raise McpProtocolError(
@@ -522,12 +569,12 @@ class McpHttpSession(_McpRequestMethods):
                         status_code=response.status,
                     )
 
-    def _post(self, payload: Mapping[str, Any], *, expect_response: bool,
+    def _post(self, payload: Mapping[str, Any], *, session: _HttpSessionState, expect_response: bool,
               deadline_at: float = float("inf"), cancel_after: float | None = None,
               retry_auth: bool = True) -> dict[str, Any] | None:
         self._check_open()
         body = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        headers = {**self._headers(self.accept), "Content-Type": "application/json"}
+        headers = {**self._headers(self.accept, session), "Content-Type": "application/json"}
         request_id = payload.get("id")
         deadline = None
         try:
@@ -540,7 +587,8 @@ class McpHttpSession(_McpRequestMethods):
                         with suppress(McpProtocolError):
                             self._post({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {
                                 "requestId": request_id, "reason": "caller cancellation timer",
-                            }}, expect_response=False, deadline_at=min(deadline.ends_at, time.monotonic() + 1),
+                            }}, session=session, expect_response=False,
+                                       deadline_at=min(deadline.ends_at, time.monotonic() + 1),
                                        retry_auth=False)
 
                     def send_body() -> Iterator[bytes]:
@@ -553,13 +601,12 @@ class McpHttpSession(_McpRequestMethods):
                 request = Request(self.url, data=wire_body, headers=headers, method="POST")
                 response = owner.enter_context(self._open_request(owner, deadline, request))
                 deadline.remaining()
-                session = response.headers.get("Mcp-Session-Id")
-                if session:
-                    self.session_id = session
+                if payload.get("method") == "initialize":
+                    session.session_id = response.headers.get("Mcp-Session-Id") or ""
                 if not expect_response or response.status == 202:
                     return None
                 if response.headers.get_content_type() == SSE_ACCEPT:
-                    result = self._post_events(response, owner, request_id, deadline)
+                    result = self._post_events(response, owner, request_id, deadline, session)
                     if result is None:
                         deadline.remaining()
                     return result
@@ -580,9 +627,11 @@ class McpHttpSession(_McpRequestMethods):
             if status_code == 401 and retry_auth and self.authorize_on_401 and self.client_secret:
                 sent_token = headers.get("Authorization", "").removeprefix("Bearer ")
                 if self._authorize(www, sent_token, deadline.ends_at):
-                    return self._post(payload, expect_response=expect_response, deadline_at=deadline.ends_at,
-                                      cancel_after=cancel_after, retry_auth=False)
-            raise McpProtocolError(
+                    return self._post(payload, session=session, expect_response=expect_response,
+                                      deadline_at=deadline.ends_at, cancel_after=cancel_after, retry_auth=False)
+            expired = status_code == 404 and expect_response and headers.get("Mcp-Session-Id")
+            error_type = _ExpiredHttpSession if expired else McpProtocolError
+            raise error_type(
                 f"http {status_code} waiting for response id={request_id}",
                 status_code=status_code, www_authenticate=www,
             ) from error
@@ -601,6 +650,21 @@ class McpHttpSession(_McpRequestMethods):
 
     def request(self, method: str, params: Mapping[str, Any] | None = None, *,
                 cancel_after: float | None = None) -> Any:
+        started_at = time.monotonic()
+        deadline_at = started_at + self.timeout_seconds
+        session = self._session_for(deadline_at)
+        try:
+            return self._request(session, method, params, deadline_at, cancel_after)
+        except _ExpiredHttpSession:
+            current = self._session_for(deadline_at, expired=session)
+            if cancel_after is not None:
+                cancel_after -= time.monotonic() - started_at
+                if cancel_after <= 0:
+                    raise McpRequestCancelled("MCP tool request cancelled during session initialization") from None
+            return self._request(current, method, params, deadline_at, cancel_after)
+
+    def _request(self, session: _HttpSessionState, method: str, params: Mapping[str, Any] | None,
+                 deadline_at: float, cancel_after: float | None = None) -> Any:
         with self._transport_lock:
             self._next_id += 1
             request_id = self._next_id
@@ -611,7 +675,9 @@ class McpHttpSession(_McpRequestMethods):
                 "method": method,
                 "params": dict(params or {}),
             },
+            session=session,
             expect_response=True,
+            deadline_at=deadline_at,
             cancel_after=cancel_after if method == "tools/call" else None,
         )
         if not isinstance(response, dict):
@@ -660,9 +726,10 @@ class McpHttpSession(_McpRequestMethods):
             self._auth_lock.release()
 
     def notify(self, method: str, params: Mapping[str, Any] | None = None) -> None:
+        deadline_at = time.monotonic() + self.timeout_seconds
         self._post(
             {"jsonrpc": "2.0", "method": method, "params": dict(params or {})},
-            expect_response=False,
+            session=self._session_for(deadline_at), expect_response=False, deadline_at=deadline_at,
         )
 
     def call_tool(self, name: str, arguments: Mapping[str, Any], *,
@@ -671,7 +738,8 @@ class McpHttpSession(_McpRequestMethods):
         return self._tool_result(name, result)
 
     def _get_event_response(
-        self, owner: ExitStack, timeout: float, *, last_event_id: bytes = b"", deadline: _ResponseDeadline | None = None,
+        self, owner: ExitStack, timeout: float, session: _HttpSessionState, *,
+        last_event_id: bytes = b"", deadline: _ResponseDeadline | None = None,
     ) -> tuple[HTTPResponse, socket.socket]:
         url = urlsplit(self.url)
         connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
@@ -679,33 +747,41 @@ class McpHttpSession(_McpRequestMethods):
         connection = self._own_connection(owner, connection_type(url.netloc, timeout=timeout), deadline=deadline)
         sock = connection.sock
         assert sock is not None
-        headers: dict[str, str | bytes] = {**self._headers(SSE_ACCEPT), "Cache-Control": "no-cache"}
+        headers: dict[str, str | bytes] = {**self._headers(SSE_ACCEPT, session), "Cache-Control": "no-cache"}
         if last_event_id:
             headers["Last-Event-ID"] = last_event_id
         connection.request("GET", target, headers=headers)
         return owner.enter_context(connection.getresponse()), sock
 
-    def _try_open_event_stream(self) -> None:
+    def _try_open_event_stream(self, session: _HttpSessionState, deadline_at: float) -> None:
         """Best-effort GET SSE; POST-only hosted plugins stay on the plane."""
-        if self._closed.is_set() or not self.session_id:
+        remaining = deadline_at - time.monotonic()
+        if self._closed.is_set() or not session.session_id or remaining <= 0:
             return
         try:
             with ExitStack() as owner:
-                response, sock = self._get_event_response(owner, min(5, self.timeout_seconds))
+                deadline = _ResponseDeadline(5, deadline_at)
+                owner.callback(deadline.cancel)
+                response, sock = self._get_event_response(owner, deadline.remaining(), session, deadline=deadline)
+                deadline.cancel(delivering_result=True)
                 if response.status != 200 or response.headers.get_content_type() != SSE_ACCEPT:
                     self.event_stream_error = f"GET returned {response.status} {response.reason}"
                     return
                 sock.settimeout(None)
                 with self._transport_lock:
                     self._check_open()
+                    session.event_socket = sock
                     self.event_stream_open = True
                     self.event_stream_error = ""
-                self._read_events(_response_events(response), owner.pop_all(), get_stream=True)
+                self._read_events(_response_events(response), owner.pop_all(), session, get_stream=True)
         except (OSError, HTTPException, McpProtocolError) as exc:
             if not self._closed.is_set():
                 self.event_stream_error = str(exc)
 
-    def _handle_event_message(self, message: Mapping[str, Any], *, deadline_at: float = float("inf")) -> None:
+    def _handle_event_message(self, message: Mapping[str, Any], session: _HttpSessionState, *,
+                              deadline_at: float = float("inf")) -> None:
+        if session.retired:
+            return
         if not is_jsonrpc_server_request(message):
             if str(message.get("method") or "").startswith("notifications/"):
                 self.server_notifications.append(dict(message))
@@ -725,7 +801,7 @@ class McpHttpSession(_McpRequestMethods):
             {"method": method, "id": message.get("id"), "error": error}
         )
         try:
-            self._post(reply, expect_response=False, deadline_at=deadline_at)
+            self._post(reply, session=session, expect_response=False, deadline_at=deadline_at)
         except McpProtocolError:
             return
 

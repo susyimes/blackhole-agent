@@ -145,24 +145,15 @@ class McpPluginPlane:
     ) -> dict[str, Any]:
         """Handshake an isolated plugin again without restarting live siblings."""
 
+        def report(ok: bool, attempts: int = 0, error: str = "", *, already_live: bool = False) -> dict[str, Any]:
+            return dict(ok=ok, already_live=already_live, attempts=attempts, name=str(name), error=error)
+
         resolved = spec or self._specs.get(name)
         if resolved is None:
-            return {
-                "ok": False,
-                "already_live": False,
-                "attempts": 0,
-                "name": str(name),
-                "error": "unknown plugin",
-            }
+            return report(False, error="unknown plugin")
         self._specs[name] = resolved
         if name in self._sessions:
-            return {
-                "ok": True,
-                "already_live": True,
-                "attempts": 0,
-                "name": str(name),
-                "error": "",
-            }
+            return report(True, already_live=True)
         attempts = 0
         last_error = self._isolated.get(name) or "not serving"
         limit = max(1, int(max_attempts))
@@ -171,45 +162,21 @@ class McpPluginPlane:
             session, error = _handshake_session(resolved)
             if session is None:
                 last_error = error or "initialize closed"
-                self._accept_isolated(name, last_error)
             elif self.isolate_hung_calls:
                 try:
-                    payload = session.list_tools()
-                    tools = tuple(
-                        str(item.get("name") or "")
-                        for item in (payload.get("tools") or [])
-                        if isinstance(item, Mapping) and item.get("name")
-                    )
+                    tools = _advertised_tool_names(session.list_tools())
                     self._accept_live(name, session, tools)
-                    return {
-                        "ok": True,
-                        "already_live": False,
-                        "attempts": attempts,
-                        "name": str(name),
-                        "error": "",
-                    }
+                    return report(True, attempts)
                 except Exception as exc:
                     session.kill()
                     last_error = str(exc)
-                    self._accept_isolated(name, last_error)
             else:
                 _record_live(self, resolved, session)
-                return {
-                    "ok": True,
-                    "already_live": False,
-                    "attempts": attempts,
-                    "name": str(name),
-                    "error": "",
-                }
+                return report(True, attempts)
+            self._accept_isolated(name, last_error)
             if attempts < limit and delay > 0:
                 time.sleep(delay)
-        return {
-            "ok": False,
-            "already_live": False,
-            "attempts": attempts,
-            "name": str(name),
-            "error": last_error,
-        }
+        return report(False, attempts, last_error)
 
     def call_tool(
         self,
@@ -220,10 +187,7 @@ class McpPluginPlane:
         cancel_after: float | None = None,
         progress_token: str | int | None = None,
     ) -> dict[str, Any]:
-        session = self._sessions.get(server)
-        if session is None:
-            error = self.isolated_error(server) or "unknown plugin"
-            raise McpProtocolError(f"plugin {server!r} is not serving: {error}")
+        session = self._live_session(server)
         kwargs: dict[str, Any] = {}
         if cancel_after is not None:
             kwargs["cancel_after"] = cancel_after
@@ -232,13 +196,8 @@ class McpPluginPlane:
         try:
             return session.call_tool(name, arguments, **kwargs)
         except TypeError as exc:
-            if progress_token is not None:
-                raise McpProtocolError(
-                    f"plugin {server!r} cannot attach a progressToken"
-                ) from exc
-            raise McpProtocolError(
-                f"plugin {server!r} cannot cancel in-flight tools/call"
-            ) from exc
+            feature = "attach a progressToken" if progress_token is not None else "cancel in-flight tools/call"
+            raise McpProtocolError(f"plugin {server!r} cannot {feature}") from exc
         except McpProtocolError as exc:
             if self.isolate_hung_calls and is_mcp_transport_failure(exc):
                 self._accept_isolated(server, str(exc))
@@ -251,71 +210,34 @@ class McpPluginPlane:
             raise McpProtocolError(f"plugin {server!r} is not serving: {error}")
         return session
 
-    def list_resources(self, server: str) -> dict[str, Any]:
+    def _invoke(self, server: str, method: str, rpc: str, *args: Any, fallback: str = "") -> Any:
         session = self._live_session(server)
-        list_fn = getattr(session, "list_resources", None)
-        if list_fn is None:
-            raise McpProtocolError(f"plugin {server!r} does not speak resources/list")
+        operation = getattr(session, method, None)
+        if operation is None and fallback:
+            operation = getattr(session, fallback, None)
+        if operation is None:
+            raise McpProtocolError(f"plugin {server!r} does not speak {rpc}")
         try:
-            return list_fn()
+            return operation(*args)
         except McpProtocolError as exc:
             if self.isolate_hung_calls and is_mcp_transport_failure(exc):
                 self._accept_isolated(server, str(exc))
             raise
+
+    def list_resources(self, server: str) -> dict[str, Any]:
+        return self._invoke(server, "list_resources", "resources/list")
 
     def list_resource_templates(self, server: str) -> dict[str, Any]:
-        session = self._live_session(server)
-        list_fn = getattr(session, "list_resource_templates", None)
-        if list_fn is None:
-            raise McpProtocolError(
-                f"plugin {server!r} does not speak resources/templates/list"
-            )
-        try:
-            return list_fn()
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
+        return self._invoke(server, "list_resource_templates", "resources/templates/list")
 
     def read_resource(self, server: str, uri: str) -> dict[str, Any]:
-        session = self._live_session(server)
-        read_fn = getattr(session, "read_resource", None)
-        if read_fn is None:
-            raise McpProtocolError(f"plugin {server!r} does not speak resources/read")
-        try:
-            return read_fn(uri)
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
+        return self._invoke(server, "read_resource", "resources/read", uri)
 
     def subscribe_resource(self, server: str, uri: str) -> dict[str, Any]:
-        session = self._live_session(server)
-        subscribe_fn = getattr(session, "subscribe_resource", None)
-        if subscribe_fn is None:
-            raise McpProtocolError(
-                f"plugin {server!r} does not speak resources/subscribe"
-            )
-        try:
-            return subscribe_fn(uri)
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
+        return self._invoke(server, "subscribe_resource", "resources/subscribe", uri)
 
     def unsubscribe_resource(self, server: str, uri: str) -> dict[str, Any]:
-        session = self._live_session(server)
-        unsubscribe_fn = getattr(session, "unsubscribe_resource", None)
-        if unsubscribe_fn is None:
-            raise McpProtocolError(
-                f"plugin {server!r} does not speak resources/unsubscribe"
-            )
-        try:
-            return unsubscribe_fn(uri)
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
+        return self._invoke(server, "unsubscribe_resource", "resources/unsubscribe", uri)
 
     def replace_roots(
         self,
@@ -341,114 +263,37 @@ class McpPluginPlane:
             )
         notify_fn(roots)
 
+    def _replace_advertised_tools(self, server: str, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise McpProtocolError(f"malformed tools/list result: {payload!r}")
+        self._tools[server] = _advertised_tool_names(payload)
+        return dict(payload)
+
     def refresh_tools(self, server: str) -> dict[str, Any]:
         """Re-list after notifications/tools/list_changed and replace the handshake snapshot."""
-
-        session = self._live_session(server)
-        refresh_fn = getattr(session, "refresh_tools", None)
-        if refresh_fn is None:
-            refresh_fn = getattr(session, "list_tools", None)
-        if refresh_fn is None:
-            raise McpProtocolError(f"plugin {server!r} does not speak tools/list")
-        try:
-            payload = refresh_fn()
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
-        if not isinstance(payload, Mapping):
-            raise McpProtocolError(f"malformed tools/list result: {payload!r}")
-        tools = tuple(
-            str(item.get("name") or "")
-            for item in (payload.get("tools") or [])
-            if isinstance(item, Mapping) and item.get("name")
-        )
-        self._tools[server] = tools
-        return dict(payload)
+        payload = self._invoke(server, "refresh_tools", "tools/list", fallback="list_tools")
+        return self._replace_advertised_tools(server, payload)
 
     def paginate_tools(self, server: str) -> dict[str, Any]:
-        """Follow ``nextCursor`` and replace the handshake snapshot with the full catalog."""
-
-        session = self._live_session(server)
-        paginate_fn = getattr(session, "paginate_tools", None)
-        if paginate_fn is None:
-            raise McpProtocolError(
-                f"plugin {server!r} does not speak cursor-paginated tools/list"
-            )
-        try:
-            payload = paginate_fn()
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
-        if not isinstance(payload, Mapping):
-            raise McpProtocolError(f"malformed tools/list result: {payload!r}")
-        tools = tuple(
-            str(item.get("name") or "")
-            for item in (payload.get("tools") or [])
-            if isinstance(item, Mapping) and item.get("name")
-        )
-        self._tools[server] = tools
-        return dict(payload)
+        """Follow nextCursor and replace the handshake snapshot with the full catalog."""
+        payload = self._invoke(server, "paginate_tools", "cursor-paginated tools/list")
+        return self._replace_advertised_tools(server, payload)
 
     def list_prompts(self, server: str) -> dict[str, Any]:
-        session = self._live_session(server)
-        list_fn = getattr(session, "list_prompts", None)
-        if list_fn is None:
-            raise McpProtocolError(f"plugin {server!r} does not speak prompts/list")
-        try:
-            return list_fn()
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
+        return self._invoke(server, "list_prompts", "prompts/list")
 
     def get_prompt(
-        self,
-        server: str,
-        name: str,
-        arguments: Mapping[str, Any] | None = None,
+        self, server: str, name: str, arguments: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        session = self._live_session(server)
-        get_fn = getattr(session, "get_prompt", None)
-        if get_fn is None:
-            raise McpProtocolError(f"plugin {server!r} does not speak prompts/get")
-        try:
-            return get_fn(name, arguments)
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
+        return self._invoke(server, "get_prompt", "prompts/get", name, arguments)
 
     def complete(
-        self,
-        server: str,
-        ref: Mapping[str, Any],
-        argument_name: str,
-        argument_value: str = "",
+        self, server: str, ref: Mapping[str, Any], argument_name: str, argument_value: str = "",
     ) -> dict[str, Any]:
-        session = self._live_session(server)
-        complete_fn = getattr(session, "complete", None)
-        if complete_fn is None:
-            raise McpProtocolError(f"plugin {server!r} does not speak completion/complete")
-        try:
-            return complete_fn(ref, argument_name, argument_value)
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
+        return self._invoke(server, "complete", "completion/complete", ref, argument_name, argument_value)
 
     def set_log_level(self, server: str, level: str) -> dict[str, Any]:
-        session = self._live_session(server)
-        set_fn = getattr(session, "set_log_level", None)
-        if set_fn is None:
-            raise McpProtocolError(f"plugin {server!r} does not speak logging/setLevel")
-        try:
-            return set_fn(level)
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
+        return self._invoke(server, "set_log_level", "logging/setLevel", level)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -509,22 +354,22 @@ def connect_mcp_plane(
         raise ValueError(f"duplicate MCP plugin names: {names}")
     plane = McpPluginPlane()
     plane.isolate_hung_calls = bool(isolate_hung_calls)
-    for spec in specs:
-        plane._specs[spec.name] = spec
+    plane._specs.update((spec.name, spec) for spec in specs)
     if not isolate_dead:
         return _connect_fail_closed(plane, specs)
     return _connect_isolated(plane, specs)
 
 
+def _advertised_tool_names(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    return tuple(
+        str(item["name"]) for item in (payload.get("tools") or [])
+        if isinstance(item, Mapping) and item.get("name")
+    )
+
+
 def _record_live(plane: McpPluginPlane, spec: McpPluginSpec, session: Any) -> None:
-    tools: tuple[str, ...] = ()
     try:
-        payload = session.list_tools()
-        tools = tuple(
-            str(item.get("name") or "")
-            for item in (payload.get("tools") or [])
-            if isinstance(item, Mapping) and item.get("name")
-        )
+        tools = _advertised_tool_names(session.list_tools())
     except McpProtocolError:
         tools = ()
     plane._accept_live(spec.name, session, tools)
@@ -543,19 +388,14 @@ def _handshake_session(spec: McpPluginSpec) -> tuple[Any | None, str]:
             authorize_on_401=spec.authorize_on_401,
             validate_structured=spec.validate_structured,
         )
-        try:
-            session.start()
-            return session, ""
-        except Exception as exc:
-            session.kill()
-            return None, str(exc)
-    session = McpStdioSession(
-        spec.command,
-        timeout_seconds=spec.timeout_seconds,
-        answer_sampling=spec.answer_sampling,
-        answer_elicitation=spec.answer_elicitation,
-        validate_structured=spec.validate_structured,
-    )
+    else:
+        session = McpStdioSession(
+            spec.command,
+            timeout_seconds=spec.timeout_seconds,
+            answer_sampling=spec.answer_sampling,
+            answer_elicitation=spec.answer_elicitation,
+            validate_structured=spec.validate_structured,
+        )
     try:
         session.start()
         return session, ""
@@ -603,11 +443,7 @@ def _connect_isolated(plane: McpPluginPlane, specs: Sequence[McpPluginSpec]) -> 
 
     pending: list[tuple[McpPluginSpec, Any]] = []
     for spec in specs:
-        recorded = results.get(spec.name)
-        if recorded is None:
-            plane._accept_isolated(spec.name, "handshake worker did not finish")
-            continue
-        session, error = recorded
+        session, error = results.get(spec.name, (None, "handshake worker did not finish"))
         if session is None:
             plane._accept_isolated(spec.name, error or "initialize response never arrived")
             continue
@@ -622,12 +458,7 @@ def _connect_isolated(plane: McpPluginPlane, specs: Sequence[McpPluginSpec]) -> 
 
     def discover(spec: McpPluginSpec, session: Any) -> None:
         try:
-            payload = session.list_tools()
-            tools = tuple(
-                str(item.get("name") or "")
-                for item in (payload.get("tools") or [])
-                if isinstance(item, Mapping) and item.get("name")
-            )
+            tools = _advertised_tool_names(session.list_tools())
             with lock:
                 discovery[spec.name] = (tools, "")
         except Exception as exc:
@@ -648,12 +479,7 @@ def _connect_isolated(plane: McpPluginPlane, specs: Sequence[McpPluginSpec]) -> 
         thread.join(timeout=discover_budget)
 
     for spec, session in pending:
-        recorded_discovery = discovery.get(spec.name)
-        if recorded_discovery is None:
-            plane._accept_isolated(spec.name, "tools/list never returned")
-            session.kill()
-            continue
-        tools, error = recorded_discovery
+        tools, error = discovery.get(spec.name, (None, ""))
         if tools is None:
             plane._accept_isolated(spec.name, error or "tools/list never returned")
             session.kill()
