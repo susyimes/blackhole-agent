@@ -710,7 +710,7 @@ next invocation. Scheduled callers can set `BLACKHOLE_PYTEST_CASE_TIMEOUT` in se
 With only a shard deadline, `active_at_shard_timeout` identifies the serial case running
 when the budget expired. A timeout during collection has no active case.
 
-To investigate a rejected promotion after its worktree has been removed, replay its failed pytest cases.
+To investigate a rejected promotion after its worktree has been removed, replay its failed health check.
 
 ```bash
 uv run --extra dev python -m blackhole_agent.suite_shards --repo . --replay-promotion path/to/supervisor-pass.json
@@ -726,7 +726,14 @@ yields `changed_failure`. A candidate that now passes yields `not_reproduced` wh
 also ran. Collection observations set `phase` to `collection` and compare diagnostics after
 normalizing temporary checkout paths. Missing modules or tests, skips, setup errors and timeouts
 yield `inconclusive`. The command exits zero when it can classify every entry. `--shard-timeout`
-limits each pytest run.
+limits each run.
+
+For a failed `ruff check .` or `uv run ruff check .`, replay runs the installed Ruff with each
+revision's lint configuration. `lint.findings` reports new diagnostics as `introduced`, a
+matching diagnostic on an unchanged source span as `inherited` even if line numbers shifted,
+and disappearing diagnostics as `resolved`. Each finding includes the original Ruff diagnostic
+on the applicable side. Both commands run with fixes disabled. The report exits nonzero if
+Ruff cannot complete either check.
 
 Run lint:
 

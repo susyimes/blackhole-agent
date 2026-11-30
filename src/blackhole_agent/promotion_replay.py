@@ -1,4 +1,4 @@
-"""Re-run the named pytest failures from a supervisor's pre-merge health check."""
+"""Compare failed pytest and Ruff promotion checks at the recorded revisions."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+from contextlib import contextmanager
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -44,11 +46,12 @@ def _git(cwd: Path, env: dict[str, str], *args: str) -> None:
                    check=True, capture_output=True, timeout=120)
 
 
-def _observe(repo: Path, revision: str, rows: list[str], scratch: Path, timeout: float) -> dict[str, Any]:
-    result = {"commit": revision, "cases": {}}
-    try:
-        if not isinstance(revision, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
-            raise ValueError("missing full commit ID in promotion receipt")
+@contextmanager
+def _checkout(repo: Path, revision: str):
+    if not isinstance(revision, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
+        raise ValueError("missing full commit ID in promotion receipt")
+    with tempfile.TemporaryDirectory(prefix="blackhole-promotion-") as directory:
+        scratch = Path(directory).resolve()
         tree = scratch / "checkout"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PYTHON"))
                and k not in {"VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST"}}
@@ -56,28 +59,90 @@ def _observe(repo: Path, revision: str, rows: list[str], scratch: Path, timeout:
              "--single-branch", "--", str(repo), str(tree))
         _git(tree, env, "remote", "remove", "origin")
         _git(tree, env, "-c", f"core.hooksPath={scratch / 'no-hooks'}", "checkout", "--quiet", "--detach", revision)
-        files = dict.fromkeys(row.partition("::")[0] for row in rows)
-        available = [name for name in files if (tree / name).is_file() and (tree / name).resolve().is_relative_to(tree)]
-        if not available:
-            return {**result, "detail": "recorded test files absent at this revision"}
-        env.update(PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
-                   BLACKHOLE_DURABLE_ROOT=str(scratch / "state"))
-        # -S excludes editable-install .pth files pointing back at the operator's checkout.
-        libraries = list(dict.fromkeys([sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
-                                        *(p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"})]))
-        request = dict(rows=rows, files=available, libraries=libraries, prefix=sys.prefix, exec_prefix=sys.exec_prefix)
-        output = scratch / "results.json"
-        worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
-        process = run_captured_process([sys.executable, "-I", "-S", str(worker), str(output)], input=json.dumps(request),
-                                       cwd=tree, env=env, timeout=timeout, read_output=_output_tail)
-        if output.is_file() and process.returncode in (0, 1, 5):
-            return {**result, **json.loads(output.read_bytes()), "exit_code": process.returncode}
-        detail = (process.stderr or process.stdout)[-1200:] or "pytest worker did not return observations"
-        return {**result, "exit_code": process.returncode, "error": detail}
-    except subprocess.CalledProcessError as exc:
-        return {**result, "error": (exc.stderr or b"").decode("utf-8", "replace")[-1000:] or str(exc)}
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return {**result, "error": str(exc)}
+        yield tree, env
+
+
+def _error_detail(exc: BaseException) -> str:
+    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+        return exc.stderr.decode("utf-8", "replace")[-1000:]
+    return str(exc)
+
+
+def _observe(repo: Path, revision: str, rows: list[str], timeout: float) -> dict[str, Any]:
+    result = {"commit": revision, "cases": {}}
+    try:
+        with _checkout(repo, revision) as (tree, env):
+            files = dict.fromkeys(row.partition("::")[0] for row in rows)
+            available = [name for name in files if (tree / name).is_file() and (tree / name).resolve().is_relative_to(tree)]
+            if not available:
+                return {**result, "detail": "recorded test files absent at this revision"}
+            env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
+                       BLACKHOLE_DURABLE_ROOT=str(tree.parent / "state"))
+            # -S excludes editable-install .pth files pointing back at the operator's checkout.
+            libraries = list(dict.fromkeys([sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
+                                            *(p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"})]))
+            request = dict(rows=rows, files=available, libraries=libraries, prefix=sys.prefix, exec_prefix=sys.exec_prefix)
+            output = tree.parent / "results.json"
+            worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
+            process = run_captured_process([sys.executable, "-I", "-S", str(worker), str(output)], input=json.dumps(request),
+                                           cwd=tree, env=env, timeout=timeout, read_output=_output_tail)
+            if output.is_file() and process.returncode in (0, 1, 5):
+                return {**result, **json.loads(output.read_bytes()), "exit_code": process.returncode}
+            detail = (process.stderr or process.stdout)[-1200:] or "pytest worker did not return observations"
+            return {**result, "exit_code": process.returncode, "error": detail}
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return {**result, "error": _error_detail(exc)}
+
+
+def _observe_lint(tree: Path, env: dict, timeout: float) -> list[dict]:
+    env = {key: value for key, value in env.items() if not key.startswith("RUFF_")}
+    env["XDG_CONFIG_HOME"] = env["APPDATA"] = str(tree.parent / "config")
+    command = [sys.executable, "-I", "-m", "ruff", "check", ".", "--output-format=json",
+               "--no-cache", "--no-fix-only", "--no-fix", "--no-show-fixes"]
+    run = run_captured_process(command, cwd=tree, env=env, timeout=timeout, stdout_errors="strict")
+    if run.returncode not in (0, 1) or not run.stdout.strip():
+        raise ValueError((run.stderr or run.stdout)[-1200:].strip() or f"Ruff exited {run.returncode}")
+    rows = json.loads(run.stdout)
+    if not isinstance(rows, list) or bool(rows) != bool(run.returncode):
+        raise ValueError("Ruff did not return a complete diagnostics list")
+    for row in rows:
+        row["filename"] = (tree / row["filename"]).resolve().relative_to(tree).as_posix()
+    return rows
+
+
+def _compare_lint(before: list[dict], after: list[dict], target: Path, candidate: Path) -> list[dict]:
+    def key(row, start, end):
+        return (row["filename"], row.get("cell"), row["code"], row["message"], start, end,
+                row["location"]["column"], row["end_location"]["column"])
+
+    old = {key(row, row["location"]["row"], row["end_location"]["row"]): row for row in before}
+    line_maps = {}
+    cases = []
+    for row in after:
+        name = row["filename"]
+        cell = row.get("cell")
+        if (name, cell) not in line_maps:
+            left, right = (_source_lines(tree / name, cell) for tree in (target, candidate))
+            line_maps[name, cell] = {
+                b + offset: a + offset for a, b, size in SequenceMatcher(None, left, right).get_matching_blocks()
+                for offset in range(1, size + 1)
+            }
+        lines = line_maps[name, cell]
+        first, last = (row[field]["row"] for field in ("location", "end_location"))
+        start = lines.get(first)
+        same_span = start is not None and all(lines.get(line) == start + line - first for line in range(first, last + 1))
+        match = old.pop(key(row, start, lines[last]), None) if same_span else None
+        cases.append({"outcome": "inherited" if match else "introduced", "target": match, "candidate": row})
+    cases.extend({"outcome": "resolved", "target": row, "candidate": None} for row in old.values())
+    return cases
+
+
+def _source_lines(path: Path, cell: int | None) -> list[bytes] | list[str]:
+    source = path.read_bytes() if path.is_file() else b""
+    if cell is None or not source:
+        return source.splitlines()
+    cells = json.loads(source)["cells"]
+    return "".join(cells[cell - 1]["source"]).splitlines() if cell <= len(cells) else []
 
 
 def _output_tail(stream: BinaryIO) -> str:
@@ -132,24 +197,30 @@ def _compare_cases(rows: list[tuple[str, str]], target: dict, candidate: dict) -
 
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict[str, Any]:
-    """Compare pytest observations in two private checkouts of the recorded commits."""
+    """Compare observations in two private checkouts of the recorded commits."""
     repo = repo.resolve()
     try:
         record = json.loads(receipt.read_text(encoding="utf-8-sig"))
         promotion = record["promotion_result"]
-        rows = _failed_tests(promotion["health_checks"])
+        checks = promotion["health_checks"]
+        target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
+        pass_id = record.get("pass_id")
+        failed = next((check for check in checks if check.get("returncode")), {})
+        if failed.get("command") in (["ruff", "check", "."], ["uv", "run", "ruff", "check", "."]):
+            with _checkout(repo, target_id) as (old_tree, old_env), _checkout(repo, candidate_id) as (new_tree, new_env):
+                before = _observe_lint(old_tree, old_env, timeout)
+                after = _observe_lint(new_tree, new_env, timeout)
+                return {"ok": True, "pass_id": pass_id, "target": {"commit": target_id},
+                        "candidate": {"commit": candidate_id}, "cases": [],
+                        "lint": {"findings": _compare_lint(before, after, old_tree, new_tree)}}
+        rows = _failed_tests(checks)
         if not rows:
-            raise ValueError("no named pytest failures in the pre-merge health summary")
+            raise ValueError("no named pytest failures or supported Ruff check in the pre-merge health summary")
         selections = list(dict.fromkeys(row for _, row in rows))
-
-        def replay(key):
-            with tempfile.TemporaryDirectory(prefix="blackhole-promotion-") as directory:
-                return _observe(repo, promotion.get(key), selections, Path(directory).resolve(), timeout)
-
-        target, candidate = replay("target_before"), replay("candidate_head")
+        target, candidate = (_observe(repo, revision, selections, timeout) for revision in (target_id, candidate_id))
         cases = _compare_cases(rows, target, candidate)
         del target["cases"], candidate["cases"]
-        return {"ok": all(case["outcome"] != "inconclusive" for case in cases), "pass_id": record.get("pass_id"),
+        return {"ok": all(case["outcome"] != "inconclusive" for case in cases), "pass_id": pass_id,
                 "target": target, "candidate": candidate, "cases": cases}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        return {"ok": False, "error": str(exc), "cases": []}
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": _error_detail(exc), "cases": []}

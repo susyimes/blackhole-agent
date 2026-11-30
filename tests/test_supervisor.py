@@ -17,7 +17,6 @@ from blackhole_agent.supervisor import (
     build_wake_command,
     create_candidate_worktree,
     run_health_checks,
-    promote_candidate,
     run_startup_health_check,
     run_wake_once,
     supervisor_runner_status_from_heartbeat,
@@ -97,108 +96,80 @@ def test_supervisor_preserves_long_nested_candidate_paths_in_worktree_and_child_
     assert not child_repo_path.startswith(f"/{worktree_path.name}/")
 
 
-def test_run_wake_once_promotes_candidate_worktree_and_pushes(tmp_path):
-    repo = tmp_path / "repo"
+@pytest.mark.parametrize("outcome", ["published", "child_failed", "lint_failed", "rolled_back"])
+def test_supervisor_promotion_receipt(tmp_path, outcome):
+    repo, remote, output = (tmp_path / name for name in ("repo", "remote.git", "supervisor"))
     repo.mkdir()
-    output_dir = repo / ".blackhole-agent" / "supervisor"
-    rollback = output_dir / "growth" / "latest-rollback-point.json"
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True, timeout=30).strip()
+
+    git("init", "-qb", "main")
+    git("init", "--bare", "-q", str(remote))
+    git("config", "user.name", "Supervisor Fixture")
+    git("config", "user.email", "supervisor@example.invalid")
+    git("config", "commit.gpgsign", "false")
+    git("remote", "add", "origin", str(remote))
+    git("commit", "--allow-empty", "-qm", "base")
+    git("push", "-q", "origin", "main")
+    base = git("rev-parse", "HEAD")
+    rollback = output / "growth" / "latest-rollback-point.json"
     rollback.parent.mkdir(parents=True)
     rollback.write_text("{}\n", encoding="utf-8")
-    state: dict[str, object] = {
-        "child_ran": False,
-        "committed": False,
-        "merged": False,
-        "pushed": False,
-        "removed": False,
-    }
+    calls = []
 
     def runner(command, **kwargs):
         cwd = Path(kwargs["cwd"])
-        if command[:4] == ["git", "worktree", "add", "--detach"]:
-            candidate_path = Path(command[4])
-            candidate_path.mkdir(parents=True)
-            state["candidate"] = candidate_path
-            return subprocess.CompletedProcess(command, 0, stdout="prepared\n", stderr="")
+        calls.append(command)
         if command[:3] == [sys.executable, "-m", "blackhole_agent.github_growth"]:
-            state["child_ran"] = True
-            return subprocess.CompletedProcess(command, 0, stdout="child ok", stderr="")
-        if command == ["git", "branch", "--show-current"]:
-            if cwd == repo:
-                return subprocess.CompletedProcess(command, 0, stdout="main\n", stderr="")
-            branch = "codex/evolve\n" if state["child_ran"] else "\n"
-            return subprocess.CompletedProcess(command, 0, stdout=branch, stderr="")
-        if command == ["git", "rev-parse", "HEAD"]:
-            if cwd == repo:
-                head = "cand123\n" if state["merged"] else "base123\n"
-            else:
-                head = "cand123\n" if state["child_ran"] else "base123\n"
-            return subprocess.CompletedProcess(command, 0, stdout=head, stderr="")
-        if command == ["git", "rev-parse", "--verify", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="cand123\n", stderr="")
-        if command == ["git", "rev-parse", "--verify", "main"]:
-            return subprocess.CompletedProcess(command, 0, stdout="base123\n", stderr="")
-        if command[:2] == ["git", "status"]:
-            dirty = cwd != repo and state["child_ran"] and not state["committed"]
-            return subprocess.CompletedProcess(command, 0, stdout=" M src/example.py\n" if dirty else "", stderr="")
-        if command[:2] == ["git", "add"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command[:2] == ["git", "commit"]:
-            state["committed"] = True
-            return subprocess.CompletedProcess(command, 0, stdout="[branch cand123] ok\n", stderr="")
-        if command[:2] == ["uv", "run"]:
-            return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
-        if command == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command == ["git", "merge", "--ff-only", "cand123"]:
-            state["merged"] = True
-            return subprocess.CompletedProcess(command, 0, stdout="merged\n", stderr="")
-        if command == ["git", "push", "origin", "main"]:
-            state["pushed"] = True
-            return subprocess.CompletedProcess(command, 0, stdout="pushed\n", stderr="")
-        if command[:3] == ["git", "worktree", "remove"]:
-            state["removed"] = True
-            return subprocess.CompletedProcess(command, 0, stdout="removed\n", stderr="")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+            (cwd / "example.py").write_text("print('candidate')\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 3 if outcome == "child_failed" else 0, "", "")
+        if command == ["uv", "run", "ruff", "check", "."]:
+            code = 1 if outcome == "lint_failed" else 7 if outcome == "rolled_back" and cwd == repo else 0
+            return subprocess.CompletedProcess(command, code, "", "health failed" if code else "")
+        return subprocess.run(command, **kwargs)
 
-    config = SupervisorConfig(
-        repo_path=repo,
-        output_dir=output_dir,
-        worktree_parent_dir=tmp_path / "worktrees",
-        evolution_mode="codex",
-        model="gpt-5.5",
-        bypass_approvals_and_sandbox=True,
-    )
+    config = SupervisorConfig(repo_path=repo, output_dir=output, evolution_mode="codex", model="gpt-5.5",
+                              bypass_approvals_and_sandbox=True, health_commands=("uv run ruff check .",))
     record = run_wake_once(config, command_runner=runner)
+    latest = json.loads((output / "latest-supervisor-pass.json").read_bytes())
+    published_head = git("ls-remote", "origin", "refs/heads/main").split()[0]
+    if outcome == "child_failed":
+        assert record.returncode == 3 and record.commit_result is record.promotion_result is None
+        assert not any(command[:2] in (["git", "commit"], ["git", "merge"]) for command in calls)
+        assert git("rev-parse", "HEAD") == published_head == base
+        return
 
-    assert record.returncode == 0
-    assert record.worktree_result is not None
-    assert record.worktree_result.created is True
-    assert record.worktree_result.removed is False
-    assert record.commit_result is not None
-    assert record.commit_result.committed is True
-    assert record.promotion_result is not None
-    assert record.promotion_result.promoted is True
-    assert record.promotion_result.pushed is True
-    assert record.promotion_result.rollback_artifact_exists is True
-    assert record.promotion_result.restart_requested is True
-    assert state["pushed"] is True
-    assert state["removed"] is False
-
-    latest = json.loads((output_dir / "latest-supervisor-pass.json").read_text(encoding="utf-8"))
-    heartbeat = json.loads((output_dir / "latest-supervisor-heartbeat.json").read_text(encoding="utf-8"))
-    restart_request = json.loads((output_dir / "latest-restart-request.json").read_text(encoding="utf-8"))
-    activation = json.loads((output_dir / "latest-activation.json").read_text(encoding="utf-8"))
-    assert latest["promotion_result"]["promoted"] is True
-    assert latest["promotion_result"]["pushed"] is True
-    assert heartbeat["last_promoted"] is True
-    assert heartbeat["last_pushed"] is True
-    assert heartbeat["last_restart_requested"] is True
-    assert heartbeat["runner_liveness"]["status"] == "runner_asleep"
-    assert heartbeat["runner_liveness"]["controller_visible_status"] == "asleep"
-    assert restart_request["target_head"] == "cand123"
-    assert activation["reason"] == "promotion_applied"
-    assert activation["current_head"] == "cand123"
-    assert activation["previous_head"] == "base123"
+    promotion = record.promotion_result
+    serialized = latest["promotion_result"]
+    assert record.returncode == 0 and record.worktree_result.created and record.commit_result.committed
+    assert promotion.rollback_artifact_exists and promotion.target_before == base
+    assert promotion.candidate_head == record.finish_head != base
+    assert serialized["candidate_head"] == record.finish_head
+    assert promotion.promoted is promotion.pushed is promotion.restart_requested is (outcome == "published")
+    assert serialized["promoted"] is serialized["pushed"] is promotion.promoted
+    assert git("rev-parse", "HEAD") == published_head == (record.finish_head if promotion.pushed else base)
+    if outcome == "published":
+        heartbeat = json.loads((output / "latest-supervisor-heartbeat.json").read_bytes())
+        restart = json.loads((output / "latest-restart-request.json").read_bytes())
+        activation = json.loads((output / "latest-activation.json").read_bytes())
+        assert heartbeat["last_promoted"] and heartbeat["last_pushed"] and heartbeat["last_restart_requested"]
+        assert heartbeat["runner_liveness"]["status"] == "runner_asleep"
+        assert heartbeat["runner_liveness"]["controller_visible_status"] == "asleep"
+        assert restart["target_head"] == activation["current_head"] == record.finish_head
+        assert activation["reason"] == "promotion_applied" and activation["previous_head"] == base
+    elif outcome == "lint_failed":
+        check, = serialized["health_checks"]
+        assert check["command"] == ["uv", "run", "ruff", "check", "."] and check["returncode"] == 1
+        assert promotion.returncode == 1 and not promotion.post_merge_health_checks
+        assert not any(command[:2] == ["git", "merge"] for command in calls)
+    else:
+        assert promotion.returncode == 7 and promotion.rollback_attempted and promotion.rollback_succeeded
+        assert ["git", "merge", "--ff-only", record.finish_head] in calls
+        assert ["git", "reset", "--hard", base] in calls
+    if not promotion.pushed:
+        assert not any(command[:2] == ["git", "push"] for command in calls)
+        assert not record.worktree_result.removed
 
 
 def test_supervisor_runner_liveness_marks_reconnected_idle_runner_as_asleep(tmp_path):
@@ -437,67 +408,6 @@ def test_supervisor_runner_liveness_surfaces_failed_last_pass(tmp_path):
     assert status.last_effective_returncode == 7
 
 
-def test_promote_candidate_rolls_back_when_post_merge_health_fails(tmp_path):
-    repo = tmp_path / "repo"
-    candidate = tmp_path / "candidate"
-    repo.mkdir()
-    candidate.mkdir()
-    output_dir = repo / ".blackhole-agent" / "supervisor"
-    rollback = output_dir / "growth" / "latest-rollback-point.json"
-    rollback.parent.mkdir(parents=True)
-    rollback.write_text("{}\n", encoding="utf-8")
-    state = {"merged": False, "reset": False}
-    calls = []
-
-    def runner(command, **kwargs):
-        cwd = Path(kwargs["cwd"])
-        calls.append((command, cwd))
-        if command == ["git", "rev-parse", "--verify", "main"]:
-            return subprocess.CompletedProcess(command, 0, stdout="base123\n", stderr="")
-        if command == ["git", "status", "--porcelain"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command[:2] == ["uv", "run"]:
-            if cwd == candidate:
-                return subprocess.CompletedProcess(command, 0, stdout="candidate ok\n", stderr="")
-            return subprocess.CompletedProcess(command, 7, stdout="", stderr="post merge failed")
-        if command == ["git", "switch", "main"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command == ["git", "merge", "--ff-only", "cand123"]:
-            state["merged"] = True
-            return subprocess.CompletedProcess(command, 0, stdout="merged\n", stderr="")
-        if command == ["git", "rev-parse", "HEAD"]:
-            head = "base123\n" if state["reset"] else "cand123\n"
-            return subprocess.CompletedProcess(command, 0, stdout=head, stderr="")
-        if command == ["git", "reset", "--hard", "base123"]:
-            state["reset"] = True
-            return subprocess.CompletedProcess(command, 0, stdout="reset\n", stderr="")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    config = SupervisorConfig(
-        repo_path=repo,
-        output_dir=output_dir,
-        health_commands=("uv run pytest",),
-        push_promotions=True,
-    )
-    result = promote_candidate(
-        config,
-        candidate_repo_path=candidate,
-        pass_id="20260614T000000Z",
-        candidate_branch="codex/evolve",
-        candidate_head="cand123",
-        command_runner=runner,
-    )
-
-    assert result.promoted is False
-    assert result.pushed is False
-    assert result.returncode == 7
-    assert result.rollback_attempted is True
-    assert result.rollback_succeeded is True
-    assert state["merged"] is True
-    assert state["reset"] is True
-    assert ["git", "push", "origin", "main"] not in [call[0] for call in calls]
-
-
 @pytest.fixture
 def health_config(tmp_path):
     repo = tmp_path / "repo"
@@ -506,37 +416,22 @@ def health_config(tmp_path):
                             health_commands=("uv run pytest",))
 
 
-def _health_environment(config, checkout):
-    runner = Mock(return_value=subprocess.CompletedProcess(["uv", "run", "pytest"], 0, "ok\n", ""))
-    check, = run_health_checks(config, checkout, command_runner=runner)
-    assert check.returncode == 0
-    assert runner.call_args.args == (["uv", "run", "pytest"],)
-    assert runner.call_args.kwargs["cwd"] == checkout
-    return runner.call_args.kwargs["env"]
-
-
-def test_run_health_checks_isolates_candidate_import_environment(health_config, monkeypatch):
+@pytest.mark.parametrize("location,inherited", [("main", False), ("main", True), ("candidate", True)])
+def test_run_health_checks_uses_checkout_environment(health_config, monkeypatch, location, inherited):
     repo = health_config.repo_path
-    (repo / "src").mkdir()
-    outer = repo.parent / "outer"
-    monkeypatch.setenv("VIRTUAL_ENV", str(outer / ".venv"))
-    monkeypatch.setenv("PYTHONPATH", str(outer / "src"))
-    env = _health_environment(health_config, repo)
-    assert "VIRTUAL_ENV" not in env
-    assert env["PYTHONPATH"] == str(repo / "src")
-    assert env["UV_PROJECT_ENVIRONMENT"] == str(health_config.output_dir / "health-venv")
-
-
-def test_run_health_checks_keeps_candidate_worktree_on_its_own_uv_environment(health_config, monkeypatch):
-    candidate = health_config.repo_path.parent / "candidate"
-    candidate.mkdir()
-    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "inherited-health-venv")
-    assert "UV_PROJECT_ENVIRONMENT" not in _health_environment(health_config, candidate)
-
-
-def test_run_health_checks_uses_dedicated_main_worktree_health_venv(health_config):
-    env = _health_environment(health_config, health_config.repo_path)
-    assert env["UV_PROJECT_ENVIRONMENT"] == str(health_config.output_dir / "health-venv")
+    checkout = repo if location == "main" else repo.with_name("candidate")
+    checkout.mkdir(exist_ok=True)
+    if inherited:
+        for name in ("VIRTUAL_ENV", "PYTHONPATH", "UV_PROJECT_ENVIRONMENT"):
+            monkeypatch.setenv(name, str(repo.parent / "outer"))
+    runner = Mock(return_value=subprocess.CompletedProcess(["uv", "run", "pytest"], 0, "ok\n", ""))
+    check, = run_health_checks(health_config, checkout, command_runner=runner)
+    assert check.returncode == 0 and runner.call_args.args == (["uv", "run", "pytest"],)
+    assert runner.call_args.kwargs["cwd"] == checkout
+    env = runner.call_args.kwargs["env"]
+    assert "VIRTUAL_ENV" not in env and env["PYTHONPATH"] == str(checkout / "src")
+    expected_venv = str(health_config.output_dir / "health-venv") if location == "main" else None
+    assert env.get("UV_PROJECT_ENVIRONMENT") == expected_venv
 
 
 def test_provider_config_preflight_reports_missing_required_token_without_value(tmp_path, monkeypatch):
@@ -929,86 +824,36 @@ def test_upgrade_version_preflight_blocks_dev_versions_by_default():
     assert preflight["diagnostics"] == ["development or preview versions require explicit opt-in before upgrade"]
 
 
-def _startup_from_receipt(config, name, receipt, *, head, health_exit):
-    config.output_dir.mkdir(parents=True)
-    (config.output_dir / name).write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+@pytest.mark.parametrize("receipt_name,receipt,head,rollback", [
+    ("latest-activation.json", {"current_branch": "main", "current_head": "stable123",
+                                "previous_branch": "main", "previous_head": "older123"}, "hotfix123", None),
+    ("latest-supervisor-pass.json", {"promotion_result": {"target_before": "older123", "target_after": "stable123"}},
+     "hotfix123", None),
+    ("latest-activation.json", {"current_branch": "main", "current_head": "bad123",
+                                "previous_branch": "main", "previous_head": "stable123"}, "bad123", "stable123"),
+    ("latest-supervisor-pass.json", {"promotion_result": {"target_before": "base123"}}, "", "base123"),
+])
+def test_startup_health_uses_archived_receipt(health_config, receipt_name, receipt, head, rollback):
+    output = health_config.output_dir
+    output.mkdir(parents=True)
+    (output / receipt_name).write_text(json.dumps(receipt), encoding="utf-8")
     calls = []
 
     def runner(command, **kwargs):
         calls.append((command, kwargs["cwd"]))
         if command == ["uv", "run", "pytest"]:
-            return subprocess.CompletedProcess(command, health_exit, "", "broken startup" if health_exit else "")
-        output = {("git", "rev-parse", "HEAD"): head, ("git", "branch", "--show-current"): "main"}
-        return subprocess.CompletedProcess(command, 0, output.get(tuple(command), ""), "")
+            return subprocess.CompletedProcess(command, 9 if rollback else 0, "", "broken startup" if rollback else "")
+        stdout = {("git", "rev-parse", "HEAD"): head, ("git", "branch", "--show-current"): "main"}
+        return subprocess.CompletedProcess(command, 0, stdout.get(tuple(command), ""), "")
 
-    return run_startup_health_check(config, command_runner=runner), calls
-
-
-def _check_activation(config, name, receipt):
-    record, _ = _startup_from_receipt(config, name, receipt, head="hotfix123", health_exit=0)
+    record = run_startup_health_check(health_config, command_runner=runner)
     assert record.returncode == 0
-    activation = json.loads((config.output_dir / "latest-activation.json").read_bytes())
-    assert activation["reason"] == "startup_health_passed"
-    assert activation["current_head"] == "hotfix123"
-    assert activation["previous_head"] == "stable123"
-
-
-def test_startup_health_success_records_manual_activation_baseline(health_config):
-    receipt = dict(current_branch="main", current_head="stable123", previous_branch="main", previous_head="older123")
-    _check_activation(health_config, "latest-activation.json", receipt)
-
-
-def test_startup_health_success_bootstraps_activation_from_latest_promotion(health_config):
-    _check_activation(health_config, "latest-supervisor-pass.json",
-                      {"promotion_result": {"target_before": "older123", "target_after": "stable123"}})
-
-
-def _check_startup_rollback(config, name, receipt, *, head, rollback):
-    record, calls = _startup_from_receipt(config, name, receipt, head=head, health_exit=9)
-    assert record.returncode == 0
-    assert record.rollback_attempted is True
-    assert record.rollback_succeeded is True
-    assert record.rollback_target == rollback
-    assert (["git", "reset", "--hard", rollback], config.repo_path) in calls
-    latest = json.loads((config.output_dir / "latest-startup-health.json").read_bytes())
-    assert latest["rollback_succeeded"] is True
-
-
-def test_startup_health_failure_rolls_back_to_activation_previous_head(health_config):
-    receipt = dict(current_branch="main", current_head="bad123", previous_branch="main", previous_head="stable123")
-    _check_startup_rollback(health_config, "latest-activation.json", receipt, head="bad123", rollback="stable123")
-
-
-def test_startup_health_failure_rolls_back_to_previous_promotion(health_config):
-    _check_startup_rollback(health_config, "latest-supervisor-pass.json",
-                            {"promotion_result": {"target_before": "base123"}}, head="", rollback="base123")
-
-
-def test_run_wake_once_does_not_commit_or_promote_failed_pass(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    calls = []
-
-    def runner(command, **kwargs):
-        calls.append((command, Path(kwargs["cwd"])))
-        if command[:4] == ["git", "worktree", "add", "--detach"]:
-            Path(command[4]).mkdir(parents=True)
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command == ["git", "branch", "--show-current"]:
-            return subprocess.CompletedProcess(command, 0, stdout="main\n", stderr="")
-        if command == ["git", "rev-parse", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="before123\n", stderr="")
-        if command[:3] == [sys.executable, "-m", "blackhole_agent.github_growth"]:
-            return subprocess.CompletedProcess(command, 3, stdout="", stderr="failed")
-        if command[:3] == ["git", "worktree", "remove"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    config = SupervisorConfig(repo_path=repo, output_dir=repo / ".blackhole-agent" / "supervisor", model="gpt-5.5")
-    record = run_wake_once(config, command_runner=runner)
-
-    assert record.returncode == 3
-    assert record.commit_result is None
-    assert record.promotion_result is None
-    assert not any(call[0][:2] == ["git", "commit"] for call in calls)
-    assert not any(call[0][:2] == ["git", "merge"] for call in calls)
+    if rollback:
+        assert record.rollback_attempted and record.rollback_succeeded and record.rollback_target == rollback
+        assert (["git", "reset", "--hard", rollback], health_config.repo_path) in calls
+        latest = json.loads((output / "latest-startup-health.json").read_bytes())
+        assert latest["rollback_succeeded"] is True
+    else:
+        activation = json.loads((output / "latest-activation.json").read_bytes())
+        assert activation["reason"] == "startup_health_passed"
+        assert activation["current_head"] == "hotfix123" and activation["previous_head"] == "stable123"
