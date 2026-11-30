@@ -737,8 +737,10 @@ limits each run.
 
 The same command accepts a rejected Unbound `turn.json` with a recorded baseline and candidate
 tree. For a failed `python -m pytest [-q] FILE...` replay, it runs the original file selection in
-order at both snapshots and reports the original named failures in that context. The candidate
-tree can be replayed after rollback while its Git objects are still available.
+order at both snapshots and reports the original named failures in that context. New receipts
+keep both snapshots reachable across Git garbage collection using local
+`refs/blackhole-agent/rejected/` refs. The receipt lists the retained refs or records a retention
+error. Older receipts can be replayed while their Git objects are still available.
 
 For a failed `ruff check .` or `uv run ruff check .`, replay runs Ruff with each
 revision's lint configuration. `lint.findings` reports new diagnostics as `introduced`, a

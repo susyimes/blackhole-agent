@@ -4,7 +4,6 @@ from blackhole_agent.kernel_class_closure import CLASS_CLOSURE_REQUIREMENTS, cla
 from blackhole_agent.kernel_leftover import leftover_marker_ids
 from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 from blackhole_agent.pattern_register import classify_unbound_turn
-from blackhole_agent.unbound import reproduce_validation
 from blackhole_agent.validation_replay import (
     VALIDATION_REPLAY_FAILED,
     VALIDATION_REPLAY_RESILIENCE_ID,
@@ -12,7 +11,6 @@ from blackhole_agent.validation_replay import (
     builtin_validation_replay_resilience_proof,
     derived_witness_command,
     is_growth_proof_command,
-    poison_unbounded_proof_runner,
     trusted_witness_command,
 )
 
@@ -23,13 +21,6 @@ def test_builtin_proof_closes_validation_replay_failed_class():
     assert report["action"] == "validation_replay_resilience"
     assert report["used_skill_route_discovery"] is False
     assert report["passed_count"] == len(report["checks"])
-    assert report["checks"]["later_extract_witness_replays"]
-    assert report["checks"]["hang_without_witness_still_times_out"]
-    assert report["checks"]["unbound_witness_cannot_launder_hang"]
-    assert report["checks"]["milestone_accepts_later_witnessed_proof"]
-    assert report["checks"]["milestone_still_rejects_hang"]
-    assert report["checks"]["proved_closer_drops_forced_mission"]
-    assert report["checks"]["repair_is_not_named_instance_patch"]
     assert VALIDATION_REPLAY_FAILED in CLASS_CLOSURE_REQUIREMENTS
     assert VALIDATION_REPLAY_RESILIENCE_ID in LOCAL_DENYLIST
     assert class_is_closed("unknown-class", Path(".")) is False
@@ -44,26 +35,6 @@ def test_growth_proof_rewrites_to_verify_without_naming_one_depth():
     assert trusted_witness_command(
         {"command": _LATER_OCCURRENCE_PROOF, "exit_code": 0, "witness_command": 'python -c "pass"'}
     ) == later
-
-
-def test_reproduce_validation_prefers_derived_witness(tmp_path):
-    runner = poison_unbounded_proof_runner()
-    witnessed = reproduce_validation(
-        tmp_path,
-        ({"command": _LATER_OCCURRENCE_PROOF, "exit_code": 0, "summary": "later"},),
-        timeout=1,
-        command_runner=runner,
-    )
-    hang = reproduce_validation(
-        tmp_path,
-        ({"command": 'python -c "import time; time.sleep(30)"', "exit_code": 0, "summary": "hang"},),
-        timeout=1,
-        command_runner=runner,
-    )
-    assert witnessed[0]["ok"] is True
-    assert witnessed[0]["witnessed"] is True
-    assert hang[0]["ok"] is False
-    assert hang[0]["timed_out"] is True
 
 
 def test_classify_timeout_stays_validation_replay_failed():

@@ -1,9 +1,12 @@
 """Observe short commands and complete PowerShell scripts larger than Windows argv."""
 
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
+
+import pytest
 
 from blackhole_agent.unbound import replay_validation_command
 
@@ -44,6 +47,12 @@ def observe():
             if name in {"short_call", "cmd"}:
                 passed &= receipt["stdout_tail"].strip() == "31"
     return {"passed": passed, "observed": observations}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="uses Windows PowerShell and cmd.exe")
+def test_powershell_call_operator_replays_native_exit():
+    result = observe()
+    assert result["passed"], result
 
 
 if __name__ == "__main__":

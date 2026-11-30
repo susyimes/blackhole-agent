@@ -68,6 +68,7 @@ from blackhole_agent.pattern_register import (
     maybe_resolve_from_goal,
     required_pattern_mission,
 )
+from blackhole_agent.promotion_replay import retain_rejected_pytest_snapshot
 from blackhole_agent.protected_paths import evaluate_candidate_protected_paths
 from blackhole_agent.soul import read_soul_snapshot, render_soul_layer
 from blackhole_agent.validation_replay import (
@@ -1847,6 +1848,8 @@ def evaluate_milestone(
             command_runner=command_runner or subprocess.run,
             turn_dir=turn_dir,
         )
+        if turn_dir is not None and validation_replays:
+            retain_rejected_pytest_snapshot(workspace, validation_replays[0], command_replays)
         validation_replays.extend(command_replays)
         for replay in command_replays:
             if replay.get("ok"):
@@ -1857,11 +1860,8 @@ def evaluate_milestone(
             elif replay.get("timed_out"):
                 reasons.append(f"validation replay timed out: {replay['command']}")
             else:
-                reasons.append(
-                    "validation replay failed: "
-                    f"{replay['command']} reported exit 0 but controller replay got "
-                    f"exit {replay.get('reproduced_exit_code')}"
-                )
+                reasons.append(f"validation replay failed: {replay['command']} reported exit 0 "
+                               f"but controller replay got exit {replay.get('reproduced_exit_code')}")
         if not any(replay.get("ok") for replay in command_replays):
             reasons.append("no reported validation command reproduced successfully")
     if workspace is not None and not reasons and not waive:

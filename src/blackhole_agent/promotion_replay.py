@@ -93,6 +93,25 @@ def _error_detail(exc: BaseException) -> str:
     return str(exc)
 
 
+def retain_rejected_pytest_snapshot(repo: Path, acceptance: dict, replays: list[dict]) -> None:
+    """Keep both recorded snapshots reachable without moving the mission branch."""
+    baseline, tree = (acceptance.get(key, "") for key in ("baseline_commit", "candidate_tree"))
+    has_snapshots = all(isinstance(oid, str) and _OBJECT_ID.fullmatch(oid) for oid in (baseline, tree))
+    if not has_snapshots or not any(_failed_pytest_files(row) for row in replays):
+        return
+    namespace = "refs/blackhole-agent/rejected"
+    refs = {f"{namespace}/baselines/{baseline}": baseline, f"{namespace}/trees/{tree}": tree}
+    updates = "".join(f"update {ref} {oid}\n" for ref, oid in refs.items())
+    try:
+        result = run_captured_process(["git", "update-ref", "--no-deref", "--stdin"], cwd=repo,
+                                      input=updates.encode("ascii"), timeout=30)
+        result.check_returncode()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        acceptance["retention_error"] = _error_detail(error)
+    else:
+        acceptance["retained_refs"] = refs
+
+
 def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
              context: list[str] | None = None, candidate_tree: str | None = None) -> dict[str, Any]:
     result = {"tree": candidate_tree, "cases": {}} if candidate_tree else {"commit": revision, "cases": {}}
@@ -238,7 +257,10 @@ def _pytest_files(command: str) -> list[str]:
     """Interpret the recorded file selection as data, with no shell or pytest options from the receipt."""
     if re.search(r"[\x00\r\n;&|<>^%$`*?]", command):
         return []
-    args = shlex.split(command.replace("\\", "/"))
+    try:
+        args = shlex.split(command.replace("\\", "/"))
+    except ValueError:
+        return []
     if not args or not re.fullmatch(r"(?:\./)?(?:\.venv/(?:Scripts|bin)/)?python(?:\.exe)?", args[0], re.I):
         return []
     if args[1:3] != ["-m", "pytest"]:
@@ -261,10 +283,16 @@ def _unbound_context(record: dict) -> tuple[Any, str, list[str], list[dict]]:
     if not revision or not isinstance(tree, str) or not _OBJECT_ID.fullmatch(tree):
         raise ValueError("receipt has no recorded baseline commit and candidate tree")
     for row in replays:
-        command = row.get("command")
-        if row.get("reproduced_exit_code") == 1 and isinstance(command, str) and (files := _pytest_files(command)):
+        if files := _failed_pytest_files(row):
             return revision, tree, files, [{**row, "returncode": 1}]
     raise ValueError("no failed standalone 'python -m pytest [-q] FILE...' replay in receipt")
+
+
+def _failed_pytest_files(row: dict) -> list[str]:
+    command = row.get("command")
+    if row.get("reproduced_exit_code") == 1 and isinstance(command, str):
+        return _pytest_files(command)
+    return []
 
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict[str, Any]:

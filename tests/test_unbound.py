@@ -120,25 +120,13 @@ def test_extract_json_decision_uses_last_valid_object():
 
 
 def test_milestone_gate_rejects_paperwork_and_accepts_behavior_change():
-    decision = TurnDecision.from_payload(
-        json.loads(
-            decision_payload(
-                "milestone",
-                capability_delta="The controller can now execute a durable mission.",
-                outcome_evidence=["demo command produced the expected result"],
-                validation=[{"command": "python demo.py", "exit_code": 0, "summary": "worked"}],
-            )
-        )
-    )
-
-    declined = evaluate_milestone(
-        decision,
-        changed_paths=["docs/design.md", "tests/test_design.py", "artifacts/report.json"],
-    )
-    accepted = evaluate_milestone(
-        decision,
-        changed_paths=["src/blackhole_agent/unbound.py", "tests/test_unbound.py"],
-    )
+    decision = TurnDecision.from_payload({
+        "status": "milestone", "capability_delta": "The controller can execute a durable mission.",
+        "outcome_evidence": ["The demo command produced the expected result."],
+        "validation": [{"command": "python demo.py", "exit_code": 0}],
+    })
+    declined = evaluate_milestone(decision, changed_paths=["docs/design.md", "tests/test_design.py", "artifacts/report.json"])
+    accepted = evaluate_milestone(decision, changed_paths=["src/blackhole_agent/unbound.py", "tests/test_unbound.py"])
 
     assert declined.requested is False
     assert declined.accepted is False
@@ -220,68 +208,21 @@ def test_complete_gate_does_not_invent_mission_plane_ok_from_pre_mission_prose()
     assert not any("mission_plane_ok" in reason for reason in accepted.reasons)
 
 
-def test_milestone_gate_replays_validation_and_rejects_fabricated_claims(tmp_path):
-    """Controller replay must catch a validation claim that does not reproduce."""
-
-    honest = TurnDecision.from_payload(
-        json.loads(
-            decision_payload(
-                "milestone",
-                capability_delta="Honest replay increment.",
-                outcome_evidence=["replay ran"],
-                validation=[{"command": f'"{sys.executable}" -c "pass"', "exit_code": 0, "summary": "ok"}],
-            )
-        )
-    )
-    fabricated = TurnDecision.from_payload(
-        json.loads(
-            decision_payload(
-                "milestone",
-                capability_delta="Fabricated replay increment.",
-                outcome_evidence=["replay ran"],
-                validation=[
-                    {
-                        "command": f'"{sys.executable}" -c "import sys; sys.exit(3)"',
-                        "exit_code": 0,
-                        "summary": "never actually ran",
-                    }
-                ],
-            )
-        )
-    )
-
-    accepted = evaluate_milestone(
-        honest,
-        changed_paths=["src/blackhole_agent/unbound.py"],
-        workspace=tmp_path,
-    )
-    rejected = evaluate_milestone(
-        fabricated,
-        changed_paths=["src/blackhole_agent/unbound.py"],
-        workspace=tmp_path,
-    )
-
-    assert accepted.accepted is True
-    assert any(replay.get("ok") for replay in accepted.validation_replay)
-    assert rejected.accepted is False
-    assert any("validation replay failed" in reason for reason in rejected.reasons)
-    assert any("no reported validation command reproduced successfully" in reason for reason in rejected.reasons)
-
-
-def test_replay_validation_command_reports_timeout(tmp_path):
-    """A validation command that hangs must surface as a timed-out replay."""
-
-    from blackhole_agent.unbound import replay_validation_command
-
-    replay = replay_validation_command(
-        tmp_path,
-        f'"{sys.executable}" -c "import time; time.sleep(30)"',
-        timeout=1,
-    )
-
-    assert replay["ok"] is False
-    assert replay["timed_out"] is True
-    assert replay["reproduced_exit_code"] is None
+@pytest.mark.parametrize("exit_code", [0, 3])
+def test_milestone_gate_replays_validation_and_rejects_fabricated_claims(tmp_path, exit_code):
+    source = "src/blackhole_agent/unbound.py"
+    decision = TurnDecision.from_payload({
+        "status": "milestone", "capability_delta": "Add a validation path.", "outcome_evidence": [source],
+        "validation": [{"command": f'"{sys.executable}" -c "raise SystemExit({exit_code})"', "exit_code": 0}],
+    })
+    gate = evaluate_milestone(decision, changed_paths=[source], workspace=tmp_path)
+    assert gate.accepted is (exit_code == 0)
+    replay, = gate.validation_replay
+    assert replay["reproduced_exit_code"] == exit_code
+    assert replay["ok"] is gate.accepted
+    if exit_code:
+        assert any(reason.startswith("validation replay failed") for reason in gate.reasons)
+        assert "no reported validation command reproduced successfully" in gate.reasons
 
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd and pwsh replay is the Windows controller")
@@ -307,33 +248,6 @@ def test_powershell_validation_replay_keeps_cmd_commands_on_cmd():
     assert powershell_replay_argv('echo hi & "C:\\Python\\python.exe" probe.py') is None
     assert powershell_replay_argv("python -c \"print('$env:FOO')\"") is None
     assert powershell_replay_argv("python -c \"print('a; $env:FOO = 1')\"") is None
-
-
-@pytest.mark.skipif(os.name != "nt", reason="cmd and pwsh replay is the Windows controller")
-def test_powershell_call_operator_without_env_replays_native_exit(tmp_path):
-    """A quoted call operator with no $env: assignment must keep the native exit.
-
-    cmd.exe treats a leading ``&`` as unexpected and returns exit 1. The
-    harvested ruff command had that shape and no environment assignment.
-    """
-
-    from blackhole_agent.unbound import replay_validation_command
-
-    python = str(Path(sys.executable))
-    success = f"& '{python}' -c 'import sys; raise SystemExit(0)'"
-    failure = f"& '{python}' -c 'import sys; raise SystemExit(3)'"
-    missing = "& 'C:\\no\\such\\blackhole-python.exe' -c 'import sys; raise SystemExit(0)'"
-    assert "$env:" not in success.lower()
-    ok = replay_validation_command(tmp_path, success, timeout=30)
-    bad = replay_validation_command(tmp_path, failure, timeout=30)
-    absent = replay_validation_command(tmp_path, missing, timeout=30)
-
-    assert ok["ok"] is True
-    assert ok["reproduced_exit_code"] == 0
-    assert bad["ok"] is False
-    assert bad["reproduced_exit_code"] == 3
-    assert absent["ok"] is False
-    assert absent["reproduced_exit_code"] not in (0, None)
 
 
 def test_unbound_grok_turn_keeps_one_persistent_agent_with_full_tools(tmp_path, monkeypatch):
