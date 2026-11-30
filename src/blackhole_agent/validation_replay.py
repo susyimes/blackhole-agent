@@ -7,9 +7,11 @@ import inspect
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -155,6 +157,32 @@ def failure_output_writer(turn_dir: Path) -> FailureOutputWriter:
         return evidence
 
     return archive
+
+
+@contextmanager
+def observe_pytest_validation(command: str, environment: dict[str, str], receipt: dict[str, Any]):
+    """Capture phase reports from the exact replay subprocess, even without a terminal summary."""
+    from blackhole_agent.promotion_replay import _pytest_files
+
+    if replay_failure_archive.get() is None or not _pytest_files(command):
+        yield environment
+        return
+    with ExitStack() as scratch:
+        try:
+            directory = scratch.enter_context(tempfile.TemporaryDirectory(prefix="blackhole-validation-pytest-"))
+            plugin = Path(directory) / "_blackhole_validation_pytest_report.py"
+            shutil.copyfile(Path(__file__).with_name("_promotion_pytest.py"), plugin)
+        except OSError:
+            yield environment
+            return
+        path = os.pathsep.join(filter(None, (directory, environment.get("PYTHONPATH"))))
+        plugins = ",".join(filter(None, (environment.get("PYTEST_PLUGINS"), plugin.stem)))
+        try:
+            yield {**environment, "PYTHONPATH": path, "PYTEST_PLUGINS": plugins}
+        finally:
+            with suppress(OSError, ValueError):
+                lines = plugin.with_suffix(".jsonl").read_bytes().splitlines()
+                receipt["pytest_failures"] = [json.loads(line) for line in lines]
 
 
 def reproduce_resilient(

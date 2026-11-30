@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -14,6 +16,32 @@ def _normalize(detail, tree):
 
 def _fingerprint(detail):
     return hashlib.sha256(detail.encode("utf-8")).hexdigest()
+
+
+def pytest_configure():
+    # A pytest subprocess launched by a test is a separate invocation.
+    plugins = os.environ.get("PYTEST_PLUGINS", "").split(",")
+    os.environ["PYTEST_PLUGINS"] = ",".join(plugin for plugin in plugins if plugin != __name__)
+
+
+def _record_failure(report, phase):
+    if report.failed and not hasattr(report, "wasxfail"):
+        output = Path(__file__).with_suffix(".jsonl")
+        crash = getattr(report.longrepr, "reprcrash", None)
+        message = crash.message if crash is not None else str(report.longrepr)
+        line = json.dumps(dict(nodeid=report.nodeid, phase=phase, message=_normalize(message, Path.cwd())[-800:]))
+        with suppress(OSError):
+            with output.open("ab") as stream:
+                if stream.tell() + len(line) + 1 <= 32 * 1024:
+                    stream.write((line + "\n").encode("ascii"))
+
+
+def pytest_collectreport(report):
+    _record_failure(report, "collection")
+
+
+def pytest_runtest_logreport(report):
+    _record_failure(report, report.when)
 
 
 class RecordedCases:

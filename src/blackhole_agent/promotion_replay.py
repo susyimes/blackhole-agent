@@ -318,7 +318,13 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict
                 return {"ok": True, **identity, "target": {"commit": target_id},
                         "candidate": {"commit": candidate_id}, "cases": [],
                         "lint": {"findings": _compare_lint(before, after, old[0], new[0])}}
-        rows, candidate = _failed_tests(checks), None
+        original = {}
+        for report in failed.get("pytest_failures") or ():
+            phase, node = report["phase"], report["nodeid"]
+            file = node.partition("::")[0]
+            if phase in {"setup", "call", "teardown", "collection"} and file in (context or ()):
+                original.setdefault((phase, file if phase == "collection" else node), report)
+        rows, candidate = list(original) or _failed_tests(checks), None
         if not rows and context is not None:
             # A quiet or truncated receipt may never have named the original failures.
             # Run the candidate shard once and use its structured phase reports as selectors.
@@ -335,6 +341,10 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict
         if candidate is None:
             candidate = _observe(repo, candidate_id, selections, timeout, context=context, candidate_tree=candidate_tree)
         cases = _compare_cases(rows, target, candidate)
+        for case in cases:
+            occurrence = original.get((case["phase"], case["reported"]))
+            if occurrence is not None:
+                case["original"] = occurrence
         del target["cases"], candidate["cases"]
         return {"ok": all(case["outcome"] != "inconclusive" for case in cases), **identity,
                 "target": target, "candidate": candidate, "cases": cases}

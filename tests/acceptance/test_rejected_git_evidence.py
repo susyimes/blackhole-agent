@@ -1,5 +1,5 @@
 # replay-input: tests/acceptance/test_promotion_locked_dependencies.py
-"""The rejected checkout's original regression can be replayed after Git GC."""
+"""Recover persistent and one-time rejected pytest failures after Git GC."""
 
 import json
 import os
@@ -13,7 +13,8 @@ from blackhole_agent import suite_shards
 from blackhole_agent.unbound import TurnDecision, evaluate_milestone
 
 
-def observe(root):
+def observe(root, *, transient=False):
+    root.mkdir(exist_ok=True)
     helpers = Path(suite_shards.__file__).resolve().parents[2] / "tests/acceptance"
     fixture = runpy.run_path(str(helpers / "test_promotion_locked_dependencies.py"))["PromotionFixture"](root)
     source = fixture.repo / "src/pricing.py"
@@ -21,9 +22,22 @@ def observe(root):
     source.write_text("RATE = 125\n", encoding="ascii")
     tests = fixture.repo / "tests"
     (tests / "acceptance").mkdir(parents=True)
-    (tests / "test_invoice.py").write_text(
-        "from src.pricing import RATE\n\ndef test_invoice():\n    assert RATE == 125\n", encoding="ascii",
-    )
+    marker = root / "unavailable"
+    setup = """
+from pathlib import Path
+import pytest
+
+@pytest.fixture(autouse=True)
+def invoice():
+    marker = Path(%r)
+    if marker.exists():
+        marker.unlink()
+        raise RuntimeError('invoice store temporarily busy')
+""" % str(marker)
+    test = "from src.pricing import RATE\n\ndef test_invoice():\n    assert RATE in %r\n" % ((125, 999) if transient else (125,),)
+    (tests / "test_invoice.py").write_text((setup if transient else "") + test, encoding="utf-8")
+    if transient:
+        (fixture.repo / "pytest.ini").write_text("[pytest]\naddopts = -rN\n", encoding="ascii")
     (tests / "acceptance/quote.py").write_text(
         "import json\nfrom pricing import RATE\nprint(json.dumps({'passed': RATE == 999, 'observed': RATE}))\n",
         encoding="ascii",
@@ -38,6 +52,8 @@ def observe(root):
         "validation": [{"command": "python -m pytest -q tests/test_invoice.py", "exit_code": 0}],
     })
     path = os.pathsep.join((str(Path(sys.executable).parent), os.environ.get("PATH", os.defpath)))
+    if transient:
+        marker.touch()
     with patch.dict(os.environ, {**fixture.env, "PATH": path}):
         gate = evaluate_milestone(decision, changed_paths=["src/pricing.py"], workspace=fixture.repo, autonomous=True,
                                   baseline_ref=baseline, candidate_tree=candidate, turn_dir=root, replay_timeout=15)
@@ -64,14 +80,24 @@ def observe(root):
                     baseline_exit=old.get("exit_code"), candidate_exit=new.get("exit_code"), cases=cases,
                     checkout_preserved=fixture.state() == before, replay_error=new.get("error") or report.get("error"),
                     retention_error=acceptance.get("retention_error"))
+    node = "tests/test_invoice.py::test_invoice"
+    phase, outcome, candidate_exit = ("setup", "not_reproduced", 0) if transient else ("call", "introduced", 1)
     passed = (not gate.accepted and acceptance["ok"] and original["reproduced_exit_code"] == 1
-              and run.returncode == 0 and (old.get("exit_code"), new.get("exit_code")) == (0, 1)
+              and run.returncode == 0 and (old.get("exit_code"), new.get("exit_code")) == (0, candidate_exit)
               and (old.get("commit"), new.get("tree")) == (baseline, candidate)
-              and cases == [("call", "introduced", "tests/test_invoice.py::test_invoice")]
+              and cases == [(phase, outcome, node)]
               and observed["checkout_preserved"])
+    if transient:
+        expected = {"nodeid": node, "phase": "setup", "message": "RuntimeError: invoice store temporarily busy"}
+        observed.update(initial_failure=next(iter(report["cases"]), {}).get("original"),
+                        summary_absent="short test summary info" not in original["stdout_tail"])
+        passed = passed and observed["initial_failure"] == expected and observed["summary_absent"]
     return {"passed": passed, "observed": observed}
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="bh-rejected-git-") as directory:
-        print(json.dumps(observe(Path(directory))))
+        results = {name: observe(Path(directory) / name, transient=name == "transient")
+                   for name in ("persistent", "transient")}
+        print(json.dumps({"passed": all(row["passed"] for row in results.values()),
+                          "observed": {name: row["observed"] for name, row in results.items()}}))

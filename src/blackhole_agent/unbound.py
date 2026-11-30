@@ -74,6 +74,7 @@ from blackhole_agent.soul import read_soul_snapshot, render_soul_layer
 from blackhole_agent.validation_replay import (
     VALIDATION_TAIL_CHARS,
     WITNESS_TIMEOUT_SECONDS,
+    observe_pytest_validation,
     read_validation_tail,
     replay_failure_archive,
     reproduce_resilient,
@@ -1643,12 +1644,13 @@ def replay_validation_command(
                 raise subprocess.TimeoutExpired(command, timeout)
             native_shell = argv is None
             invocation = argv or normalize_cmd_single_quoted_args(normalize_cmd_program_slashes(run_command))
-            completed = run_captured_process(
-                invocation, cwd=workspace, timeout=remaining, shell=native_shell, env=environment,
-                input=None if native_shell else _powershell_source(run_command),
-                read_output=partial(read_validation_tail, native_shell=native_shell),
-                on_failure_output=retain_failure if archive_failure is not None else None,
-            )
+            with observe_pytest_validation(command, environment, receipt) as replay_env:
+                completed = run_captured_process(
+                    invocation, cwd=workspace, timeout=remaining, shell=native_shell, env=replay_env,
+                    input=None if native_shell else _powershell_source(run_command),
+                    read_output=partial(read_validation_tail, native_shell=native_shell),
+                    on_failure_output=retain_failure if archive_failure is not None else None,
+                )
         else:
             completed = command_runner(
                 run_command,
