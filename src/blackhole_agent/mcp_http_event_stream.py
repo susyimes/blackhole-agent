@@ -391,22 +391,12 @@ def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
     checks: dict[str, bool] = {}
     checks["denylists_self"] = MCP_HTTP_EVENT_ID in LOCAL_DENYLIST
     checks["leftover_marker"] = leftover_marker_ids(MCP_HTTP_EVENT_GOAL) == (MCP_HTTP_EVENT_ID,)
-    checks["http_goal_is_not_event_stream"] = leftover_marker_ids(MCP_HTTP_GOAL) != (
-        MCP_HTTP_EVENT_ID,
-    )
-    checks["reverse_goal_is_not_event_stream"] = leftover_marker_ids(MCP_REVERSE_GOAL) != (
-        MCP_HTTP_EVENT_ID,
-    )
+    checks["http_goal_is_not_event_stream"] = MCP_HTTP_EVENT_ID not in leftover_marker_ids(MCP_HTTP_GOAL)
+    checks["reverse_goal_is_not_event_stream"] = MCP_HTTP_EVENT_ID not in leftover_marker_ids(MCP_REVERSE_GOAL)
     checks["http_marker_stays_http"] = leftover_marker_ids(MCP_HTTP_GOAL) == (MCP_HTTP_ID,)
-    checks["reverse_marker_stays_reverse"] = leftover_marker_ids(MCP_REVERSE_GOAL) == (
-        MCP_REVERSE_ID,
-    )
-    checks["handshake_goal_is_not_event_stream"] = leftover_marker_ids(MCP_HANDSHAKE_GOAL) != (
-        MCP_HTTP_EVENT_ID,
-    )
-    checks["call_goal_is_not_event_stream"] = leftover_marker_ids(MCP_CALL_GOAL) != (
-        MCP_HTTP_EVENT_ID,
-    )
+    checks["reverse_marker_stays_reverse"] = leftover_marker_ids(MCP_REVERSE_GOAL) == (MCP_REVERSE_ID,)
+    checks["handshake_goal_is_not_event_stream"] = MCP_HTTP_EVENT_ID not in leftover_marker_ids(MCP_HANDSHAKE_GOAL)
+    checks["call_goal_is_not_event_stream"] = MCP_HTTP_EVENT_ID not in leftover_marker_ids(MCP_CALL_GOAL)
     checks["schema_version"] = SCHEMA_VERSION == 1
     checks["catalog_names_event_stream"] = (
         len(catalog) > 7
@@ -445,9 +435,7 @@ def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
         finally:
             naive.kill()
 
-        live = McpHttpSession(hosted.url, timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS)
-        try:
-            live.start()
+        with McpHttpSession(hosted.url, timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS) as live:
             tools = live.list_tools()
             names = tuple(
                 str(item.get("name") or "")
@@ -470,8 +458,6 @@ def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
             checks["progress_notification_on_get_stream"] = (
                 "notifications/progress" in notifications
             )
-        finally:
-            live.kill()
 
         declined = McpHttpSession(
             hosted.url,
@@ -490,7 +476,7 @@ def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
         finally:
             declined.kill()
 
-        mixed = connect_mcp_plane(
+        with connect_mcp_plane(
             [
                 McpPluginSpec(
                     "hosted",
@@ -505,8 +491,7 @@ def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
             ],
             isolate_dead=True,
             isolate_hung_calls=True,
-        )
-        try:
+        ) as mixed:
             hosted_echo = _extract_text(
                 mixed.call_tool("hosted", GATED_TOOL_NAME, {"text": "hosted-ok"})
             )
@@ -519,8 +504,6 @@ def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
                 and live_echo == "live-ok"
                 and bool(getattr(hosted_session, "event_stream_open", False))
             )
-        finally:
-            mixed.close()
 
     accepted, (live_goal, live_done, live_source) = _transport_catalog_trial(
         MCP_HTTP_EVENT_ID, MCP_HTTP_EVENT_GOAL, MCP_HTTP_EVENT_DONE_WHEN,
