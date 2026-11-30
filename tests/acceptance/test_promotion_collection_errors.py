@@ -1,4 +1,5 @@
 # replay-input: tests/acceptance/test_promotion_failure_replay.py
+# replay-input: tests/acceptance/test_promotion_locked_dependencies.py
 """Check collection-only and mixed promotion receipts without running unrelated tests."""
 
 import json

@@ -21,7 +21,7 @@ from typing import Any
 from blackhole_agent.milestone_commit import preview_milestone_tree
 from blackhole_agent.process_capture import run_captured_process
 from blackhole_agent.revision_checkout import RevisionCheckout
-from blackhole_agent.validation_env import venv_python
+from blackhole_agent.validation_env import sync_locked_environment
 
 _LOCKED_ENVIRONMENT = b"# replay-environment: uv-locked"
 _LOCKED_INPUTS = ("pyproject.toml", "uv.lock")
@@ -53,24 +53,6 @@ def _diagnostic_tail(text: str | None) -> str:
     return normalized[-4000:].encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
-def _sync_probe_environment(project: Path, scratch: Path, env: dict[str, str], timeout: float) -> Path:
-    for name in _LOCKED_INPUTS:
-        if not (project / name).is_file():
-            raise RuntimeError(f"locked probe setup missing {name}")
-    for key in ("PYTHONHOME", "PYTHONPATH", "UV_PROJECT", "UV_WORKING_DIR"):
-        env.pop(key, None)
-    python = venv_python(scratch)
-    env["UV_PROJECT_ENVIRONMENT"] = env["VIRTUAL_ENV"] = str(scratch / ".venv")
-    setup = run_captured_process(["uv", "sync", "--locked", "--no-install-project"], cwd=project,
-                                 env=env, timeout=timeout)
-    if setup.returncode or not python.is_file():
-        detail = (setup.stderr or setup.stdout).strip()[-1800:]
-        raise RuntimeError(f"locked probe setup failed: {detail or 'Python was not installed'}")
-    path = env.get("PATH", os.defpath)
-    env["PATH"] = os.pathsep.join((str(python.parent), path))
-    return python
-
-
 def execute_outcome_probe(
     implementation: Path | None,
     script: Path,
@@ -89,7 +71,7 @@ def execute_outcome_probe(
             deadline = time.monotonic() + timeout
             scratch = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="blackhole-probe-env-")))
             env = dict(os.environ if env is None else env)
-            command[0] = str(_sync_probe_environment(Path(implementation).parent, scratch, env, timeout))
+            command[0] = str(sync_locked_environment(Path(implementation).parent, scratch, env, timeout))
             timeout = deadline - time.monotonic()
             if timeout <= 0:
                 raise subprocess.TimeoutExpired(command, timeout)

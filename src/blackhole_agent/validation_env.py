@@ -13,6 +13,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from blackhole_agent.process_capture import run_captured_process
+
 DEV_EXTRA = "dev"
 # importable module names provided by the dev extra (pyyaml imports as yaml)
 DEV_TOOL_MODULES: tuple[str, ...] = ("pytest", "ruff", "yaml")
@@ -26,6 +28,27 @@ def venv_python(repo_path: Path) -> Path:
     if os.name == "nt":
         return Path(repo_path) / ".venv" / "Scripts" / "python.exe"
     return Path(repo_path) / ".venv" / "bin" / "python"
+
+
+def sync_locked_environment(
+    project: Path, scratch: Path, env: dict[str, str], timeout: float,
+    *, options: tuple[str, ...] = (), purpose: str = "locked probe",
+) -> Path:
+    """Install a snapshot's dependencies in a private environment and activate it for children."""
+    for name in ("pyproject.toml", "uv.lock"):
+        if not (project / name).is_file():
+            raise RuntimeError(f"{purpose} setup missing {name}")
+    for key in ("PYTHONHOME", "PYTHONPATH", "UV_PROJECT", "UV_WORKING_DIR"):
+        env.pop(key, None)
+    python = venv_python(scratch)
+    env["UV_PROJECT_ENVIRONMENT"] = env["VIRTUAL_ENV"] = str(scratch / ".venv")
+    setup = run_captured_process(["uv", "sync", "--locked", "--no-install-project", *options], cwd=project,
+                                 env=env, timeout=timeout)
+    if setup.returncode or not python.is_file():
+        detail = (setup.stderr or setup.stdout).strip()[-1800:]
+        raise RuntimeError(f"{purpose} setup failed: {detail or 'Python was not installed'}")
+    env["PATH"] = os.pathsep.join((str(python.parent), env.get("PATH", os.defpath)))
+    return python
 
 
 def validation_process_env(

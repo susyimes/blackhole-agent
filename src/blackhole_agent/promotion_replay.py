@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from blackhole_agent.process_capture import run_captured_process
+from blackhole_agent.validation_env import sync_locked_environment
 
 
 _SUMMARY_ROW = re.compile(r"(?P<kind>FAILED|ERROR) (?P<file>[^:]+\.py)(?P<case>::.+)?(?: - .*)?")
@@ -47,7 +48,7 @@ def _git(cwd: Path, env: dict[str, str], *args: str) -> None:
 
 
 @contextmanager
-def _checkout(repo: Path, revision: str):
+def _checkout(repo: Path, revision: str, timeout: float):
     if not isinstance(revision, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
         raise ValueError("missing full commit ID in promotion receipt")
     with tempfile.TemporaryDirectory(prefix="blackhole-promotion-") as directory:
@@ -59,7 +60,11 @@ def _checkout(repo: Path, revision: str):
              "--single-branch", "--", str(repo), str(tree))
         _git(tree, env, "remote", "remove", "origin")
         _git(tree, env, "-c", f"core.hooksPath={scratch / 'no-hooks'}", "checkout", "--quiet", "--detach", revision)
-        yield tree, env
+        python = None
+        if (tree / "uv.lock").is_file():
+            python = sync_locked_environment(tree, scratch, env, timeout, options=("--all-extras",),
+                                             purpose=f"locked promotion {revision[:12]}")
+        yield tree, env, python
 
 
 def _error_detail(exc: BaseException) -> str:
@@ -71,20 +76,25 @@ def _error_detail(exc: BaseException) -> str:
 def _observe(repo: Path, revision: str, rows: list[str], timeout: float) -> dict[str, Any]:
     result = {"commit": revision, "cases": {}}
     try:
-        with _checkout(repo, revision) as (tree, env):
+        with _checkout(repo, revision, timeout) as (tree, env, python):
             files = dict.fromkeys(row.partition("::")[0] for row in rows)
             available = [name for name in files if (tree / name).is_file() and (tree / name).resolve().is_relative_to(tree)]
             if not available:
                 return {**result, "detail": "recorded test files absent at this revision"}
             env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
                        BLACKHOLE_DURABLE_ROOT=str(tree.parent / "state"))
-            # -S excludes editable-install .pth files pointing back at the operator's checkout.
-            libraries = list(dict.fromkeys([sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
-                                            *(p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"})]))
-            request = dict(rows=rows, files=available, libraries=libraries, prefix=sys.prefix, exec_prefix=sys.exec_prefix)
+            command = [str(python or sys.executable), "-I"]
+            request = dict(rows=rows, files=available)
+            if python is None:
+                # Legacy receipts use installed tools, without editable .pth files.
+                command.append("-S")
+                request.update(prefix=sys.prefix, exec_prefix=sys.exec_prefix, libraries=list(dict.fromkeys([
+                    sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
+                    *(p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"}),
+                ])))
             output = tree.parent / "results.json"
             worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
-            process = run_captured_process([sys.executable, "-I", "-S", str(worker), str(output)], input=json.dumps(request),
+            process = run_captured_process([*command, str(worker), str(output)], input=json.dumps(request),
                                            cwd=tree, env=env, timeout=timeout, read_output=_output_tail)
             if output.is_file() and process.returncode in (0, 1, 5):
                 return {**result, **json.loads(output.read_bytes()), "exit_code": process.returncode}
@@ -94,11 +104,16 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float) -> dict
         return {**result, "error": _error_detail(exc)}
 
 
-def _observe_lint(tree: Path, env: dict, timeout: float) -> list[dict]:
+def _observe_lint(tree: Path, env: dict, python: Path | None, timeout: float) -> list[dict]:
     env = {key: value for key, value in env.items() if not key.startswith("RUFF_")}
     env["XDG_CONFIG_HOME"] = env["APPDATA"] = str(tree.parent / "config")
-    command = [sys.executable, "-I", "-m", "ruff", "check", ".", "--output-format=json",
-               "--no-cache", "--no-fix-only", "--no-fix", "--no-show-fixes"]
+    launcher = [sys.executable, "-I", "-m", "ruff"]
+    if python is not None:
+        executable = python.with_name("ruff.exe" if os.name == "nt" else "ruff")
+        if not executable.is_file():
+            raise ValueError("Ruff is missing from the locked promotion environment")
+        launcher = [str(executable)]
+    command = [*launcher, "check", ".", "--output-format=json", "--no-cache", "--no-fix-only", "--no-fix", "--no-show-fixes"]
     run = run_captured_process(command, cwd=tree, env=env, timeout=timeout, stdout_errors="strict")
     if run.returncode not in (0, 1) or not run.stdout.strip():
         raise ValueError((run.stderr or run.stdout)[-1200:].strip() or f"Ruff exited {run.returncode}")
@@ -207,12 +222,11 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict
         pass_id = record.get("pass_id")
         failed = next((check for check in checks if check.get("returncode")), {})
         if failed.get("command") in (["ruff", "check", "."], ["uv", "run", "ruff", "check", "."]):
-            with _checkout(repo, target_id) as (old_tree, old_env), _checkout(repo, candidate_id) as (new_tree, new_env):
-                before = _observe_lint(old_tree, old_env, timeout)
-                after = _observe_lint(new_tree, new_env, timeout)
+            with _checkout(repo, target_id, timeout) as old, _checkout(repo, candidate_id, timeout) as new:
+                before, after = (_observe_lint(*snapshot, timeout) for snapshot in (old, new))
                 return {"ok": True, "pass_id": pass_id, "target": {"commit": target_id},
                         "candidate": {"commit": candidate_id}, "cases": [],
-                        "lint": {"findings": _compare_lint(before, after, old_tree, new_tree)}}
+                        "lint": {"findings": _compare_lint(before, after, old[0], new[0])}}
         rows = _failed_tests(checks)
         if not rows:
             raise ValueError("no named pytest failures or supported Ruff check in the pre-merge health summary")

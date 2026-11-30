@@ -722,8 +722,10 @@ uv run --extra dev python -m blackhole_agent.suite_shards --repo . --replay-prom
 ```
 
 The command reads failed test cases and module collection errors from the pre-merge pytest summary.
-It checks out the recorded target and candidate commits in temporary local clones and uses the
-current Python test dependencies. Both Git objects must still be available. A module-only receipt
+Both Git objects must still be available. Replay checks them out into temporary local clones.
+A revision with `uv.lock` uses a private environment synced from that lock with its default
+dependency groups and all extras. Setup errors are reported without falling back to installed tools.
+Older revisions without a lock use the installed tools. A module-only receipt
 uses pytest collection without running test bodies. A mixed receipt also runs the named failed cases.
 Each result includes both observations. A passing target and failing candidate yields `introduced`.
 Two failures with the same source location and diagnostic yield `inherited`. A difference in either
@@ -733,7 +735,7 @@ normalizing temporary checkout paths. Missing modules or tests, skips, setup err
 yield `inconclusive`. The command exits zero when it can classify every entry. `--shard-timeout`
 limits each run.
 
-For a failed `ruff check .` or `uv run ruff check .`, replay runs the installed Ruff with each
+For a failed `ruff check .` or `uv run ruff check .`, replay runs Ruff with each
 revision's lint configuration. `lint.findings` reports new diagnostics as `introduced`, a
 matching diagnostic on an unchanged source span as `inherited` even if line numbers shifted,
 and disappearing diagnostics as `resolved`. Each finding includes the original Ruff diagnostic

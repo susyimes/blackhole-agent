@@ -1,27 +1,4 @@
-"""Bounded controller subprocesses, including Windows Git wrapper trees.
-
-PIPE capture can outlive a timed-out parent when a descendant inherits a pipe.
-Capture to files instead, so reaping the owned process never waits for pipe EOF.
-On every exit, stop that invocation's descendants before returning. Windows
-uses a gated job so even descendants of an already-exited launcher stay owned.
-POSIX commands and their ordinary descendants share a new process group.
-
-Untrusted tool trees on the invocation plane also pass ``max_output_bytes``:
-the parent never loads an oversized stdout/stderr blob into RAM, and a tree
-that keeps writing is reaped as soon as the capture files exceed the cap.
-The same trees pass ``max_scratch_bytes``: child-created files in the
-per-invocation TEMP directory — and, on Windows, the shared AppContainer
-package TEMP the OS actually rewrites ``TEMP`` to — are size-capped so a
-tool cannot fill the host volume even though RAM, CPU, process count, and
-captured stdout are already bounded. Shared extra TEMP trees count only
-bytes this invocation created or rewrote, so leftover files from an earlier
-tool cannot 502 a later small write. Kernel and git callers omit both
-arguments so their output and working directories stay unlimited.
-
-``on_output`` tails those same capture files while the tree still runs so a
-live HTTP client can stream stderr/stdout before the process exits. Callers
-that only need the final blob omit it.
-"""
+"""Capture controller subprocesses with bounded cleanup. See docs/quality-gates-and-cursor.md."""
 
 from __future__ import annotations
 
@@ -235,22 +212,8 @@ def _file_records(root: Path) -> dict[str, tuple[int, int]]:
 
 
 def _invocation_scratch_bytes(root: Path, before: dict[str, tuple[int, int]]) -> int:
-    """Bytes this invocation created or rewrote under a shared extra scratch root.
-
-    AppContainer TEMP is shared across invokes, so leftover files from an
-    earlier tool must not count against a later cap.
-    """
-
-    total = 0
-    for key, (size, mtime_ns) in _file_records(root).items():
-        prior = before.get(key)
-        if prior is None:
-            total += size
-            continue
-        prior_size, prior_mtime = prior
-        if size != prior_size or mtime_ns != prior_mtime:
-            total += size
-    return total
+    """Count this worker's new or changed files in shared scratch."""
+    return sum(record[0] for key, record in _file_records(root).items() if record != before.get(key))
 
 
 def _appcontainer_temp_path() -> Path | None:
@@ -373,12 +336,8 @@ def preserve_scratch_files(
     for root in extra_roots or ():
         if _same_scratch_path(root, scratch):
             continue
-        changed: set[str] = set()
         before = prior.get(str(root), {})
-        for key, record in _file_records(Path(root)).items():
-            previous = before.get(key)
-            if previous is None or previous != record:
-                changed.add(key)
+        changed = {key for key, record in _file_records(Path(root)).items() if record != before.get(key)}
         if not changed:
             continue
         _copy_scratch_tree(
@@ -749,19 +708,7 @@ def run_text_command(
     env: Mapping[str, str] | None = None,
     command_runner: Callable[..., Any] = subprocess.run,
 ) -> subprocess.CompletedProcess[str]:
-    """Capture text without dropping the transcript on a non-UTF-8 byte.
-
-    CPython's text-mode reader thread uses strict UTF-8. A leading byte such
-    as ``0xCE`` or ``0xD5`` raises ``UnicodeDecodeError`` inside
-    ``_readerthread`` (printed on the loop stderr) and ``communicate`` then
-    returns ``stdout=None`` while the child exit code is still set. Harvested
-    on 2026-09-03, 2026-09-04, and 2026-10-29. Replacement decoding keeps the
-    exit code and the text that followed the byte.
-
-    Injected runners keep the historical keyword set so test doubles that do
-    not accept ``encoding`` continue to work. The real ``subprocess.run``
-    path always passes ``errors="replace"``.
-    """
+    """Decode text with replacement and preserve the child exit code."""
 
     kwargs: dict[str, Any] = {
         "cwd": cwd,
@@ -802,47 +749,7 @@ def run_captured_process(
     preserve_scratch_to: Path | None = None,
     read_output: Callable[[BinaryIO], str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Return UTF-8 output, or raise TimeoutExpired within timeout + cleanup grace.
-
-    When ``resource_limits`` is given, the whole command tree runs under hard
-    bounds; on Windows the returned CompletedProcess carries a ``job_stats``
-    attribute with peak committed memory and job termination accounting.
-    ``shell=True`` passes a raw command string to the platform shell exactly
-    like ``subprocess.run(shell=True)`` — required for embedded quoting on
-    Windows. When ``cancel_event`` is given and becomes set while the tree
-    runs, the owned tree is terminated and :class:`ProcessCancelled` is raised
-    instead of waiting for the command to finish.
-    When ``sandbox_roots`` is given, the command is filesystem-sandboxed:
-    Windows AppContainer or Linux Landlock, allowlisted to those roots, the
-    working directory, a per-invocation scratch directory, and the interpreter
-    prefix. Host paths outside the allowlist are unreadable and unwritable.
-    The working directory and ``sandbox_roots`` (the vendored tool tree on
-    the invocation plane) are read/execute only so a tool cannot persist a
-    rewrite of its own source. Only the scratch directory and optional
-    ``sandbox_rw_roots`` are writable.
-    When ``max_output_bytes`` is given, stdout and stderr capture files are
-    size-capped: the tree is reaped once either stream exceeds the cap, and
-    the parent never decodes the oversized blob. Kernel callers omit this
-    argument so their output stays unlimited.
-    When ``max_scratch_bytes`` is given, child-created files in the
-    per-invocation TEMP directory (and the shared AppContainer TEMP Windows
-    rewrites ``TEMP`` to) are size-capped the same way: the tree is reaped
-    once this invocation's scratch bytes exceed the cap. Parent-owned
-    ``stdin.txt`` and ``startup-error.json`` are excluded from the tally, as
-    are leftover files a previous invoke left in the shared package TEMP.
-    Kernel callers omit this argument.
-    When ``on_output`` is given, each newly captured stdout/stderr chunk is
-    pushed as ``on_output(stream, text)`` while the tree still runs. The
-    final ``CompletedProcess`` still carries the full decoded blobs.
-    A caller needing just a diagnostic tail can supply a reader for each
-    seekable capture file. It also reads the final output on timeout.
-    When ``preserve_scratch_to`` is given, child-created files in the
-    per-invocation TEMP (and this invocation's new/rewritten files in the
-    shared AppContainer TEMP) are copied into that directory before the
-    scratch tree is deleted. Parent-owned ``stdin.txt`` /
-    ``startup-error.json``, symlinks, and oversized capped writes are not
-    copied. Kernel callers omit this argument.
-    """
+    """Capture UTF-8 output and stop the owned process tree within cleanup grace."""
     if timeout <= 0:
         raise ValueError("timeout must be positive")
     # Capture handles and the bootstrap's startup-error channel are temporary.

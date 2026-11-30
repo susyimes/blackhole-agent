@@ -1,8 +1,8 @@
+# replay-input: tests/acceptance/test_promotion_locked_dependencies.py
 """Replay archived fixture, assertion, and collection failures from real pytest receipts."""
 
 import json
-import os
-import subprocess
+import runpy
 import sys
 import tempfile
 from pathlib import Path
@@ -67,73 +67,48 @@ INVOICE_OUTCOMES = {
 
 
 def observe(root):
-    repo, trace, receipt = (root / name for name in ("shop", "trace", "pass.json"))
-    tests = repo / "pricing.py - tests"
-    tests.mkdir(parents=True)
-    env = {name: value for name, value in os.environ.items() if not name.startswith(("GIT_", "PYTEST_"))}
-    env.update(REPLAY_TRACE=str(trace), REPLAY_PREFIX=sys.prefix, REPLAY_PROMOTION_DAY="", PYTHONIOENCODING="utf-8",
-               PYTHONDONTWRITEBYTECODE="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
-               PYTHONPATH=str(Path(suite_shards.__file__).resolve().parents[1]))
-
-    def run(*args, **overrides):
-        return subprocess.run(args, cwd=repo, env=dict(env, **overrides), capture_output=True, encoding="utf-8",
-                              timeout=60)
-
-    def git(*args):
-        result = run("git", "-c", "user.name=Replay Fixture", "-c", "user.email=replay@example.invalid",
-                     "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *args)
-        result.check_returncode()
-        return result.stdout.strip()
-
-    def commit(message):
-        git("add", "--all")
-        git("commit", "-qm", message)
-        return git("rev-parse", "HEAD")
-
-    git("init", "-q")
+    helper = Path(suite_shards.__file__).resolve().parents[2] / "tests/acceptance/test_promotion_locked_dependencies.py"
+    trace = root / "trace"
+    fixture = runpy.run_path(str(helper))["PromotionFixture"](
+        root, REPLAY_TRACE=str(trace), REPLAY_PREFIX=sys.prefix, REPLAY_PROMOTION_DAY="",
+    )
+    tests = fixture.repo / "pricing.py - tests"
+    tests.mkdir()
     before = dict.fromkeys(("weekend - pair", "special", "setup", "cleanup", "transient", "unrelated"), 125)
     before.update(old=90, changed=111)
     after = {**before, "weekend - pair": 135, "changed": 112, "new": 113, "setup": 135}
     old_errors = dict(fresh="", shared="missing", changed="old", temporary="", optional="skip", quiet="")
     new_errors = dict(old_errors, fresh="broken", changed="new", optional="missing", added="missing")
-    catalog = repo / "catalog.json"
+    catalog = fixture.repo / "catalog.json"
     commits = {}
     for version, rates, errors in (("target", before, old_errors), ("candidate", after, new_errors)):
         for name in (*errors, "invoice"):
             (tests / f"test_{name}.py").write_text(FIXTURE, encoding="ascii")
         catalog.write_text(json.dumps([version, rates, errors]), encoding="ascii")
-        commits[version] = commit(version)
+        commits[version] = fixture.commit(version)
 
     def health(*args):
-        check = run(sys.executable, "-m", "pytest", "--color=no", "-q", "-rfE", "--tb=no",
-                    "-p", "no:cacheprovider", *args, str(tests), REPLAY_PROMOTION_DAY="1")
+        check = fixture.run(sys.executable, "-m", "pytest", "--color=no", "-q", "-rfE", "--tb=no",
+                            "-p", "no:cacheprovider", *args, str(tests), REPLAY_PROMOTION_DAY="1")
         return {"returncode": check.returncode, "stdout_tail": check.stdout}
 
     collection = health("--collect-only")
     mixed = health("--continue-on-collection-errors")
     (tests / "test_invoice.py").unlink()
-    commit("retire the original invoice suite")
+    fixture.commit("retire the original invoice suite")
     catalog.write_text("staged operator edit", encoding="ascii")
-    git("add", str(catalog))
+    fixture.git("add", str(catalog))
     catalog.write_text("unstaged operator edit", encoding="ascii")
-
-    def checkout_state():
-        return [git("show-ref"), git("rev-parse", "HEAD"), git("diff", "--cached"), git("diff"),
-                git("status", "--porcelain=v1", "--untracked-files=all")]
 
     def replay(check):
         trace.write_bytes(b"")
-        receipt.write_text(json.dumps({"promotion_result": {"target_before": commits["target"],
-                                                             "candidate_head": commits["candidate"],
-                                                             "health_checks": [check]}}), encoding="ascii")
-        result = run(sys.executable, "-m", "blackhole_agent.suite_shards", "--repo", str(repo),
-                     "--replay-promotion", str(receipt))
-        return result.returncode, json.loads(result.stdout), [json.loads(line) for line in trace.read_bytes().splitlines()]
+        code, report = fixture.replay(commits["target"], commits["candidate"], check)
+        return code, report, [json.loads(line) for line in trace.read_bytes().splitlines()]
 
-    initial = checkout_state()
+    initial = fixture.state()
     collect_code, collect_report, imports = replay(collection)
     code, report, trace_events = replay(mixed)
-    unchanged = checkout_state() == initial
+    unchanged = fixture.state() == initial
 
     def modules(reply):
         return {Path(case["reported"]).stem.removeprefix("test_"): case for case in reply["cases"]

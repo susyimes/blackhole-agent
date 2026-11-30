@@ -1,4 +1,4 @@
-"""Private pytest worker for an archived promotion. Started with python -I -S."""
+"""Private isolated pytest worker for an archived promotion."""
 
 import hashlib
 import json
@@ -91,9 +91,10 @@ class RecordedCases:
 
 def main():
     request = json.load(sys.stdin)
-    # On Python 3.10–3.13, -S also hides the virtual environment's prefixes.
-    sys.prefix, sys.exec_prefix = request["prefix"], request["exec_prefix"]
-    sys.path.extend(request["libraries"])
+    if "libraries" in request:
+        # On Python 3.10–3.13, -S also hides the legacy environment's prefixes.
+        sys.prefix, sys.exec_prefix = request["prefix"], request["exec_prefix"]
+        sys.path.extend(request["libraries"])
     import pytest
 
     tree = Path.cwd()

@@ -57,6 +57,33 @@ reference fixture, not source/version names, ledger flags or `builtin_*_proof`.
 This is regression evidence, not independent standards certification or a
 tamper-proof judge of model-authored tests.
 
+### Process capture for replay
+
+`run_captured_process` captures stdout and stderr in files so inherited pipes
+cannot hold a replay open after its foreground process exits. It reaps owned
+descendants on every exit through a Windows job or POSIX process group. A timeout
+raises `TimeoutExpired` within the requested time plus cleanup grace. Cancellation
+raises `ProcessCancelled` after stopping the tree. On Windows, callers using
+resource limits can read peak committed memory and termination counts from
+`job_stats`. `shell=True` passes the raw command string to the platform shell.
+
+Structured verdicts can request strict decoding. `run_text_command` defaults to
+UTF-8 replacement decoding for general transcripts so a legacy console byte
+keeps the transcript and original exit code. Injected test runners receive the
+historical keyword arguments. The capture API can stream new chunks through
+`on_output(stream, text)` and still return the final output. `read_output` can
+read only a diagnostic tail, including on timeout.
+
+Invocation workers can restrict filesystem access through Windows AppContainer
+or Linux Landlock. The tool and working directory are read/execute roots.
+Per-run scratch and explicit writable roots are writable. Output limits apply
+to each stream before decoding. Scratch limits count the invocation's newly
+created or updated files, including files in Windows' shared package TEMP.
+Parent stdin and startup files and leftovers from earlier runs are excluded.
+`preserve_scratch_to` copies eligible child files before scratch cleanup and
+excludes symlinks and oversized writes. Controller and Git callers leave file
+size limits unset.
+
 ## Cursor kernel
 
 Manual start example (does not automatically resume a paused loop):
