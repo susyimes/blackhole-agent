@@ -10,7 +10,6 @@ from typing import Any, Mapping
 from blackhole_agent.capability_compounder import (
     Capability,
     default_ledger_path,
-    legacy_pipeline_was_used,
     load_ledger,
     register_capability,
     save_ledger,
@@ -24,6 +23,7 @@ from blackhole_agent.mcp_client import (
     McpProtocolError,
     McpStdioSession,
     _extract_text,
+    _mcp_proof_command,
     echo_server_command,
     is_mcp_cancelled,
     is_mcp_transport_failure,
@@ -87,13 +87,7 @@ def gated_command() -> list[str]:
 
 
 def mcp_cancellation_proof_command() -> str:
-    return (
-        "uv run python -c \"from blackhole_agent.mcp_cancellation import "
-        "builtin_mcp_cancellation_proof; r=builtin_mcp_cancellation_proof(); "
-        "assert r['ok'] and r.get('action')=='mcp_cancellation' "
-        "and r.get('passed_count',0) >= 12 "
-        "and not r.get('used_skill_route_discovery')\""
-    )
+    return _mcp_proof_command("mcp_cancellation")
 
 
 def ensure_mcp_cancellation_capability(*, repo_path: Path | None = None) -> Capability:
@@ -161,7 +155,7 @@ def builtin_mcp_cancellation_proof() -> dict[str, Any]:
 
     from blackhole_agent.kernel_genesis_diversify import DIVERSITY_CATALOG
     from blackhole_agent.mcp_http_event_stream import MCP_HTTP_EVENT_GOAL, MCP_HTTP_EVENT_ID
-    from blackhole_agent.mcp_http_transport import _transport_catalog_trial
+    from blackhole_agent.mcp_http_transport import _finish_transport_proof
 
     catalog = DIVERSITY_CATALOG
     checks: dict[str, bool] = {}
@@ -247,33 +241,11 @@ def builtin_mcp_cancellation_proof() -> dict[str, Any]:
             and sibling == "still-here"
         )
 
-    accepted, (live_goal, live_done, live_source) = _transport_catalog_trial(
-        MCP_CANCELLATION_ID, MCP_CANCELLATION_GOAL, MCP_CANCELLATION_DONE_WHEN,
+    return _finish_transport_proof(
+        checks, action="mcp_cancellation", catalog_label="cancellation", binding="genesis_bind_cancellation",
+        capability_id=MCP_CANCELLATION_ID, goal=MCP_CANCELLATION_GOAL, done_when=MCP_CANCELLATION_DONE_WHEN,
+        register=ensure_mcp_cancellation_capability,
     )
-    checks["exhausted_catalog_rejects_ledger_only_cancellation"] = (
-        not accepted
-        and live_goal != MCP_CANCELLATION_GOAL
-        and MCP_CANCELLATION_ID not in live_done
-        and live_source != "genesis_bind_cancellation"
-    )
-    checks["exhausted_catalog_stays_unbound_without_gate_passing_successor"] = (
-        (live_goal, live_done, live_source) == ("", "", "")
-    )
-    checks["no_skill_route"] = not legacy_pipeline_was_used()
-
-    ok = all(checks.values())
-    if ok:
-        ensure_mcp_cancellation_capability()
-    return {
-        "ok": ok,
-        "action": "mcp_cancellation",
-        "checks": checks,
-        "passed_count": sum(1 for value in checks.values() if value),
-        "check_count": len(checks),
-        "used_skill_route_discovery": legacy_pipeline_was_used(),
-        "mission_goal": MCP_CANCELLATION_GOAL,
-        "done_when": MCP_CANCELLATION_DONE_WHEN,
-    }
 
 
 def _write(message: Mapping[str, Any]) -> None:

@@ -61,6 +61,16 @@ def echo_server_command() -> list[str]:
     return [sys.executable, "-m", "blackhole_agent.mcp_echo_server"]
 
 
+def _mcp_proof_command(action: str) -> str:
+    proof = f"builtin_{action}_proof"
+    return (
+        f"uv run python -c \"from blackhole_agent.{action} import {proof}; r={proof}(); "
+        f"assert r['ok'] and r.get('action')=='{action}' "
+        "and r.get('passed_count',0) >= 12 "
+        "and not r.get('used_skill_route_discovery')\""
+    )
+
+
 def _canonical(payload: Any) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 

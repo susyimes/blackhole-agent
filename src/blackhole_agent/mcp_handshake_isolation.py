@@ -36,6 +36,7 @@ from blackhole_agent.mcp_client import (
     McpProtocolError,
     McpStdioSession,
     _extract_text,
+    _mcp_proof_command,
     echo_server_command,
     is_mcp_transport_failure,
 )
@@ -662,13 +663,7 @@ def _connect_isolated(plane: McpPluginPlane, specs: Sequence[McpPluginSpec]) -> 
 
 
 def mcp_handshake_isolation_proof_command() -> str:
-    return (
-        "uv run python -c \"from blackhole_agent.mcp_handshake_isolation import "
-        "builtin_mcp_handshake_isolation_proof; r=builtin_mcp_handshake_isolation_proof(); "
-        "assert r['ok'] and r.get('action')=='mcp_handshake_isolation' "
-        "and r.get('passed_count',0) >= 12 "
-        "and not r.get('used_skill_route_discovery')\""
-    )
+    return _mcp_proof_command("mcp_handshake_isolation")
 
 
 def ensure_mcp_handshake_isolation_capability(*, repo_path: Path | None = None) -> Capability:

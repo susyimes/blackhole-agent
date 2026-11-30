@@ -12,9 +12,11 @@ import re
 import secrets
 import threading
 from contextlib import contextmanager, suppress
+from functools import partial
+from http.client import HTTPException, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin
 from urllib.request import ProxyHandler, Request, build_opener
@@ -22,7 +24,6 @@ from urllib.request import ProxyHandler, Request, build_opener
 from blackhole_agent.capability_compounder import (
     Capability,
     default_ledger_path,
-    legacy_pipeline_was_used,
     load_ledger,
     register_capability,
     save_ledger,
@@ -30,14 +31,14 @@ from blackhole_agent.capability_compounder import (
 )
 from blackhole_agent.kernel_leftover import leftover_marker_ids
 from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
-from blackhole_agent.mcp_client import McpProtocolError, _extract_text, echo_server_command
+from blackhole_agent.mcp_client import McpProtocolError, _extract_text, _mcp_proof_command, echo_server_command
 from blackhole_agent.mcp_echo_server import handle_message
 from blackhole_agent.mcp_handshake_isolation import (
     LIVE_HANDSHAKE_TIMEOUT_SECONDS,
     McpPluginSpec,
     connect_mcp_plane,
 )
-from blackhole_agent.mcp_http_transport import McpHttpSession, _McpHttpHandler, _running_http_fixture, _transport_catalog_trial
+from blackhole_agent.mcp_http_transport import McpHttpSession, _McpHttpHandler, _finish_transport_proof, _running_http_fixture
 from blackhole_agent.smtp_actuation import SMTP_ACTUATION_GOAL, SMTP_ACTUATION_ID
 
 SCHEMA_VERSION = 1
@@ -101,19 +102,22 @@ def parse_www_authenticate(header: str) -> dict[str, str]:
     return params
 
 
-def _json_request(url: str, *, timeout_seconds: float, data: bytes | None = None, headers: Mapping[str, str] | None = None) -> dict[str, Any]:
+def _json_request(
+    url: str, *, timeout_seconds: float, data: bytes | None = None, headers: Mapping[str, str] | None = None,
+    open_request: Callable[[Request], HTTPResponse] | None = None,
+) -> dict[str, Any]:
     request_headers = {"Accept": "application/json", **dict(headers or {})}
     request = Request(url, data=data, headers=request_headers, method="POST" if data is not None else "GET")
-    opener = build_opener(ProxyHandler({}))
+    open_request = open_request or partial(build_opener(ProxyHandler({})).open, timeout=timeout_seconds)
     try:
-        with opener.open(request, timeout=timeout_seconds) as response:
+        with open_request(request) as response:
             raw = response.read()
     except HTTPError as error:
         status = int(error.code)
         with suppress(OSError):
             error.close()
         raise McpProtocolError(f"http {status} for {url}", status_code=status) from error
-    except OSError as error:
+    except (OSError, HTTPException) as error:
         raise McpProtocolError(f"timeout fetching {url}") from error
     try:
         payload = json.loads(raw.decode("utf-8") or "{}")
@@ -124,17 +128,20 @@ def _json_request(url: str, *, timeout_seconds: float, data: bytes | None = None
     return payload
 
 
-def discover_token_endpoint(metadata_url: str, *, timeout_seconds: float) -> tuple[str, str]:
+def discover_token_endpoint(
+    metadata_url: str, *, timeout_seconds: float, open_request: Callable[[Request], HTTPResponse] | None = None,
+) -> tuple[str, str]:
     """Return ``(token_endpoint, resource)`` from RFC 9728 then RFC 8414 metadata."""
 
-    resource_metadata = _json_request(metadata_url, timeout_seconds=timeout_seconds)
+    fetch = partial(_json_request, timeout_seconds=timeout_seconds, open_request=open_request)
+    resource_metadata = fetch(metadata_url)
     resource = str(resource_metadata.get("resource") or "")
     servers = resource_metadata.get("authorization_servers") or []
     issuer = str(servers[0]) if servers else ""
     if not issuer:
         raise McpProtocolError(f"resource metadata missing authorization_servers: {metadata_url}")
     well_known = urljoin(issuer.rstrip("/") + "/", ".well-known/oauth-authorization-server")
-    as_metadata = _json_request(well_known, timeout_seconds=timeout_seconds)
+    as_metadata = fetch(well_known)
     token_endpoint = str(as_metadata.get("token_endpoint") or "")
     if not token_endpoint:
         raise McpProtocolError(f"authorization server missing token_endpoint: {well_known}")
@@ -148,6 +155,8 @@ def exchange_client_credentials(
     client_secret: str,
     resource: str,
     timeout_seconds: float = 8.0,
+    token_endpoint: str = "",
+    open_request: Callable[[Request], HTTPResponse] | None = None,
 ) -> tuple[str, str]:
     """Exchange client_credentials against the discovered token endpoint.
 
@@ -156,21 +165,23 @@ def exchange_client_credentials(
 
     if not client_secret:
         raise McpProtocolError("missing client_secret", status_code=401)
-    token_endpoint, advertised_resource = discover_token_endpoint(
-        metadata_url, timeout_seconds=timeout_seconds
-    )
-    target = str(resource or advertised_resource or "")
+    if not token_endpoint:
+        token_endpoint, advertised_resource = discover_token_endpoint(
+            metadata_url, timeout_seconds=timeout_seconds, open_request=open_request,
+        )
+        resource = resource or advertised_resource
     body = urlencode(
         {
             "grant_type": "client_credentials",
             "client_id": client_id,
             "client_secret": client_secret,
-            "resource": target,
+            "resource": resource,
         }
     ).encode("utf-8")
     payload = _json_request(
         token_endpoint,
         timeout_seconds=timeout_seconds,
+        open_request=open_request,
         data=body,
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
@@ -335,13 +346,7 @@ def is_mcp_http_unauthorized(exc: BaseException) -> bool:
 
 
 def mcp_http_auth_proof_command() -> str:
-    return (
-        "uv run python -c \"from blackhole_agent.mcp_http_auth import "
-        "builtin_mcp_http_auth_proof; r=builtin_mcp_http_auth_proof(); "
-        "assert r['ok'] and r.get('action')=='mcp_http_auth' "
-        "and r.get('passed_count',0) >= 12 "
-        "and not r.get('used_skill_route_discovery')\""
-    )
+    return _mcp_proof_command("mcp_http_auth")
 
 
 def ensure_mcp_http_auth_capability(*, repo_path: Path | None = None) -> Capability:
@@ -522,30 +527,8 @@ def builtin_mcp_http_auth_proof() -> dict[str, Any]:
                 and sibling == "still-here"
             )
 
-    accepted, (live_goal, live_done, live_source) = _transport_catalog_trial(
-        MCP_HTTP_AUTH_ID, MCP_HTTP_AUTH_GOAL, MCP_HTTP_AUTH_DONE_WHEN,
+    return _finish_transport_proof(
+        checks, action="mcp_http_auth", catalog_label="http_auth", binding="genesis_bind_http_auth",
+        capability_id=MCP_HTTP_AUTH_ID, goal=MCP_HTTP_AUTH_GOAL, done_when=MCP_HTTP_AUTH_DONE_WHEN,
+        register=ensure_mcp_http_auth_capability,
     )
-    checks["exhausted_catalog_rejects_ledger_only_http_auth"] = (
-        not accepted
-        and live_goal != MCP_HTTP_AUTH_GOAL
-        and MCP_HTTP_AUTH_ID not in live_done
-        and live_source != "genesis_bind_http_auth"
-    )
-    checks["exhausted_catalog_stays_unbound_without_gate_passing_successor"] = (
-        (live_goal, live_done, live_source) == ("", "", "")
-    )
-    checks["no_skill_route"] = not legacy_pipeline_was_used()
-
-    ok = all(checks.values())
-    if ok:
-        ensure_mcp_http_auth_capability()
-    return {
-        "ok": ok,
-        "action": "mcp_http_auth",
-        "checks": checks,
-        "passed_count": sum(1 for value in checks.values() if value),
-        "check_count": len(checks),
-        "used_skill_route_discovery": legacy_pipeline_was_used(),
-        "mission_goal": MCP_HTTP_AUTH_GOAL,
-        "done_when": MCP_HTTP_AUTH_DONE_WHEN,
-    }

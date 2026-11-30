@@ -37,6 +37,7 @@ from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 from blackhole_agent.mcp_client import (
     McpProtocolError,
     _extract_text,
+    _mcp_proof_command,
     echo_server_command,
     is_mcp_transport_failure,
 )
@@ -95,13 +96,7 @@ def die_on_tools_list_command() -> list[str]:
 
 
 def mcp_call_isolation_proof_command() -> str:
-    return (
-        "uv run python -c \"from blackhole_agent.mcp_call_isolation import "
-        "builtin_mcp_call_isolation_proof; r=builtin_mcp_call_isolation_proof(); "
-        "assert r['ok'] and r.get('action')=='mcp_call_isolation' "
-        "and r.get('passed_count',0) >= 12 "
-        "and not r.get('used_skill_route_discovery')\""
-    )
+    return _mcp_proof_command("mcp_call_isolation")
 
 
 def ensure_mcp_call_isolation_capability(*, repo_path: Path | None = None) -> Capability:

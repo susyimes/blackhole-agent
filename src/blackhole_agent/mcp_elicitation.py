@@ -39,6 +39,7 @@ from blackhole_agent.mcp_client import (
     McpProtocolError,
     McpStdioSession,
     _extract_text,
+    _mcp_proof_command,
     echo_server_command,
     elicitation_reply,
     is_mcp_transport_failure,
@@ -102,13 +103,7 @@ def gated_command() -> list[str]:
 
 
 def mcp_elicitation_proof_command() -> str:
-    return (
-        "uv run python -c \"from blackhole_agent.mcp_elicitation import "
-        "builtin_mcp_elicitation_proof; r=builtin_mcp_elicitation_proof(); "
-        "assert r['ok'] and r.get('action')=='mcp_elicitation' "
-        "and r.get('passed_count',0) >= 12 "
-        "and not r.get('used_skill_route_discovery')\""
-    )
+    return _mcp_proof_command("mcp_elicitation")
 
 
 def ensure_mcp_elicitation_capability(*, repo_path: Path | None = None) -> Capability:

@@ -41,6 +41,7 @@ from blackhole_agent.mcp_client import (
     McpStdioSession,
     _McpRequestMethods,
     _extract_text,
+    _mcp_proof_command,
     echo_server_command,
     elicitation_reply,
     is_jsonrpc_server_request,
@@ -396,7 +397,7 @@ class McpHttpSession(_McpRequestMethods):
         self.token_endpoint = ""
         self._next_id = 0
         self._closed = threading.Event()
-        self._auth_attempted = False
+        self._auth_lock = threading.Lock()
         self.event_stream_error = ""
         self._transport_lock = threading.Lock()
         self._sockets: set[socket.socket] = set()
@@ -482,6 +483,10 @@ class McpHttpSession(_McpRequestMethods):
             owner.close()
             raise
 
+    def _open_request(self, owner: ExitStack, deadline: _ResponseDeadline, request: Request) -> HTTPResponse:
+        handler = _SessionHttpHandler(partial(self._own_connection, owner, deadline=deadline))
+        return build_opener(ProxyHandler({}), handler).open(request, timeout=deadline.remaining())
+
     def _post_events(self, response: HTTPResponse, owner: ExitStack, request_id: Any,
                      deadline: _ResponseDeadline) -> dict[str, Any] | None:
         cursor = _SseCursor()
@@ -518,7 +523,8 @@ class McpHttpSession(_McpRequestMethods):
                     )
 
     def _post(self, payload: Mapping[str, Any], *, expect_response: bool,
-              deadline_at: float = float("inf"), cancel_after: float | None = None) -> dict[str, Any] | None:
+              deadline_at: float = float("inf"), cancel_after: float | None = None,
+              retry_auth: bool = True) -> dict[str, Any] | None:
         self._check_open()
         body = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         headers = {**self._headers(self.accept), "Content-Type": "application/json"}
@@ -534,7 +540,8 @@ class McpHttpSession(_McpRequestMethods):
                         with suppress(McpProtocolError):
                             self._post({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {
                                 "requestId": request_id, "reason": "caller cancellation timer",
-                            }}, expect_response=False, deadline_at=min(deadline.ends_at, time.monotonic() + 1))
+                            }}, expect_response=False, deadline_at=min(deadline.ends_at, time.monotonic() + 1),
+                                       retry_auth=False)
 
                     def send_body() -> Iterator[bytes]:
                         yield body
@@ -544,11 +551,7 @@ class McpHttpSession(_McpRequestMethods):
                     wire_body = send_body()
                     headers["Content-Length"] = str(len(body))
                 request = Request(self.url, data=wire_body, headers=headers, method="POST")
-                # Fresh opener per POST: GET SSE pump and tools/call run concurrently.
-                handler = _SessionHttpHandler(partial(self._own_connection, owner, deadline=deadline))
-                response = owner.enter_context(build_opener(ProxyHandler({}), handler).open(
-                    request, timeout=deadline.remaining(),
-                ))
+                response = owner.enter_context(self._open_request(owner, deadline, request))
                 deadline.remaining()
                 session = response.headers.get("Mcp-Session-Id")
                 if session:
@@ -571,13 +574,14 @@ class McpHttpSession(_McpRequestMethods):
             self._check_open()
             if www:
                 self.last_www_authenticate = www
-            if (status_code == 401 and self.authorize_on_401 and self.client_secret
-                    and not self.access_token and not self._auth_attempted):
-                self._auth_attempted = True
-                self.access_token = self._exchange_from_challenge(www)
-                if self.access_token:
-                    return self._post(payload, expect_response=expect_response, deadline_at=deadline_at,
-                                      cancel_after=cancel_after)
+            assert deadline is not None
+            if deadline.cancelled:
+                raise McpRequestCancelled(f"MCP tool request id={request_id} cancelled by caller") from error
+            if status_code == 401 and retry_auth and self.authorize_on_401 and self.client_secret:
+                sent_token = headers.get("Authorization", "").removeprefix("Bearer ")
+                if self._authorize(www, sent_token, deadline.ends_at):
+                    return self._post(payload, expect_response=expect_response, deadline_at=deadline.ends_at,
+                                      cancel_after=cancel_after, retry_auth=False)
             raise McpProtocolError(
                 f"http {status_code} waiting for response id={request_id}",
                 status_code=status_code, www_authenticate=www,
@@ -619,29 +623,41 @@ class McpHttpSession(_McpRequestMethods):
             )
         return response.get("result")
 
-    def _exchange_from_challenge(self, www_authenticate: str) -> str:
-        """Discover RFC 9728 metadata and exchange client_credentials for a bearer token."""
-
+    def _authorize(self, www_authenticate: str, sent_token: str, ends_at: float) -> bool:
         from blackhole_agent.mcp_http_auth import exchange_client_credentials, parse_www_authenticate
 
         challenge = parse_www_authenticate(www_authenticate)
-        metadata_url = str(challenge.get("resource_metadata") or "")
-        if not metadata_url:
-            raise McpProtocolError(
-                "http 401 missing resource_metadata",
-                status_code=401,
-                www_authenticate=www_authenticate,
-            )
-        self.resource_metadata_url = metadata_url
-        token, token_endpoint = exchange_client_credentials(
-            metadata_url,
-            client_id=self.client_id,
-            client_secret=self.client_secret,
-            resource=self.url,
-            timeout_seconds=self.timeout_seconds,
-        )
-        self.token_endpoint = token_endpoint
-        return token
+        if challenge.get("scheme", "").lower() != "bearer" or (sent_token and challenge.get("error") != "invalid_token"):
+            return False
+        remaining = ends_at - time.monotonic()
+        if remaining <= 0 or not self._auth_lock.acquire(timeout=remaining):
+            raise McpProtocolError("timeout waiting for MCP HTTP authorization")
+        try:
+            self._check_open()
+            if sent_token and not self.token_endpoint:
+                return False
+            # A concurrent call may have already replaced the token this POST used.
+            if sent_token != self.access_token:
+                return bool(self.access_token)
+            metadata_url = self.resource_metadata_url or challenge.get("resource_metadata", "")
+            if not metadata_url:
+                raise McpProtocolError("http 401 missing resource_metadata", status_code=401,
+                                       www_authenticate=www_authenticate)
+            with ExitStack() as owner:
+                deadline = _ResponseDeadline(self.timeout_seconds, ends_at)
+                owner.callback(deadline.cancel)
+                token, endpoint = exchange_client_credentials(
+                    metadata_url, client_id=self.client_id, client_secret=self.client_secret, resource=self.url,
+                    token_endpoint=self.token_endpoint, open_request=partial(self._open_request, owner, deadline),
+                )
+                deadline.cancel(delivering_result=True)
+            self._check_open()
+            self.resource_metadata_url, self.token_endpoint, self.access_token = metadata_url, endpoint, token
+            return token != sent_token
+        except TimeoutError as error:
+            raise McpProtocolError("timeout waiting for MCP HTTP authorization") from error
+        finally:
+            self._auth_lock.release()
 
     def notify(self, method: str, params: Mapping[str, Any] | None = None) -> None:
         self._post(
@@ -736,13 +752,7 @@ class McpHttpSession(_McpRequestMethods):
 
 
 def mcp_http_transport_proof_command() -> str:
-    return (
-        "uv run python -c \"from blackhole_agent.mcp_http_transport import "
-        "builtin_mcp_http_transport_proof; r=builtin_mcp_http_transport_proof(); "
-        "assert r['ok'] and r.get('action')=='mcp_http_transport' "
-        "and r.get('passed_count',0) >= 12 "
-        "and not r.get('used_skill_route_discovery')\""
-    )
+    return _mcp_proof_command("mcp_http_transport")
 
 
 def ensure_mcp_http_transport_capability(*, repo_path: Path | None = None) -> Capability:
@@ -793,7 +803,10 @@ def ensure_mcp_http_transport_capability(*, repo_path: Path | None = None) -> Ca
     return capability
 
 
-def _transport_catalog_trial(capability_id: str, goal: str, done_when: str) -> tuple[bool, tuple[str, str, str]]:
+def _finish_transport_proof(
+    checks: dict[str, bool], *, action: str, catalog_label: str, binding: str, capability_id: str, goal: str,
+    done_when: str, register: Callable[[], Capability], excluded_goals: tuple[str, ...] = (),
+) -> dict[str, Any]:
     from blackhole_agent.kernel_genesis_bind import _register_proved
     from blackhole_agent.kernel_genesis_diversify import (
         DIVERSITY_CATALOG,
@@ -809,7 +822,27 @@ def _transport_catalog_trial(capability_id: str, goal: str, done_when: str) -> t
             if item["id"] != capability_id:
                 _register_proved(root, item["id"])
         gate = assess_mission_selection(root, goal, done_when, history=[])
-        return gate.accepted, bind_gate_passing_successor(root)
+        live_goal, live_done, live_source = bind_gate_passing_successor(root)
+    checks[f"exhausted_catalog_rejects_ledger_only_{catalog_label}"] = (
+        not gate.accepted and live_goal != goal and live_goal not in excluded_goals
+        and capability_id not in live_done and live_source != binding
+    )
+    checks["exhausted_catalog_stays_unbound_without_gate_passing_successor"] = (live_goal, live_done, live_source) == (
+        "", "", "",
+    )
+    checks["no_skill_route"] = not legacy_pipeline_was_used()
+    if ok := all(checks.values()):
+        register()
+    return {
+        "ok": ok,
+        "action": action,
+        "checks": checks,
+        "passed_count": sum(1 for value in checks.values() if value),
+        "check_count": len(checks),
+        "used_skill_route_discovery": legacy_pipeline_was_used(),
+        "mission_goal": goal,
+        "done_when": done_when,
+    }
 
 
 def builtin_mcp_http_transport_proof() -> dict[str, Any]:
@@ -906,32 +939,11 @@ def builtin_mcp_http_transport_proof() -> dict[str, Any]:
                 and live_echo == "live-ok"
             )
 
-    accepted, (live_goal, live_done, live_source) = _transport_catalog_trial(MCP_HTTP_ID, MCP_HTTP_GOAL, MCP_HTTP_DONE_WHEN)
-    checks["exhausted_catalog_rejects_ledger_only_http"] = (
-        not accepted
-        and live_goal != MCP_HTTP_GOAL
-        and MCP_HTTP_ID not in live_done
-        and live_source != "genesis_bind_http_transport"
-        and live_goal != MCP_REVERSE_GOAL
+    return _finish_transport_proof(
+        checks, action="mcp_http_transport", catalog_label="http", binding="genesis_bind_http_transport",
+        capability_id=MCP_HTTP_ID, goal=MCP_HTTP_GOAL, done_when=MCP_HTTP_DONE_WHEN,
+        register=ensure_mcp_http_transport_capability, excluded_goals=(MCP_REVERSE_GOAL,),
     )
-    checks["exhausted_catalog_stays_unbound_without_gate_passing_successor"] = (
-        (live_goal, live_done, live_source) == ("", "", "")
-    )
-    checks["no_skill_route"] = not legacy_pipeline_was_used()
-
-    ok = all(checks.values())
-    if ok:
-        ensure_mcp_http_transport_capability()
-    return {
-        "ok": ok,
-        "action": "mcp_http_transport",
-        "checks": checks,
-        "passed_count": sum(1 for value in checks.values() if value),
-        "check_count": len(checks),
-        "used_skill_route_discovery": legacy_pipeline_was_used(),
-        "mission_goal": MCP_HTTP_GOAL,
-        "done_when": MCP_HTTP_DONE_WHEN,
-    }
 
 
 def run_silent_http_server() -> int:

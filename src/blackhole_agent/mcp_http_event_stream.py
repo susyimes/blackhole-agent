@@ -29,7 +29,6 @@ from typing import Any, Iterator, Mapping
 from blackhole_agent.capability_compounder import (
     Capability,
     default_ledger_path,
-    legacy_pipeline_was_used,
     load_ledger,
     register_capability,
     save_ledger,
@@ -40,6 +39,7 @@ from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 from blackhole_agent.mcp_client import (
     McpProtocolError,
     _extract_text,
+    _mcp_proof_command,
     echo_server_command,
     elicitation_reply,
     is_mcp_transport_failure,
@@ -57,8 +57,8 @@ from blackhole_agent.mcp_http_transport import (
     HttpEchoHandle,
     McpHttpSession,
     _McpHttpHandler,
+    _finish_transport_proof,
     _running_http_fixture,
-    _transport_catalog_trial,
     encode_sse_jsonrpc,
 )
 from blackhole_agent.mcp_reverse_channel import MCP_REVERSE_GOAL, MCP_REVERSE_ID
@@ -320,13 +320,7 @@ def start_http_elicitation_server() -> Iterator[HttpEventHandle]:
 
 
 def mcp_http_event_stream_proof_command() -> str:
-    return (
-        "uv run python -c \"from blackhole_agent.mcp_http_event_stream import "
-        "builtin_mcp_http_event_stream_proof; r=builtin_mcp_http_event_stream_proof(); "
-        "assert r['ok'] and r.get('action')=='mcp_http_event_stream' "
-        "and r.get('passed_count',0) >= 12 "
-        "and not r.get('used_skill_route_discovery')\""
-    )
+    return _mcp_proof_command("mcp_http_event_stream")
 
 
 def ensure_mcp_http_event_stream_capability(*, repo_path: Path | None = None) -> Capability:
@@ -505,35 +499,11 @@ def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
                 and bool(getattr(hosted_session, "event_stream_open", False))
             )
 
-    accepted, (live_goal, live_done, live_source) = _transport_catalog_trial(
-        MCP_HTTP_EVENT_ID, MCP_HTTP_EVENT_GOAL, MCP_HTTP_EVENT_DONE_WHEN,
+    return _finish_transport_proof(
+        checks, action="mcp_http_event_stream", catalog_label="event_stream", binding="genesis_bind_http_event_stream",
+        capability_id=MCP_HTTP_EVENT_ID, goal=MCP_HTTP_EVENT_GOAL, done_when=MCP_HTTP_EVENT_DONE_WHEN,
+        register=ensure_mcp_http_event_stream_capability, excluded_goals=(MCP_HTTP_GOAL, MCP_REVERSE_GOAL),
     )
-    checks["exhausted_catalog_rejects_ledger_only_event_stream"] = (
-        not accepted
-        and live_goal != MCP_HTTP_EVENT_GOAL
-        and MCP_HTTP_EVENT_ID not in live_done
-        and live_source != "genesis_bind_http_event_stream"
-        and live_goal != MCP_HTTP_GOAL
-        and live_goal != MCP_REVERSE_GOAL
-    )
-    checks["exhausted_catalog_stays_unbound_without_gate_passing_successor"] = (
-        (live_goal, live_done, live_source) == ("", "", "")
-    )
-    checks["no_skill_route"] = not legacy_pipeline_was_used()
-
-    ok = all(checks.values())
-    if ok:
-        ensure_mcp_http_event_stream_capability()
-    return {
-        "ok": ok,
-        "action": "mcp_http_event_stream",
-        "checks": checks,
-        "passed_count": sum(1 for value in checks.values() if value),
-        "check_count": len(checks),
-        "used_skill_route_discovery": legacy_pipeline_was_used(),
-        "mission_goal": MCP_HTTP_EVENT_GOAL,
-        "done_when": MCP_HTTP_EVENT_DONE_WHEN,
-    }
 
 
 def main(argv: list[str] | None = None) -> int:
