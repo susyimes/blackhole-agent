@@ -127,6 +127,8 @@ __ROWS__
 <p>session id: <input id="session-id" placeholder="from create or list"></p>
 <p>elicited input (JSON object of pending keys):</p>
 <textarea id="session-input" rows="3">{}</textarea>
+<p><label for="session-resume">Resume request (JSON, use the interruption ID shown in the session)</label></p>
+<textarea id="session-resume" rows="3">{}</textarea>
 <p>
 <button onclick="supplySessionInput()">supply input</button>
 <button onclick="resumeSession()">resume</button>
@@ -382,9 +384,13 @@ async function supplySessionInput() {
   loadSessions();
 }
 async function resumeSession() {
+  let body;
+  try { body = JSON.parse(document.getElementById("session-resume").value); }
+  catch (error) { show("session-create-result", {error: String(error)}); return; }
   const id = document.getElementById("session-id").value.trim();
-  const result = await postJSON(`/sessions/${id}/resume`, {});
+  const result = await postJSON(`/sessions/${id}/resume`, body);
   show("session-create-result", result);
+  if (result.ok) document.getElementById("session-resume").value = "{}";
   adoptSession(result.session || {});
   loadSessions();
 }

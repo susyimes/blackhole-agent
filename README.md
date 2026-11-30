@@ -38,7 +38,7 @@ legacy proposal loop. It gives one agent a persistent mission worktree, durable
 session, compact context, broad local authority, and outcome-level milestones.
 It does not create child agents.
 
-The HTTP capability service supports [durable invocation retries](docs/durable-invocation.md):
+The [HTTP capability service](docs/capability-service.md) supports [durable invocation retries](docs/durable-invocation.md):
 clients can recover saved results by request key across restarts without
 repeating a tool's side effects. Declarative goal solving is self-healing:
 when the only program for a goal runs through quarantined capabilities,
@@ -51,9 +51,13 @@ Clients can follow `GET /sessions/{id}/events` or cancel a running tool with
 `DELETE /sessions/{id}` through either server. If the worker process exits,
 a surviving server reports the session as `interrupted`. Resume reuses results
 saved by the tool worker, including a result saved before the session step
-checkpoint. Inspect effects from unfinished tools before calling
-`POST /sessions/{id}/resume` because a step without a saved result can run again.
-Drain sessions on older servers before adding the first server with execution locks.
+checkpoint. If a dispatched step has no saved result, the session exposes an
+`interruption` and a bare `POST /sessions/{id}/resume` returns HTTP 409. Inspect
+the tool's effects, then send the `interruption_id` and a `resolution` object.
+Use `{"output": {...}}` with every declared output key to continue from the
+observed result, or `{"retry": true}` to authorize another attempt. Repeating
+the same decision returns the current session. Drain older service replicas
+before enabling reconciliation on a shared root.
 
 To resume a session watch, use `Accept: text/event-stream`. Apply the ordered
 `transitions` in each snapshot, then save its SSE `id`. Send that value in

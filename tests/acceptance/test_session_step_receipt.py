@@ -1,4 +1,4 @@
-"""Kill a real session owner after a tool succeeds and before its step checkpoint."""
+"""Reconcile real goal tool effects at both sides of their saved-result boundary."""
 
 import http.client
 import json
@@ -8,11 +8,12 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
 from blackhole_agent.capability_service import build_server
-from blackhole_agent.capability_sessions import SessionManager
+from blackhole_agent import capability_sessions as sessions
 
 TOKEN = "session-step-fixture"
 PREFIX = """import json, os, sys
@@ -43,25 +44,39 @@ def install_tools(root):
 
 
 def serve(root, interrupt):
-    if interrupt:
-        transition = SessionManager._transition
+    def hang():
+        (root / "halted").touch()
+        Event().wait(45)
+
+    if interrupt == "checkpoint":
+        transition = sessions.SessionManager._transition
 
         def stop_before_checkpoint(self, record, kind, detail=None):
             if kind == "step_completed":
-                (root / "at-checkpoint").touch()
-                Event().wait(45)
+                hang()
             return transition(self, record, kind, detail)
 
-        SessionManager._transition = stop_before_checkpoint
+        sessions.SessionManager._transition = stop_before_checkpoint
+    elif interrupt == "receipt":
+        write_receipt = sessions.write_step_receipt
+
+        def stop_before_receipt(path, body):
+            if "step" in body:
+                hang()
+            write_receipt(path, body)
+
+        sessions.write_step_receipt = stop_before_receipt
+    elif interrupt == "invoke":
+        sessions.invoke_capability = lambda *args, **kwargs: hang()
     with build_server(root, token=TOKEN) as server:
         print(server.server_port, flush=True)
         server.serve_forever()
 
 
 @contextmanager
-def server(root, interrupt=False):
+def server(root, interrupt=""):
     env = dict(os.environ)
-    command = [sys.executable, __file__, str(root), str(int(interrupt))]
+    command = [sys.executable, __file__, str(root), interrupt]
     if os.name == "nt" and sys.prefix != sys.base_prefix:
         env["__PYVENV_LAUNCHER__"] = sys.executable
         command[0] = sys._base_executable
@@ -95,44 +110,89 @@ def wait_for(read, ready):
         time.sleep(0.03)
 
 
-def observe(root):
+def crashed_session(root, boundary):
     install_tools(root)
-    effects = root / ".blackhole-agent" / "invocation-artifacts"
-    with server(root, interrupt=True) as port:
+    with server(root, boundary) as port:
         created, body = request(port, "/sessions", {"initial_state": {"label": "box"}, "goal": ["parcel"]})
         path = "/sessions/" + body["session"]["session_id"]
-        if not wait_for((root / "at-checkpoint").exists, bool):
-            raise RuntimeError("successful tool did not reach the checkpoint boundary")
+        if not wait_for((root / "halted").exists, bool):
+            raise RuntimeError(f"session did not reach the {boundary} boundary")
         before = request(port, path)[1]["session"]
-        original, = effects.glob("*/issued.json")
-        ticket = json.loads(original.read_text())["ticket"]
+    if created != 200 or before["status"] != "running" or before["steps"]:
+        raise RuntimeError(f"unexpected session before owner exit: {before}")
+    return path, root / ".blackhole-agent" / "invocation-artifacts"
+
+
+def observe(root, boundary, observed):
+    path, effects = crashed_session(root, boundary)
+    original = next(effects.glob("*/issued.json"), None)
+    ticket = json.loads(original.read_bytes())["ticket"] if original else None
+
+    def session(port):
+        return request(port, path)[1]["session"]
+
+    def resume(port, body):
+        return request(port, path + "/resume", body)
+
     with server(root) as port:
-        orphan = request(port, path)[1]["session"]
-        resumed, _ = request(port, path + "/resume", {})
-        final = wait_for(lambda: request(port, path)[1]["session"],
-                         lambda row: row["status"] in {"solved", "failed"})
+        orphan = session(port)
+        pending = orphan.get("interruption")
+        bare, refusal = resume(port, {})
+        observed.update(interrupted=orphan["status"], bare=bare, effect_before_resume=bool(ticket))
+        if orphan["status"] != "interrupted":
+            return False
+        decision = None
+        if boundary != "checkpoint":
+            if bare == 200:
+                wait_for(lambda: session(port)["status"], lambda status: status in {"solved", "failed"})
+            observed["issued_after_bare"] = len(list(effects.glob("*/issued.json")))
+            if (bare != 409 or refusal.get("error") != "session_reconciliation_required"
+                    or pending != refusal.get("interruption") or not pending
+                    or pending["provides"] != ["ticket"] or observed["issued_after_bare"] != int(bool(ticket))):
+                return False
+            decision = {"interruption_id": pending["interruption_id"],
+                        "resolution": {"output": {"ticket": ticket}} if ticket else {"retry": True}}
+            invalid = {**decision, "resolution": {"output": {"extra": 1}}}
+            stale = {**decision, "interruption_id": "0" * 32}
+            observed["invalid"], observed["stale"] = resume(port, invalid)[0], resume(port, stale)[0]
+            with server(root) as replica, ThreadPoolExecutor(2) as clients:
+                observed["concurrent"] = list(clients.map(lambda peer: resume(peer, decision)[0], (port, replica)))
+                final = wait_for(lambda: session(replica), lambda row: row["status"] in {"solved", "failed"})
+        else:
+            final = wait_for(lambda: session(port), lambda row: row["status"] in {"solved", "failed"})
+        issued = list(effects.glob("*/issued.json"))
+        if not ticket and len(issued) == 1:
+            ticket = json.loads(issued[0].read_bytes())["ticket"]
+        observed.update(final=final["status"], outcome=final["outcome"], issued=len(issued),
+                        packed=len(list(effects.glob("*/packed.json"))))
         delivered, artifact = request(port, f"/artifacts/{ticket}/issued.json")
-    observed = dict(created=created, running=before["status"], before_steps=len(before["steps"]),
-                    interrupted=orphan["status"], resumed=resumed, final=final["status"],
-                    final_error=final["error"],
-                    original_ticket=ticket, outcome=final["outcome"], delivered=delivered, artifact=artifact,
-                    issued=len(list(effects.glob("*/issued.json"))), packed=len(list(effects.glob("*/packed.json"))),
-                    step_events=sum(event["kind"] == "step_completed" for event in final["transitions"]))
-    passed = (created == 200 and before["status"] == "running" and not before["steps"]
-              and orphan["status"] == "interrupted" and resumed == 200 and final["status"] == "solved"
-              and final["outcome"] == {"parcel": "packed/" + ticket} and delivered == 200
-              and artifact == {"label": "box", "ticket": ticket}
-              and (observed["issued"], observed["packed"], observed["step_events"]) == (1, 1, 2))
-    return passed, observed
+    events = [row["kind"] for row in final["transitions"]]
+    if decision:
+        with server(root) as restarted:
+            retry, replay = resume(restarted, decision)
+            conflict, _ = resume(restarted, {**decision, "resolution": {"output": {"ticket": "other"}}})
+        observed.update(replayed=retry, conflict=conflict)
+        if (observed["invalid"], observed["stale"], observed["concurrent"], retry, conflict) != (422, 409, [200, 200], 200, 409):
+            return False
+        if replay["session"]["session_digest"] != final["session_digest"] or events.count("step_reconciled") != 1:
+            return False
+    return (bool(original) == (boundary != "invoke") and (decision is not None or bare == 200)
+            and final["status"] == "solved" and observed["outcome"] == {"parcel": "packed/" + ticket}
+            and delivered == 200 and artifact == {"label": "box", "ticket": ticket}
+            and (observed["issued"], observed["packed"], events.count("step_completed")) == (1, 1, 2))
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3:
-        serve(Path(sys.argv[1]), sys.argv[2] == "1")
+        serve(Path(sys.argv[1]), sys.argv[2])
     else:
+        observed = {}
         try:
             with tempfile.TemporaryDirectory() as folder:
-                passed, observed = observe(Path(folder))
+                results = [observe(Path(folder) / boundary, boundary, observed.setdefault(boundary, {}))
+                           for boundary in ("checkpoint", "receipt", "invoke")]
+                passed = all(results)
         except Exception as exc:
-            passed, observed = False, {"error": f"{type(exc).__name__}: {exc}"}
+            passed = False
+            observed["error"] = f"{type(exc).__name__}: {exc}"
         print(json.dumps({"passed": passed, "observed": observed}))

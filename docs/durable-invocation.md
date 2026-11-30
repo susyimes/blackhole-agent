@@ -76,6 +76,31 @@ drops a response, and kills a service after an append. It checks effects
 and HTTP responses without reading the receipt database. The same probe
 fails behaviorally against the pre-change implementation.
 
+## Resuming a goal session
+
+After a session worker exits, send an empty JSON object to
+`POST /sessions/{id}/resume` to use any already saved result and continue.
+If an unfinished step has an uncertain outcome, the server returns HTTP 409
+with `session_reconciliation_required`. Read the tool ID, input, declared
+output keys, and interruption ID in `interruption` on the response or on
+`GET /sessions/{id}`. Goal session event streams expose the same field.
+
+Inspect the tool's effects before deciding how to proceed. If you find the
+result, submit it with every declared output key.
+
+```json
+{
+  "interruption_id": "21bb8f7157514af7b13e2b5c9e856c03",
+  "resolution": {"output": {"ticket": "T-42"}}
+}
+```
+
+To authorize another attempt, submit the same interruption ID with
+`"resolution": {"retry": true}`. The service saves the decision before
+continuing. Sending the same decision again returns the current session,
+including after restart. A different decision for the same interruption
+or a stale interruption ID returns HTTP 409.
+
 ## Retrying schedule creation
 
 With interval schedules enabled, send a stable `Idempotency-Key` on

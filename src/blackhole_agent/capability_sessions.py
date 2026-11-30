@@ -6,8 +6,7 @@ first consumer. Supplying the keys to ``/sessions/{id}/input`` starts execution.
 Transitions are saved under ``artifacts/capability-service-sessions/`` and
 streamed on ``/sessions/{id}/events``. Servers sharing a root serialize edits
 per session. The executing worker holds an OS lock until its final checkpoint.
-After owner loss, explicit resume also recovers a successful step whose
-result was saved before its session checkpoint. Workers
+Resume recovers saved results and requires reconciliation for uncertain steps. Workers
 support process-tree cancellation, bounded reproof of quarantined steps, and
 signed terminal notifications. The final plan digest matches a one-shot solve of the same steps.
 """
@@ -16,6 +15,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import os
 import re
 import threading
 import time
@@ -215,6 +215,7 @@ def session_event_payload(record: Mapping[str, Any], after: int = -1) -> dict[st
         "plan": record.get("plan"),
         "outcome": record.get("outcome"),
         "error": record.get("error"),
+        "interruption": record.get("interruption"),
         "session_digest": record.get("session_digest"),
         "transition": transitions[-1] if transitions else None,
         "transitions": transitions[after + 1:],
@@ -251,9 +252,18 @@ class SessionManager:
     def _load(self, session_id: str) -> dict[str, Any]:
         path = durable_read_path(_session_path(self.root, session_id))
         try:
-            record = json.loads(path.read_text(encoding="utf-8"))
+            for attempt in range(5):
+                try:
+                    snapshot = path.read_bytes()
+                    break
+                except PermissionError:
+                    # Windows can momentarily refuse an unlocked snapshot read during replacement.
+                    if os.name != "nt" or attempt == 4:
+                        raise
+                    time.sleep(0.01)
         except FileNotFoundError as exc:
             raise InvocationError(404, f"unknown session: {session_id}") from exc
+        record = json.loads(snapshot)
         if not isinstance(record, dict) or record.get("schema_version") != SESSION_SCHEMA_VERSION:
             raise InvocationError(409, f"session {session_id} has an unsupported schema")
         if record.get("session_id") != session_id or not record.get("status"):
@@ -325,6 +335,42 @@ class SessionManager:
 
     # -- recovery ---------------------------------------------------------
 
+    def _receipt_path(self, session_id: str) -> Path:
+        return durable_write_path(self.root / ".blackhole-agent" / "session-step-receipts" / f"{session_id}.json")
+
+    def _step_receipt(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            receipt = json.loads(self._receipt_path(record["session_id"]).read_bytes())
+        except FileNotFoundError:
+            return {}
+        if receipt["index"] > len(record["steps"]):
+            raise ValueError("step receipt is ahead of the session checkpoint")
+        return receipt if receipt["index"] == len(record["steps"]) else {}
+
+    def _interruption(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        index = len(record["steps"])
+        plan = record["plan"] or []
+        if index >= len(plan):
+            return None
+        receipt = self._step_receipt(record)
+        if "step" in receipt:
+            return None  # The worker committed its result before losing ownership.
+        capability_id = plan[index]
+        if pending := receipt.get("pending"):
+            if pending["capability_id"] == capability_id and not self._resolution(record, pending["interruption_id"]):
+                return pending
+        if "interruption" in record:
+            return None
+        # Old records never marked dispatch. Treat their unfinished step as uncertain.
+        item = load_invocable_capabilities(self.root).get(capability_id)
+        if item and set(item["requires"]) - record["state"].keys():
+            item = None
+        return {
+            "interruption_id": uuid.uuid4().hex, "capability_id": capability_id,
+            "provides": item["provides"] if item else None,
+            "input": {key: record["state"][key] for key in item["requires"]} if item else {},
+        }
+
     @contextmanager
     def _edit(
         self, session_id: str, recovered: list[str] | None = None, *, allow_snapshot: bool = False,
@@ -350,10 +396,14 @@ class SessionManager:
                         if cancel.is_set():
                             detail += " before confirming cancellation"
                         record["status"] = "interrupted"
+                        record["interruption"] = self._interruption(record)
                         self._transition(record, "interrupted", detail)
                         self._persist(record)
                         if recovered is not None:
                             recovered.append(session_id)
+            elif record["status"] == "interrupted" and "interruption" not in record:
+                record["interruption"] = self._interruption(record)
+                self._persist(record)
             yield record
 
     def _current(self, session_id: str, recovered: list[str] | None = None) -> dict[str, Any]:
@@ -431,6 +481,7 @@ class SessionManager:
             "steps": [],
             "outcome": None,
             "error": None,
+            "interruption": None,
             "healing": [],
             "transitions": [],
             "plan_digest": None,
@@ -488,10 +539,50 @@ class SessionManager:
         self._transition(record, "planned", {"plan": planned["program"]})
         return self._start_execution(record)
 
-    def resume_session(self, session_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _resolution(record: dict[str, Any], interruption_id: str) -> str | None:
+        for event in reversed(record["transitions"]):
+            if event["kind"] == "step_reconciled" and event["detail"]["interruption_id"] == interruption_id:
+                return event["detail"]["decision_digest"]
+        return None
+
+    def resume_session(
+        self, session_id: str, *, interruption_id: Any = None, resolution: Any = None,
+    ) -> dict[str, Any]:
         with self._edit(session_id) as record:
+            if interruption_id is not None or resolution is not None:
+                if not isinstance(interruption_id, str) or not re.fullmatch(r"[a-f0-9]{32}", interruption_id):
+                    raise InvocationError(422, "invalid_session_interruption_id")
+                decision = _digest(resolution)
+                if saved := self._resolution(record, interruption_id):
+                    if saved != decision:
+                        raise InvocationError(409, "session_resolution_conflict")
+                    return {"ok": True, "session": public_session_record(record)}
+                pending = record.get("interruption")
+                if record["status"] != "interrupted" or not pending or pending["interruption_id"] != interruption_id:
+                    raise InvocationError(409, "session_interruption_changed")
+                if not isinstance(resolution, dict) or len(resolution) != 1:
+                    raise InvocationError(422, "resolution must contain exactly one of retry or output")
+                method, value = next(iter(resolution.items()))
+                if not (
+                    (method == "retry" and value is True)
+                    or (method == "output" and isinstance(value, dict) and pending["provides"] is not None
+                        and set(value) == set(pending["provides"]))
+                ):
+                    raise InvocationError(422, "resolution must authorize retry or provide exactly the declared outputs")
+                self._transition(record, "step_reconciled", {
+                    "interruption_id": interruption_id, "method": method, "decision_digest": decision,
+                })
+                if method == "output":
+                    step = {"capability_id": pending["capability_id"], "input": pending["input"], "output": value}
+                    self._complete_step(record, {**step, "response_digest": _digest(step)})
+                record["interruption"] = None
             if record["status"] != "interrupted":
                 raise InvocationError(409, f"session {session_id} is {record['status']}, not interrupted")
+            if record.get("interruption"):
+                raise InvocationError(
+                    409, "session_reconciliation_required", extra={"interruption": record["interruption"]},
+                )
             self._transition(record, "resumed", {"completed_steps": len(record["steps"])})
             return self._start_execution(record)
 
@@ -507,6 +598,7 @@ class SessionManager:
                     self._transition(record, "cancel_requested")
             else:
                 record["status"] = "cancelled"
+                record["interruption"] = None
                 self._transition(record, "cancelled", f"cancelled while {status}")
             return {"ok": True, "session": public_session_record(self._persist(record))}
 
@@ -548,6 +640,13 @@ class SessionManager:
 
     # -- execution --------------------------------------------------------
 
+    def _complete_step(self, record: dict[str, Any], step: dict[str, Any]) -> None:
+        record["state"].update(step["output"])
+        record["steps"].append(step)
+        self._transition(record, "step_completed", {
+            "capability_id": step["capability_id"], "response_digest": step["response_digest"],
+        })
+
     def _start_execution(self, record: dict[str, Any]) -> dict[str, Any]:
         # The caller holds the record lock. Publish running only after acquiring
         # the worker lease, then transfer its handle to the execution thread.
@@ -559,6 +658,7 @@ class SessionManager:
         try:
             _CancelRequest(path).path.unlink(missing_ok=True)
             record["status"] = "running"
+            record["interruption"] = None
             self._persist(record)
             threading.Thread(
                 target=self._execute, args=(session_id, path, lease), daemon=True, name=f"session-{session_id}"
@@ -570,7 +670,7 @@ class SessionManager:
 
     def _execute(self, session_id: str, path: Path, lease: ExitStack) -> None:
         cancel_event = _CancelRequest(path)
-        receipt_path = durable_write_path(self.root / ".blackhole-agent" / "session-step-receipts" / path.name)
+        receipt_path = self._receipt_path(session_id)
 
         def checkpoint() -> None:
             with file_guard(path):
@@ -581,22 +681,21 @@ class SessionManager:
         try:
             record = self._current(session_id)
             invocable = load_invocable_capabilities(self.root)
-            state = dict(record["state"])
+            state = record["state"]
             program = list(record["plan"] or [])
             start = len(record["steps"])
             replans = sum(transition["kind"] == "route_replanned" for transition in record["transitions"])
-            try:
-                receipt = json.loads(receipt_path.read_bytes())
-            except FileNotFoundError:
-                receipt = {"index": -1}
-            if receipt["index"] > start:
-                raise ValueError("step receipt is ahead of the session checkpoint")
+            receipt = self._step_receipt(record)
 
-            def run_step(capability_id: str) -> dict[str, Any]:
+            def run_step(index: int, capability_id: str) -> dict[str, Any]:
                 item = invocable.get(capability_id)
                 if item is None:
                     raise InvocationError(502, f"planned capability is no longer invocable: {capability_id}")
                 step_input = {key: state[key] for key in item["requires"]}
+                write_step_receipt(receipt_path, {"index": index, "pending": {
+                    "interruption_id": uuid.uuid4().hex, "capability_id": capability_id,
+                    "provides": item["provides"], "input": step_input,
+                }})
                 result = invoke_capability(self.root, capability_id, step_input, cancel_event=cancel_event)
                 return {
                     "capability_id": capability_id, "input": step_input,
@@ -608,13 +707,13 @@ class SessionManager:
                 if cancel_event.is_set():
                     raise ProcessCancelled()
                 capability_id = program[index]
-                if receipt["index"] == index:
+                if receipt.get("index") == index and "step" in receipt:
                     step = receipt["step"]
                     if step["capability_id"] != capability_id:
                         raise ValueError("step receipt does not match the session plan")
                 else:
                     try:
-                        step = run_step(capability_id)
+                        step = run_step(index, capability_id)
                     except InvocationError as exc:
                         if (replans >= SOLVE_MAX_FALLBACKS
                                 or (exc.extra or {}).get("violation") not in {"resource_quarantined", "resource_limit"}):
@@ -639,14 +738,7 @@ class SessionManager:
                         invocable = load_invocable_capabilities(self.root)
                         continue
                     write_step_receipt(receipt_path, {"index": index, "step": step})
-                state.update(step["output"])
-                record["state"] = state
-                record["steps"].append(step)
-                self._transition(
-                    record,
-                    "step_completed",
-                    {"capability_id": capability_id, "response_digest": step["response_digest"]},
-                )
+                self._complete_step(record, step)
                 checkpoint()
                 # A crash before cleanup leaves an older index that resume skips.
                 with suppress(OSError):

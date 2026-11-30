@@ -459,13 +459,15 @@ def test_sessions_survive_restart(tmp_path: Path) -> None:
         assert final["outcome"] == {"loud_text": "ELOHKCALB"}
 
 
-def test_interrupted_session_resumes_after_restart(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_interrupted_session_resumes_after_restart(tmp_path: Path, legacy: bool) -> None:
     root = _fixture_root(tmp_path)
     manager = SessionManager(root)
-    # Seed a pre-lease checkpoint with no live worker. The HTTP acceptance
-    # probe separately kills a real owning process after this same boundary.
+    # Seed an orphan after the first step was committed.
     record = manager.create_session({}, ["loud_text"])["session"]
     record.update(status="running", pending_keys=[], initial_state={"raw_text": "blackhole"})
+    if legacy:
+        record.pop("interruption")
     record["state"]["raw_text"] = "blackhole"
     record["steps"].append(
         {
@@ -483,7 +485,12 @@ def test_interrupted_session_resumes_after_restart(tmp_path: Path) -> None:
     assert reloaded["status"] == "interrupted"
 
     with _running_server(root) as base:
-        status, _ = _request("POST", f"{base}/sessions/{record['session_id']}/resume", {"input": {}})
+        url = f"{base}/sessions/{record['session_id']}/resume"
+        body = {}
+        if legacy:
+            assert _request("POST", url, {})[0] == 409
+            body = {"interruption_id": reloaded["interruption"]["interruption_id"], "resolution": {"retry": True}}
+        status, _ = _request("POST", url, body)
         assert status == 200
         final = _wait_status(base, record["session_id"], {"solved"})
         assert final["outcome"] == {"loud_text": "ELOHKCALB"}

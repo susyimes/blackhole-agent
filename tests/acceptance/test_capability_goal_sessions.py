@@ -198,7 +198,11 @@ def observe(root, stack, observed):
 
     def resume(port):
         barrier.wait(timeout=5)
-        return request(port, "POST", interrupted + "/resume", {})[0]
+        pending = orphan.get("interruption")
+        body = {}
+        if pending and port == peer:
+            body = {"interruption_id": pending["interruption_id"], "resolution": {"retry": True}}
+        return request(port, "POST", interrupted + "/resume", body)[0]
 
     with ThreadPoolExecutor(2) as clients:
         winners = sorted(clients.map(resume, (peer, other)))
