@@ -1,23 +1,8 @@
-"""Expose opted-in hosted MCP plugin tools on the live invocation plane.
+"""Expose sandboxed stdio MCP plugin tools on the live invocation plane.
 
-GET /capabilities and POST /invoke currently list and run only vendored
-absorbed Python tools. A live stdio MCP plugin — Gmail, a reference echo
-server, any spec-compliant command — never appears as an invocable
-capability, so an operator cannot POST /invoke its tools.
-
-This module closes that hole:
-
-- ``--mcp-plugin`` (or ``BLACKHOLE_MCP_PLUGIN``) opts a stdio MCP server in
-- the plane lists each plugin tool as ``capability.mcp-plugin-{name}``
-- ``POST /invoke`` (and MCP ``tools/call``) executes the plugin's
-  ``tools/call``
-- a plane with no plugin stays fail-closed: the id is unknown (HTTP 404)
-- sibling absorbed tools keep serving
-- HTTP disconnect cancel is forwarded as ``notifications/cancelled``
-- hosted plugin processes start under a scrubbed environment, an isolated
-  scratch cwd, a resource job, and the OS filesystem sandbox (AppContainer
-  or Landlock) so they cannot read operator files by absolute path or open
-  TCP sockets to exfiltrate arguments
+Operators opt in with `--mcp-plugin` or `BLACKHOLE_MCP_PLUGIN`. The plane
+lists those tools alongside absorbed capabilities and forwards calls and
+HTTP disconnect cancellation to the owning plugin session.
 """
 
 from __future__ import annotations
@@ -299,12 +284,11 @@ class McpPluginPlane:
             tool = self.tools.get(str(capability_id))
         if tool is None or not self.ready:
             raise KeyError(capability_id)
-        if timeout is not None:
-            tool.session.timeout_seconds = float(timeout)
         result = tool.session.call_tool(
             tool.tool_name,
             dict(provided_input),
             cancel_event=cancel_event,
+            timeout_seconds=timeout,
         )
         if result.get("isError"):
             detail = _extract_text(result) or "plugin tool returned isError"

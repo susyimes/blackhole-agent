@@ -1,76 +1,9 @@
-"""Live MCP actuation: real stdio JSON-RPC sessions with sealed execution evidence.
+"""Live MCP stdio sessions, tool routing, and replayable execution traces.
 
-``capability.mcp-tool-import`` converts MCP ``tools/list`` payloads into
-routable descriptors, but it never talks to a server. This module closes that
-gap: it spawns a real MCP server subprocess, performs the initialize
-handshake over newline-delimited JSON-RPC 2.0, imports the live tool list
-through the policy-routing layer (explicit ``mcp`` provider opt-in), executes
-a real ``tools/call``, and seals the whole session — handshake, tools,
-routing decision, call, and result — into a digest-chained artifact under
-``artifacts/mcp-live/`` that ``verify_execution_trace`` re-checks.
-
-The hermetic proof uses the in-repo reference server
-(``blackhole_agent.mcp_echo_server``), so no network or third-party server is
-needed; the same code path works against any standards-compliant stdio MCP
-server command.
-
-Stdio sessions answer server-originated JSON-RPC requests (``ping``,
-``roots/list``, ``sampling/createMessage``, ``elicitation/create``) on the
-same stream so a spec-compliant plugin that probes the client before
-returning a tool result stays live. ``answer_reverse_channel=False`` is the
-fail-open hole for ping/roots: those inbound requests are ignored and the
-plugin stalls. ``answer_elicitation=False`` leaves ``elicitation/create`` on
-the unknown-method path so the hole stays falsifiable.
-
-Resource subscriptions (``resources/subscribe``, ``resources/unsubscribe``)
-keep a watch on a URI so ``notifications/resources/updated`` can unlock an
-update-gated tool. Skipping subscribe leaves the snapshot stale even when
-``resources/read`` already works.
-
-In-flight ``tools/call`` can send ``notifications/cancelled`` so a plugin
-that occupies stdio with a long actuation aborts instead of holding the
-session until timeout. ``cancel_after=None`` is the hole: the abandoned
-request stays blocked.
-
-Workspace roots advertise ``listChanged`` and can push
-``notifications/roots/list_changed`` when Unbound switches to a sibling
-worktree. ``replace_roots`` without the notification is the hole: the
-plugin keeps listing files from the stale checkout.
-
-Long-running ``tools/call`` can attach ``_meta.progressToken`` so the
-server emits ``notifications/progress``. Omitting the token is the hole:
-a progress-gated plugin cannot report monotonic completion and isolation
-treats live work as a hung session.
-
-Handshake snapshots ``tools/list`` once. A plugin that publishes a gated
-tool only after ``notifications/tools/list_changed`` stays invisible until
-``refresh_tools`` re-lists. Skipping the refresh is the hole: the plane
-keeps the stale handshake catalog.
-
-``tools/list`` may also page with ``nextCursor``. A first page that omits
-the gated tool is not a stale snapshot: ``refresh_tools`` asks for page one
-again. ``paginate_tools`` follows the cursor until the catalog is complete.
-Skipping the cursor is the hole: a page-two tool stays hidden.
-
-Tools may advertise ``outputSchema`` and return ``structuredContent``. A
-client that only extracts ``content[].text`` drops the typed payload, so a
-schema-typed result never seals. ``validate_structured=True`` (default)
-consumes and validates structured content against the advertised schema.
-``validate_structured=False`` is the hole: structuredContent is stripped
-and only placeholder text remains.
-
-The external third-party plane (official ``server-filesystem`` via npx) is
-two-tier: the live tier (``run_live_external_proof``) performs a fresh
-networked actuation and seals a durable trace with a ``latest-external.json``
-pointer, while the registered proof (``builtin_mcp_live_external_proof``) is
-hermetic — pure re-verification of the latest sealed trace (pointer binding,
-digest chain, recorded sentinel semantics) plus throwaway-directory tamper
-falsification, so it fits the integrity batch budget.
-
-Determinism/falsifiability contract: ``verify_execution_trace`` recomputes
-every digest from the recorded payloads, so a tampered trace fails
-verification. The builtin proof also proves the fail-closed path: an unknown
-tool call returns a JSON-RPC error and raises instead of silently passing.
+The client handles reverse requests, notifications, resource subscriptions,
+workspace roots, paged tool catalogs, and structured tool output on one
+JSON-RPC connection. The live proofs exercise the in-repo echo server or
+an external `server-filesystem` and save traces for offline verification.
 """
 
 from __future__ import annotations
@@ -78,12 +11,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import queue
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import Future
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -289,12 +223,7 @@ def apply_structured_output(
     schema: Mapping[str, Any] | None,
     validate: bool,
 ) -> dict[str, Any]:
-    """Consume or strip structuredContent for a tool that advertised outputSchema.
-
-    Skip path (``validate=False``) drops structuredContent so only placeholder
-    text remains. Live path validates the typed payload and fail-closes when
-    it is missing or invalid. Tools without outputSchema are unchanged.
-    """
+    """Validate advertised structured output or strip it when disabled."""
 
     out = dict(result)
     if not schema:
@@ -566,7 +495,7 @@ class _McpRequestMethods:
 
 
 class McpStdioSession(_McpRequestMethods):
-    """One live MCP stdio session: initialize -> tools/list -> nextCursor pages -> resources/list -> resources/subscribe -> prompts/list -> completion/complete -> logging/setLevel -> elicitation/create -> notifications/cancelled -> notifications/roots/list_changed -> notifications/progress -> notifications/tools/list_changed -> structuredContent."""
+    """One live stdio connection with independent in-flight JSON-RPC requests."""
 
     def __init__(
         self,
@@ -606,7 +535,10 @@ class McpStdioSession(_McpRequestMethods):
         self.env = dict(env) if env is not None else None
         self.cwd = str(cwd) if cwd is not None else None
         self._process: subprocess.Popen[str] | None = process
-        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._pending: dict[int, Future[dict[str, Any]]] = {}
+        self._pending_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._stdout_closed = True
         self._next_id = 0
         self.server_info: dict[str, Any] = {}
         self.server_capabilities: dict[str, Any] = {}
@@ -627,7 +559,8 @@ class McpStdioSession(_McpRequestMethods):
                 if self.env is not None:
                     popen_kwargs["env"] = self.env
                 self._process = subprocess.Popen(self.command, **popen_kwargs)
-            reader = threading.Thread(target=self._pump, daemon=True)
+            self._stdout_closed = False
+            reader = threading.Thread(target=self._pump, args=(self._process,), daemon=True)
             reader.start()
             client_capabilities: dict[str, Any] = {}
             if self.answer_reverse_channel:
@@ -656,17 +589,52 @@ class McpStdioSession(_McpRequestMethods):
             self.kill()
             raise
 
-    def _pump(self) -> None:
-        assert self._process is not None and self._process.stdout is not None
-        for line in self._process.stdout:
-            self._lines.put(line)
-        self._lines.put(None)
+    def _pump(self, process: subprocess.Popen[str]) -> None:
+        reason = "MCP server closed stdout before responding"
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                if process is not self._process:
+                    break
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if is_jsonrpc_server_request(message):
+                    self._answer_server_request(message, process)
+                elif str(message.get("method") or "").startswith("notifications/"):
+                    self.server_notifications.append(message)
+                elif type(message.get("id")) is int and ("result" in message or "error" in message):
+                    with self._pending_lock:
+                        if process is self._process and (reply := self._pending.pop(message["id"], None)) is not None:
+                            reply.set_result(message)
+        except (OSError, ValueError, McpProtocolError) as error:
+            reason = f"{reason}: {error}"
+        finally:
+            self._finish_reader(process, reason)
 
-    def _send(self, message: Mapping[str, Any]) -> None:
-        if self._process is None or self._process.stdin is None or self._process.poll() is not None:
-            raise McpProtocolError("MCP server process is not running")
-        self._process.stdin.write(json.dumps(message) + "\n")
-        self._process.stdin.flush()
+    def _finish_reader(self, process: subprocess.Popen[str], reason: str, *, detach: bool = False) -> None:
+        with self._pending_lock:
+            if process is self._process:
+                self._stdout_closed = True
+                if detach:
+                    self._process = None
+                for reply in self._pending.values():
+                    reply.set_exception(McpProtocolError(reason))
+                self._pending.clear()
+
+    def _send(self, message: Mapping[str, Any], process: subprocess.Popen[str] | None = None) -> None:
+        with self._write_lock:
+            process = self._process if process is None else process
+            if process is None or process is not self._process or process.stdin is None or process.poll() is not None:
+                raise McpProtocolError("MCP server process is not running")
+            try:
+                process.stdin.write(json.dumps(message) + "\n")
+                process.stdin.flush()
+            except (OSError, ValueError) as error:
+                raise McpProtocolError(f"MCP server process is not running: {error}") from error
 
     def cancel_request(self, request_id: int, reason: str = "timeout") -> None:
         """Send notifications/cancelled for an in-flight JSON-RPC request."""
@@ -680,61 +648,35 @@ class McpStdioSession(_McpRequestMethods):
     def _read_response(
         self,
         request_id: int,
+        reply: Future[dict[str, Any]],
         *,
+        timeout: float,
         cancel_after: float | None = None,
         cancel_event: CancellationSignal | None = None,
     ) -> dict[str, Any]:
-        cancel_at = (
-            time.monotonic() + float(cancel_after) if cancel_after is not None else None
-        )
-        cancelled = False
+        now = time.monotonic()
+        cancel_at = now + max(0.0, float(cancel_after)) if cancel_after is not None else None
+        deadline = (cancel_at if cancel_at is not None else now) + timeout
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                if not cancelled:
+                with suppress(McpProtocolError):
                     self.cancel_request(request_id, reason="http disconnect")
-                    cancelled = True
                 raise ProcessCancelled()
-            timeout = self.timeout_seconds
-            if cancel_at is not None and not cancelled:
-                remaining_cancel = cancel_at - time.monotonic()
-                if remaining_cancel <= 0:
-                    self.cancel_request(request_id)
-                    cancelled = True
-                    continue
-                timeout = min(timeout, remaining_cancel)
-            if cancel_event is not None:
-                timeout = min(timeout, 0.05)
+            if reply.done():
+                return reply.result()
+            now = time.monotonic()
+            if cancel_at is not None and cancel_at <= now:
+                self.cancel_request(request_id)
+                cancel_at = None
+            remaining = (cancel_at if cancel_at is not None else deadline) - now
             try:
-                line = self._lines.get(timeout=timeout)
-            except queue.Empty as error:
-                if cancel_at is not None and not cancelled:
-                    continue
-                if cancel_event is not None and not cancelled:
-                    continue
-                raise McpProtocolError(f"timeout waiting for response id={request_id}") from error
-            if line is None:
-                raise McpProtocolError("MCP server closed stdout before responding")
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(message, dict):
-                continue
-            if is_jsonrpc_server_request(message):
-                self._answer_server_request(message)
-                continue
-            if str(message.get("method") or "").startswith("notifications/"):
-                self.server_notifications.append(dict(message))
-                continue
-            if message.get("id") != request_id:
-                # Unrelated traffic; keep waiting for our response.
-                continue
-            return message
+                wait = min(remaining, 0.05) if cancel_event is not None else remaining
+                return reply.result(timeout=max(0.0, wait))
+            except TimeoutError as error:
+                if cancel_at is None and time.monotonic() >= deadline:
+                    raise McpProtocolError(f"timeout waiting for response id={request_id}") from error
 
-    def _answer_server_request(self, message: Mapping[str, Any]) -> None:
+    def _answer_server_request(self, message: Mapping[str, Any], process: subprocess.Popen[str]) -> None:
         """Reply to a server-originated JSON-RPC request, or ignore it (the hole)."""
 
         method = str(message.get("method") or "")
@@ -752,7 +694,7 @@ class McpStdioSession(_McpRequestMethods):
             if not self.answer_reverse_channel:
                 return
             reply = reverse_channel_reply(message, roots=self.roots)
-        self._send(reply)
+        self._send(reply, process)
         self.answered_requests.append(
             {
                 "method": str(message.get("method") or ""),
@@ -769,11 +711,11 @@ class McpStdioSession(_McpRequestMethods):
         cancel_after: float | None = None,
         cancel_event: CancellationSignal | None = None,
         progress_token: str | int | None = None,
+        timeout_seconds: float | None = None,
     ) -> Any:
         if cancel_event is not None and cancel_event.is_set():
             raise ProcessCancelled()
-        self._next_id += 1
-        request_id = self._next_id
+        timeout = self.timeout_seconds if timeout_seconds is None else float(timeout_seconds)
         payload = dict(params or {})
         if progress_token is not None:
             meta = (
@@ -784,10 +726,24 @@ class McpStdioSession(_McpRequestMethods):
             meta["progressToken"] = progress_token
             payload["_meta"] = meta
             self.progress_tokens.append(progress_token)
-        self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": payload})
-        response = self._read_response(
-            request_id, cancel_after=cancel_after, cancel_event=cancel_event
-        )
+        reply: Future[dict[str, Any]] = Future()
+        with self._pending_lock:
+            process = self._process
+            if process is None:
+                raise McpProtocolError("MCP server process is not running")
+            if self._stdout_closed:
+                raise McpProtocolError("MCP server closed stdout before responding")
+            self._next_id += 1
+            request_id = self._next_id
+            self._pending[request_id] = reply
+        try:
+            self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": payload}, process)
+            response = self._read_response(
+                request_id, reply, timeout=timeout, cancel_after=cancel_after, cancel_event=cancel_event
+            )
+        finally:
+            with self._pending_lock:
+                self._pending.pop(request_id, None)
         if "error" in response:
             error = response["error"] or {}
             code = error.get("code")
@@ -822,6 +778,7 @@ class McpStdioSession(_McpRequestMethods):
         cancel_after: float | None = None,
         cancel_event: CancellationSignal | None = None,
         progress_token: str | int | None = None,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         result = self.request(
             "tools/call",
@@ -829,6 +786,7 @@ class McpStdioSession(_McpRequestMethods):
             cancel_after=cancel_after,
             cancel_event=cancel_event,
             progress_token=progress_token,
+            timeout_seconds=timeout_seconds,
         )
         return self._tool_result(name, result)
 
@@ -863,38 +821,31 @@ class McpStdioSession(_McpRequestMethods):
         """Abandon a session immediately, including a hung initialize."""
 
         process = self._process
-        self._process = None
         if process is None:
             return
-        try:
+        self._finish_reader(process, "MCP server process is not running", detach=True)
+        if process.poll() is None:
+            with suppress(OSError):
+                process.kill()
+        with suppress(OSError):
             if process.stdin is not None:
                 process.stdin.close()
-        except OSError:
-            pass
-        if process.poll() is None:
-            try:
-                process.kill()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=5)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
+        with suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=5)
 
     def close(self) -> None:
-        if self._process is None:
+        process = self._process
+        if process is None:
             return
+        with suppress(OSError):
+            if process.stdin is not None:
+                process.stdin.close()
         try:
-            if self._process.stdin is not None:
-                self._process.stdin.close()
-        except OSError:
-            pass
-        try:
-            self._process.wait(timeout=5)
+            process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.kill()
             return
-        self._process = None
+        self._finish_reader(process, "MCP server closed stdout before responding", detach=True)
 
     def __enter__(self) -> "McpStdioSession":
         return self.start()
@@ -1050,15 +1001,7 @@ def run_live_execution(
     timeout_seconds: float = 30.0,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run one live MCP session end-to-end and seal it as a digest-chained trace.
-
-    Stages: spawn server -> initialize handshake -> live tools/list -> import
-    through the routing layer (explicit mcp provider opt-in) -> require the
-    target tool to route executable -> live tools/call -> seal trace.
-    ``extra`` is merged into the sealed trace body (digest-bound) so callers
-    can bind out-of-band facts — e.g. the external proof's sentinel string —
-    into the evidence.
-    """
+    """Route and execute a live tool call, binding extra evidence into its trace."""
 
     command = [str(part) for part in (command or echo_server_command())]
     arguments = dict(arguments or {"text": "blackhole-live-mcp"})
@@ -1175,17 +1118,7 @@ def run_live_external_proof(
     trace_root: Path | None = None,
     timeout_seconds: float = 180.0,
 ) -> dict[str, Any]:
-    """Live-tier external proof: fresh actuation against a real third-party MCP server.
-
-    Spawns the official ``@modelcontextprotocol/server-filesystem`` via npx:
-    handshake against ``secure-filesystem-server``, live tools/list,
-    policy-routed import, a real ``read_file`` call returning a sentinel file
-    the server read from disk, durable sealed trace + ``latest-external.json``
-    pointer under ``artifacts/mcp-live/``, tamper falsification, and a
-    fail-closed check that reading outside the allowed directory is refused by
-    the server. Needs network + npx; explicit evidence refresh, not the
-    registered proof.
-    """
+    """Refresh the durable external trace via npx and verify directory confinement."""
 
     import shutil
 
@@ -1285,17 +1218,7 @@ def load_latest_external_trace(trace_root: Path | None = None) -> tuple[Path, di
 
 
 def builtin_mcp_live_external_proof() -> dict[str, Any]:
-    """Registered proof for ``capability.mcp-live-external`` (hermetic).
-
-    Purely re-verifies the latest durable sealed external-session trace:
-    pointer binding, digest chain, and recorded semantics (server is
-    ``secure-filesystem-server``, fs read/write tools were imported, the
-    recorded sentinel is present in the recorded ``read_file`` result). The
-    verifier is falsified with a tampered copy in a throwaway directory, and a
-    forged trace must not bind to the pointer. No network, no npx, bounded
-    wall-clock. Refresh the underlying evidence with the explicit live tier
-    (``run_live_external_proof`` / CLI ``live-external-proof``).
-    """
+    """Verify the latest external trace and reject tampering offline."""
 
     found = load_latest_external_trace()
     if found is None:
@@ -1356,14 +1279,7 @@ def builtin_mcp_live_external_proof() -> dict[str, Any]:
 
 
 def builtin_mcp_live_execution_proof() -> dict[str, Any]:
-    """Registered proof for ``capability.mcp-live-execution``.
-
-    Spawns the real reference MCP server subprocess, runs a full live session
-    (handshake -> tools/list -> policy routing -> tools/call), checks the
-    echo result is the server's actual response, seals and re-verifies the
-    trace, and proves falsifiability: a tampered trace copy must fail
-    verification, and an unknown-tool call must raise a JSON-RPC error.
-    """
+    """Prove live echo, trace verification, and rejection of an unknown tool."""
 
     import shutil
 
