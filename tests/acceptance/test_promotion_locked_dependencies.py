@@ -9,14 +9,14 @@ import sys
 import tempfile
 from importlib.metadata import distributions
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from blackhole_agent import suite_shards
 
 
 class PromotionFixture:
-    def __init__(self, root, **env):
-        self.repo, self.receipt = root / "repo", root / "pass.json"
+    def __init__(self, root, *, checkout="repo", **env):
+        self.repo, self.receipt = root / checkout, root / "pass.json"
         self.repo.mkdir()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PYTEST_", "RUFF_"))}
         self.env.update(PYTHONPATH=str(Path(suite_shards.__file__).resolve().parents[1]), PYTHONUTF8="1",
@@ -48,10 +48,10 @@ class PromotionFixture:
         path.write_text("# unstaged operator edit\n", encoding="ascii")
         return self.state()
 
-    def diagnose(self, **env):
+    def diagnose(self, *options, timeout=15, **env):
         result = self.run(sys.executable, "-m", "blackhole_agent.suite_shards", "--replay-promotion",
-                          str(self.receipt), "--shard-timeout", "15", **env)
-        return result.returncode, json.loads(result.stdout)
+                          str(self.receipt), "--shard-timeout", str(timeout), *options, **env)
+        return result.returncode, json.loads(result.stdout) if result.stdout else {}
 
     def replay(self, target, candidate, check, **env):
         record = {"target_before": target, "candidate_head": candidate, "health_checks": [check]}
@@ -59,16 +59,13 @@ class PromotionFixture:
         return self.diagnose(**env)
 
 
-def invoice_wheel(root, version, rate, extra_files=None):
-    info = f"invoice_tool-{version}.dist-info"
-    files = {
-        "price_book.py": f"def quote(units): return units * {rate}\n",
-        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: invoice-tool\nVersion: {version}\n",
+def write_wheel(path, project, version, files, *, compression=ZIP_STORED):
+    info = f"{project.replace('-', '_')}-{version}.dist-info"
+    files = {**files,
+        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: {project}\nVersion: {version}\n",
         f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-        **(extra_files or {}),
     }
-    wheel = root / f"invoice_tool-{version}-py3-none-any.whl"
-    with ZipFile(wheel, "w", ZIP_DEFLATED) as archive:
+    with ZipFile(path, "w", compression) as archive:
         rows = []
         for name, value in files.items():
             data = value.encode() if isinstance(value, str) else value
@@ -77,7 +74,7 @@ def invoice_wheel(root, version, rate, extra_files=None):
             archive.writestr(name, data)
         record = f"{info}/RECORD"
         archive.writestr(record, "\n".join([*rows, record + ",,", ""]))
-    return wheel
+    return path
 
 
 def observe(root):
@@ -97,7 +94,9 @@ def observe(root):
     manifest = fixture.repo / "pyproject.toml"
     commits = []
     for version, rate in (("1", 7), ("2", 13)):
-        wheel = invoice_wheel(wheels, version, rate, files)
+        wheel = write_wheel(wheels / f"invoice_tool-{version}-py3-none-any.whl", "invoice-tool", version,
+                            {"price_book.py": f"def quote(units): return units * {rate}\n", **files},
+                            compression=ZIP_DEFLATED)
         manifest.write_text('[project]\nname = "catalog"\nversion = "1"\nrequires-python = ">=3.10"\n'
                             '[project.optional-dependencies]\ndev = ["invoice-tool"]\n[tool.uv.sources]\n'
                             f'invoice-tool = {{path = "wheels/{wheel.name}"}}\n', encoding="utf-8")

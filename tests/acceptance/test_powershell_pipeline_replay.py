@@ -11,11 +11,11 @@ def ps_quote(value):
     return "'" + value.replace("'", "''") + "'"
 
 
-def observe_commands(root, commands):
+def observe_commands(root, commands, *, timeout=30):
     observed = {}
     passed = True
     for name, (command, expected_exit, powershell) in commands.items():
-        receipt = replay_validation_command(root, command, timeout=30)
+        receipt = replay_validation_command(root, command, timeout=timeout)
         code = receipt.get("reproduced_exit_code")
         routed = powershell_replay_argv(command) is not None
         matches_exit = code != 0 if expected_exit is None else code == expected_exit

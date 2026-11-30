@@ -1,4 +1,5 @@
 # replay-input: tests/acceptance/test_workspace_validation_toolchain.py
+# replay-input: tests/acceptance/test_promotion_locked_dependencies.py
 """Replay the same invoice code with offline dependency locks from two revisions."""
 
 import json
@@ -27,37 +28,31 @@ print(json.dumps({'passed': totals == [65, 65], 'observed': totals}))
 
 
 def observe(root):
-    fixture = Path(behavior_acceptance.__file__).resolve().parents[2] / "tests/acceptance/test_workspace_validation_toolchain.py"
-    project = runpy.run_path(str(fixture))["project"]
-    repo = root / "invoice shop"
+    helpers = Path(behavior_acceptance.__file__).resolve().parents[2] / "tests/acceptance"
+    project = runpy.run_path(str(helpers / "test_workspace_validation_toolchain.py"))["project"]
+    environment = dict(UV_OFFLINE="1", UV_CACHE_DIR=str(root / "cache"), UV_PYTHON=sys.executable,
+                       UV_PYTHON_DOWNLOADS="never")
+    fixture = runpy.run_path(str(helpers / "test_promotion_locked_dependencies.py"))["PromotionFixture"](
+        root, checkout="invoice shop", **environment,
+    )
+    repo, git = fixture.repo, fixture.git
     for relative in ("src", "wheels", "tests/acceptance"):
         (repo / relative).mkdir(parents=True, exist_ok=True)
     (repo / PROBE).write_text(SCRIPT, encoding="utf-8")
     source, manifest, lock = (repo / name for name in ("src/invoice.py", "pyproject.toml", "uv.lock"))
     source.write_text("from price_book import quote\n", encoding="utf-8")
 
-    def run(*command):
-        return subprocess.check_output(command, cwd=repo, stderr=subprocess.PIPE, timeout=25).strip()
-
-    def git(*args):
-        return run("git", "-c", "user.name=Invoice Shop", "-c", "user.email=shop@example.invalid",
-                   "-c", "commit.gpgSign=false", "-c", "core.hooksPath=.no-hooks", *args)
-
-    git("init", "-q")
-    with patch.dict(os.environ, UV_OFFLINE="1", UV_CACHE_DIR=str(root / "cache"), UV_PYTHON=sys.executable,
-                    UV_PYTHON_DOWNLOADS="never"):
+    with patch.dict(os.environ, environment):
         for version, rate in (("1.0", 7), ("2.0", 13)):
             wheel, = project(root / version, version, rate).glob("*.whl")
             shutil.copyfile(wheel, repo / "wheels" / wheel.name)
             manifest.write_text('[project]\nname = "invoice-shop"\nversion = "1"\nrequires-python = ">=3.10"\n'
                                 'dependencies = ["invoice-tool"]\n[tool.uv.sources]\n'
                                 f'invoice-tool = {{path = "wheels/{wheel.name}"}}\n', encoding="utf-8")
-            run("uv", "lock")
+            fixture.run("uv", "lock").check_returncode()
             if version == "1.0":
                 old_lock = lock.read_bytes()
-                git("add", "-A")
-                git("commit", "-qm", "baseline invoice")
-        baseline = git("rev-parse", "HEAD").decode("ascii")
+                baseline = fixture.commit("baseline invoice")
         new_lock = lock.read_bytes()
 
         def replay():
@@ -77,12 +72,9 @@ def observe(root):
             lock.unlink()
             missing, missing_intact = replay()
             lock.write_bytes(new_lock)
-            git("add", "-A")
-            git("commit", "-qm", "publish new pricing dependency")
-            good = git("rev-parse", "HEAD").decode("ascii")
+            good = fixture.commit("publish new pricing dependency")
             git("checkout", baseline, "--", "pyproject.toml", "uv.lock")
-            git("commit", "-qm", "restore old pricing dependency")
-            bad = git("rev-parse", "HEAD").decode("ascii")
+            bad = fixture.commit("restore old pricing dependency")
             history = bisect_regression(repo, PROBE, good, bad, timeout=20)
     totals = [fixed.get(side, {}).get("outcome", {}).get("observed") for side in ("baseline", "candidate")]
     stale_candidate = stale.get("candidate", {})

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from blackhole_agent.process_capture import run_captured_process
+from blackhole_agent.suite_inputs import file_digest
 from blackhole_agent.suite_shards import stalled_pytest_case
 from blackhole_agent.validation_env import sync_locked_environment
 
@@ -120,7 +121,8 @@ def retain_rejected_pytest_snapshot(repo: Path, acceptance: dict, replays: list[
 
 def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
              context: list[str] | None = None, candidate_tree: str | None = None,
-             deadline: float = float("inf"), watch_timeout: bool = False) -> dict[str, Any]:
+             deadline: float = float("inf"), watch_timeout: bool = False,
+             identify_tests: bool = False) -> dict[str, Any]:
     result = {"tree": candidate_tree, "cases": {}} if candidate_tree else {"commit": revision, "cases": {}}
     try:
         with _checkout(repo, revision, timeout, candidate_tree=candidate_tree, deadline=deadline) as (tree, env, python):
@@ -130,6 +132,8 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
                 raise ValueError("an original pytest file is unavailable at this revision")
             if not available:
                 return {**result, "detail": "recorded test files absent at this revision"}
+            if identify_tests:
+                result["test_files"] = {name: file_digest(tree / name).hex() for name in available}
             env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
                        BLACKHOLE_DURABLE_ROOT=str(tree.parent / "state"))
             command = [str(python or sys.executable), "-I"]
@@ -259,12 +263,14 @@ def _case_observation(run: dict, row: str, phase: str) -> dict:
 
 
 def _compare_cases(
-    rows: list[tuple[str, str]], target: dict, candidate: dict, *, archived_timeout: bool = False,
+    rows: list[tuple[str, str]], before_run: dict, after_run: dict, *,
+    archived_timeout: bool = False, verify_repair: bool = False,
 ) -> list[dict]:
+    roles = ("rejected", "repair") if verify_repair else ("target", "candidate")
     compared = {}
     for kind, row in rows:
         phases = ("setup", "teardown") if kind == "fixture" else (kind,)
-        checks = [(phase, _case_observation(target, row, phase), _case_observation(candidate, row, phase))
+        checks = [(phase, _case_observation(before_run, row, phase), _case_observation(after_run, row, phase))
                   for phase in phases]
         if kind == "fixture":
             failures = [check for check in checks if any(item["status"] == "failed" for item in check[1:])]
@@ -274,8 +280,16 @@ def _compare_cases(
         for phase, before, after in checks:
             old_node, new_node = before.get("nodeid"), after.get("nodeid")
             key = (phase, old_node, new_node) if old_node or new_node else (phase, row)
-            compared.setdefault(key, dict(reported=row, phase=phase, target=before, candidate=after,
-                                          outcome=_attribution(before, after, archived_timeout=archived_timeout)))
+            first, second = (after, before) if verify_repair else (before, after)
+            outcome = _attribution(first, second, archived_timeout=archived_timeout)
+            if verify_repair:
+                ran_test = "::" not in row or _case_observation(after_run, row, "call")["status"] == "passed"
+                if outcome in {"introduced", "introduced_timeout"} and ran_test:
+                    outcome = "repaired"
+                elif outcome != "not_reproduced":
+                    outcome = "unverified"
+            compared.setdefault(key, {"reported": row, "phase": phase, "outcome": outcome,
+                                      roles[0]: before, roles[1]: after})
     return list(compared.values())
 
 
@@ -371,18 +385,22 @@ def _isolate_modules(node: str, files: list[str], rows: list[tuple[str, str]], o
             return {**result, "trials": list(tried.values())}
 
 
-def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "") -> dict[str, Any]:
+def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "",
+                     repair_commit: str = "") -> dict[str, Any]:
     """Compare observations in two private checkouts of the recorded snapshots."""
     repo = repo.resolve()
+    verify = bool(repair_commit)
     try:
+        if verify and (not _OBJECT_ID.fullmatch(repair_commit) or isolate_node):
+            raise ValueError("repair verification requires a full Git commit ID and the original test selection")
         record = json.loads(receipt.read_text(encoding="utf-8-sig"))
         context = candidate_tree = None
         if "milestone_gate" in record:
             target_id, candidate_tree, context, checks = _unbound_context(record)
             candidate_id = target_id
         else:
-            if isolate_node:
-                raise ValueError("module isolation requires a rejected Unbound pytest receipt")
+            if isolate_node or repair_commit:
+                raise ValueError("module isolation and repair verification require a rejected Unbound pytest receipt")
             promotion = record["promotion_result"]
             checks = promotion["health_checks"]
             target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
@@ -404,14 +422,19 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate
             file = node.partition("::")[0]
             if phase in {"setup", "call", "teardown", "collection"} and file in (context or ()):
                 original.setdefault((phase, file if phase == "collection" else node), report)
-        rows, candidate = list(original) or _failed_tests(checks), None
+        rows = list(original) or _failed_tests(checks)
         observe = partial(_observe, repo, candidate_id, timeout=timeout, candidate_tree=candidate_tree,
-                          watch_timeout=archived_timeout)
+                          watch_timeout=archived_timeout, identify_tests=verify)
         if isolate_node:
             isolation = _isolate_modules(isolate_node, context, rows, partial(observe, deadline=time.monotonic() + timeout))
             return {**identity, "candidate": {"tree": candidate_tree}, "cases": [], "module_isolation": isolation,
                     "ok": isolation["status"] in {"cross_module", "module_local"}}
-        if not rows and context is not None:
+        candidate = None
+        if not rows:
+            if verify:
+                raise ValueError("repair verification requires a recorded pytest failure or stalled phase")
+            if context is None:
+                raise ValueError("no named pytest failures or supported Ruff check in the recorded summary")
             # A quiet or truncated receipt may never have named the original failures.
             # Run the candidate shard once and use its structured phase reports as selectors.
             candidate = observe([], context=context)
@@ -420,17 +443,27 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate
             if not rows:
                 return {"ok": False, **identity, "cases": [], "candidate": candidate,
                         "error": candidate.get("error") or "no named pytest failures reproduced in the recorded shard"}
-        elif not rows:
-            raise ValueError("no named pytest failures or supported Ruff check in the recorded summary")
         selections = list(dict.fromkeys(row for _, row in rows))
-        target = _observe(repo, target_id, selections, timeout, context=context, watch_timeout=archived_timeout)
+        if verify:
+            candidate = observe(selections, context=context)
+        target = _observe(repo, repair_commit or target_id, selections, timeout, context=context,
+                          watch_timeout=archived_timeout and not verify, identify_tests=verify)
         candidate = candidate or observe(selections, context=context)
-        cases = _compare_cases(rows, target, candidate, archived_timeout=archived_timeout)
+        before, after = (candidate, target) if verify else (target, candidate)
+        cases = _compare_cases(rows, before, after, archived_timeout=archived_timeout, verify_repair=verify)
         for case in cases:
             occurrence = original.get((case["phase"], case["reported"]))
             if occurrence is not None:
                 case["original"] = occurrence
-        del target["cases"], candidate["cases"]
+        del before["cases"], after["cases"]
+        if verify:
+            same_tests = bool(before.get("test_files")) and before["test_files"] == after.get("test_files")
+            if not same_tests:
+                for case in cases:
+                    case["outcome"] = "unverified"
+            ok = after.get("exit_code") == 0 and all(case["outcome"] == "repaired" for case in cases)
+            return {"ok": ok, **identity, "rejected": before, "repair": after,
+                    "same_test_files": same_tests, "cases": cases}
         return {"ok": all(case["outcome"] != "inconclusive" for case in cases), **identity,
                 "target": target, "candidate": candidate, "cases": cases}
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:

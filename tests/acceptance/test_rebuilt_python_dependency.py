@@ -1,7 +1,6 @@
+# replay-input: tests/acceptance/test_promotion_locked_dependencies.py
 """Import two builds of the same wheel and retry a damaged distribution offline."""
 
-import base64
-import hashlib
 import json
 import os
 import subprocess
@@ -9,29 +8,17 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from zipfile import ZipFile
+from runpy import run_path
 
 from blackhole_agent import capability_foraging as forage
 
 
 def wheel(path, price):
-    package = "invoice_rates"
-    metadata = f"{package}-1.0.dist-info"
-    files = {
-        f"{package}/__init__.py": "from .rates import invoice\n",
-        f"{package}/rates.py": f"def invoice(units):\n    return units * {price}\n",
-        f"{metadata}/METADATA": "Metadata-Version: 2.1\nName: invoice-rates\nVersion: 1.0\n",
-        f"{metadata}/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-    }
-    with ZipFile(path, "w") as archive:
-        rows = []
-        for name, source in files.items():
-            data = source.encode()
-            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
-            rows.append(f"{name},sha256={digest},{len(data)}")
-            archive.writestr(name, data)
-        record = f"{metadata}/RECORD"
-        archive.writestr(record, "\n".join([*rows, record + ",,", ""]))
+    helper = Path(forage.__file__).resolve().parents[2] / "tests/acceptance/test_promotion_locked_dependencies.py"
+    run_path(str(helper))["write_wheel"](path, "invoice-rates", "1.0", {
+        "invoice_rates/__init__.py": "from .rates import invoice\n",
+        "invoice_rates/rates.py": f"def invoice(units):\n    return units * {price}\n",
+    })
 
 
 def stage(root, name):

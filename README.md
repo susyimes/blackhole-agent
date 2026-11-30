@@ -744,6 +744,12 @@ keep both snapshots reachable across Git garbage collection using local
 `refs/blackhole-agent/rejected/` refs. The receipt lists the retained refs or records a retention
 error. Older receipts can be replayed while their Git objects are still available.
 
+Add `--verify-pytest-repair FULL_COMMIT_ID` to compare the rejected candidate with a proposed
+repair. Verification requires a recorded failing case or stalled phase, unchanged selected test
+files, a reproduced failure at the rejected candidate, and a passing shard at the proposed commit.
+The report shows the rejected and proposed observations. A skipped case or a failure that no
+longer reproduces leaves the repair unverified and exits nonzero.
+
 For a failed `ruff check .` or `uv run ruff check .`, replay runs Ruff with each
 revision's lint configuration. `lint.findings` reports new diagnostics as `introduced`, a
 matching diagnostic on an unchanged source span as `inherited` even if line numbers shifted,

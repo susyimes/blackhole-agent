@@ -1,16 +1,16 @@
+# replay-input: tests/acceptance/test_promotion_locked_dependencies.py
 """Replay an invoice check with a second project's Python, uv target and import path active."""
 
-import base64
-import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from runpy import run_path
 from unittest.mock import patch
-from zipfile import ZipFile
 
+from blackhole_agent import validation_env
 from blackhole_agent.unbound import replay_validation_command, reproduce_validation
 from blackhole_agent.validation_env import venv_python
 
@@ -25,25 +25,14 @@ def prices(rate):
 
 def project(root, version, rate):
     root.mkdir()
-    wheel = root / f"invoice_tool-{version}-py3-none-any.whl"
+    helper = Path(validation_env.__file__).resolve().parents[2] / "tests/acceptance/test_promotion_locked_dependencies.py"
     info = f"invoice_tool-{version}.dist-info"
-    files = {
+    wheel = run_path(str(helper))["write_wheel"](root / f"invoice_tool-{version}-py3-none-any.whl", "invoice-tool", version, {
         "price_book.py": prices(rate),
         # This offline wheel also supplies the three imports checked by environment repair.
         "pytest.py": "", "ruff.py": "", "yaml.py": "",
-        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: invoice-tool\nVersion: {version}\n",
-        f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         f"{info}/entry_points.txt": "[console_scripts]\nquote-order = price_book:main\n",
-    }
-    with ZipFile(wheel, "w") as archive:
-        rows = []
-        for name, value in files.items():
-            data = value.encode()
-            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
-            rows.append(f"{name},sha256={digest},{len(data)}")
-            archive.writestr(name, data)
-        record = f"{info}/RECORD"
-        archive.writestr(record, "\n".join([*rows, record + ",,", ""]))
+    })
     (root / "pyproject.toml").write_text(
         '[project]\nname = "checkout"\nversion = "1"\nrequires-python = ">=3.10"\n'
         f'[project.optional-dependencies]\ndev = ["invoice-tool @ {wheel.as_uri()}"]\n',

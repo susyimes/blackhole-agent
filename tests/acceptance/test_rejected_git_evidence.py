@@ -77,49 +77,42 @@ def invoice():
     fixture.git("reflog", "expire", "--expire=now", "--all")
     fixture.git("gc", "--prune=now")
     before = fixture.dirty(source)
-    def diagnose(**env):
-        replay = fixture.run(sys.executable, "-m", "blackhole_agent.suite_shards", "--replay-promotion",
-                             str(fixture.receipt), "--shard-timeout", "5" if stalled else "15", **env)
-        return replay.returncode, json.loads(replay.stdout)
-
-    exit_code, report = diagnose()
+    exit_code, report = fixture.diagnose(timeout=5 if stalled else 15)
     old, new = (report.get(name, {}) for name in ("target", "candidate"))
     cases = [(row["phase"], row["outcome"], row["candidate"].get("nodeid")) for row in report["cases"]]
     observed = dict(original_exit=original["reproduced_exit_code"], replay_exit=exit_code,
                     baseline_exit=old.get("exit_code"), candidate_exit=new.get("exit_code"), cases=cases,
-                    checkout_preserved=fixture.state() == before, replay_error=new.get("error") or report.get("error"),
+                    replay_error=new.get("error") or report.get("error"),
                     retention_error=acceptance.get("retention_error"))
     node = "tests/test_invoice.py::test_invoice"
-    checkout_preserved = observed["checkout_preserved"]
-    snapshots_match = (old.get("commit"), new.get("tree")) == (baseline, candidate)
+    passed = (not gate.accepted and acceptance["ok"] and exit_code == observed["baseline_exit"] == 0
+              and (old.get("commit"), new.get("tree")) == (baseline, candidate))
     if stalled:
         expected = {"nodeid": node, "phase": "setup"}
         case = next(iter(report["cases"]), {})
         observed.update(timed_out=original["timed_out"], initial_timeout=original.get("pytest_timeout"),
                         replay_timeout=new.get("active"), baseline_status=case.get("target", {}).get("status"),
                         retained_snapshots=len(acceptance.get("retained_refs", {})))
-        skip_code, skipped = diagnose(BH_TEST_SKIP_BASELINE="1") if observed["retained_snapshots"] else (None, {})
+        skip_code, skipped = (fixture.diagnose(timeout=5, BH_TEST_SKIP_BASELINE="1")
+                              if observed["retained_snapshots"] else (None, {}))
         skipped_case = next(iter(skipped.get("cases", [])), {})
         observed["skipped_baseline"] = [skip_code, skipped_case.get("target", {}).get("status"),
                                        skipped_case.get("outcome"), skipped_case.get("candidate", {}).get("status")]
-        passed = (not gate.accepted and acceptance["ok"] and observed["timed_out"]
-                  and observed["initial_timeout"] == observed["replay_timeout"] == expected
-                  and cases == [("setup", "introduced_timeout", node)] and observed["baseline_status"] == "passed"
-                  and exit_code == observed["baseline_exit"] == 0 and observed["retained_snapshots"] == 2
-                  and snapshots_match
-                  and observed["skipped_baseline"] == [1, "skipped", "inconclusive", "timed_out"]
-                  and checkout_preserved and fixture.state() == before)
-        return {"passed": passed, "observed": observed}
-    phase, outcome, candidate_exit = ("setup", "not_reproduced", 0) if transient else ("call", "introduced", 1)
-    passed = (not gate.accepted and acceptance["ok"] and original["reproduced_exit_code"] == 1
-              and exit_code == 0 and (old.get("exit_code"), new.get("exit_code")) == (0, candidate_exit)
-              and cases == [(phase, outcome, node)] and checkout_preserved and snapshots_match)
+        passed &= (observed["timed_out"] and observed["initial_timeout"] == observed["replay_timeout"] == expected
+                   and cases == [("setup", "introduced_timeout", node)] and observed["baseline_status"] == "passed"
+                   and observed["retained_snapshots"] == 2
+                   and observed["skipped_baseline"] == [1, "skipped", "inconclusive", "timed_out"])
+    else:
+        phase, outcome, candidate_exit = ("setup", "not_reproduced", 0) if transient else ("call", "introduced", 1)
+        passed &= original["reproduced_exit_code"] == 1 and new.get("exit_code") == candidate_exit
+        passed &= cases == [(phase, outcome, node)]
     if transient:
         expected = {"nodeid": node, "phase": "setup", "message": "RuntimeError: invoice store temporarily busy"}
         observed.update(initial_failure=next(iter(report["cases"]), {}).get("original"),
                         summary_absent="short test summary info" not in original["stdout_tail"])
         passed = passed and observed["initial_failure"] == expected and observed["summary_absent"]
-    return {"passed": passed, "observed": observed}
+    observed["checkout_preserved"] = fixture.state() == before
+    return {"passed": passed and observed["checkout_preserved"], "observed": observed}
 
 
 def test_rejected_pytest_evidence(tmp_path):
