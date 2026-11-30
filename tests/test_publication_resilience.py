@@ -10,12 +10,20 @@ from blackhole_agent.kernel_leftover import leftover_marker_ids
 from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 from blackhole_agent.mcp_http_event_stream import MCP_HTTP_EVENT_GOAL, MCP_HTTP_EVENT_ID
 from blackhole_agent.publication_resilience import (
+    POST_BUFFER_RETRY_BYTES,
+    PROTECTED_PATH_REFUSAL_MARKER,
     PUBLICATION_FAILED,
     PUBLICATION_RESILIENCE_DONE_WHEN,
     PUBLICATION_RESILIENCE_GOAL,
     PUBLICATION_RESILIENCE_ID,
+    apply_publication_failure,
     builtin_publication_resilience_proof,
+    is_http_transport_abort,
+    is_post_buffer_overflow,
+    is_schannel_handshake_failure,
+    is_terminal_publication_error,
 )
+from blackhole_agent.protected_paths import evaluate_protected_paths_gate
 from blackhole_agent.registry_publication import merge_registry
 from blackhole_agent.unbound import publish_lineage
 from tests.test_unbound import init_repository
@@ -103,147 +111,45 @@ def test_reviews_each_receiving_branch_before_any_push(tmp_path):
     assert all(git("rev-parse", "refs/heads/main", cwd=repo) == target for repo in (primary, secondary))
 
 
-def test_post_buffer_overflow_retries_once(tmp_path: Path) -> None:
-    from blackhole_agent.publication_resilience import (
-        POST_BUFFER_RETRY_BYTES,
-        is_post_buffer_overflow,
-    )
-
-    harvested = (
-        "error: unable to rewind rpc post data - try increasing http.postBuffer\n"
-        "error: RPC failed; curl 65 schannel: server closed abruptly (missing close_notify)\n"
-    )
-    handshake = (
-        "fatal: unable to access 'https://github.com/susyimes/blackhole-agent.git/': "
-        "schannel: failed to receive handshake, SSL/TLS connection failed\n"
-    )
-    assert is_post_buffer_overflow(harvested)
-    assert not is_post_buffer_overflow(handshake)
-
-    pushes = exercise_transport_retry(tmp_path, harvested)
-    assert f"http.postBuffer={POST_BUFFER_RETRY_BYTES}" in pushes[1]
-    assert "http.postBuffer=" not in " ".join(pushes[0])
+HANDSHAKE = "schannel: failed to receive handshake, SSL/TLS connection failed"
+CLOSE_NOTIFY = "schannel: server closed abruptly (missing close_notify)"
+REWIND = "error: unable to rewind rpc post data - try increasing http.postBuffer\n"
+EMPTY_REPLY = "Empty reply from server"
+DNS = "Could not resolve host: github.com"
+CONNECT = "Failed to connect to github.com port 443 after 21097 ms: Could not connect to server"
 
 
-def test_schannel_handshake_retries_the_same_push_once(tmp_path: Path) -> None:
-    from blackhole_agent.publication_resilience import (
-        is_post_buffer_overflow,
-        is_schannel_handshake_failure,
-    )
-
-    handshake = (
-        "fatal: unable to access 'https://github.com/susyimes/blackhole-agent.git/': "
-        "schannel: failed to receive handshake, SSL/TLS connection failed\n"
-    )
-    close_notify = (
-        "fatal: unable to access 'https://github.com/susyimes/blackhole-agent.git/': "
-        "schannel: server closed abruptly (missing close_notify)\n"
-    )
-    post_buffer = (
-        "error: unable to rewind rpc post data - try increasing http.postBuffer\n"
-        "error: RPC failed; curl 65 schannel: server closed abruptly (missing close_notify)\n"
-    )
-    assert is_schannel_handshake_failure(handshake)
-    assert is_schannel_handshake_failure(close_notify)
-    assert not is_schannel_handshake_failure(post_buffer)
-    assert not is_schannel_handshake_failure("protected path publication blocked")
-    assert is_post_buffer_overflow(post_buffer)
-
-    pushes = exercise_transport_retry(tmp_path, handshake)
-    assert pushes[0] == pushes[1]
-    assert "http.postBuffer=" not in " ".join(pushes[0])
+@pytest.mark.parametrize(("error", "classifier"), [
+    (HANDSHAKE, is_schannel_handshake_failure), (CLOSE_NOTIFY, is_schannel_handshake_failure),
+    (REWIND + CLOSE_NOTIFY, is_post_buffer_overflow), (REWIND + "Recv failure", is_post_buffer_overflow),
+    (EMPTY_REPLY, is_http_transport_abort), (DNS, is_http_transport_abort), (CONNECT, is_http_transport_abort),
+    (PROTECTED_PATH_REFUSAL_MARKER, is_terminal_publication_error),
+])
+def test_publication_errors_have_one_retry_class(error, classifier):
+    rules = (is_schannel_handshake_failure, is_post_buffer_overflow, is_http_transport_abort,
+             is_terminal_publication_error)
+    assert [rule for rule in rules if rule(error)] == [classifier]
 
 
-def test_http_transport_abort_retries_the_same_push_once(tmp_path: Path) -> None:
-    from blackhole_agent.publication_resilience import (
-        is_http_transport_abort,
-        is_post_buffer_overflow,
-        is_schannel_handshake_failure,
-    )
-
-    empty_reply = (
-        "fatal: unable to access 'https://github.com/susyimes/blackhole-agent.git/': "
-        "Empty reply from server\n"
-    )
-    connect = (
-        "fatal: unable to access 'https://github.com/susyimes/blackhole-agent.git/': "
-        "Failed to connect to github.com port 443 after 21097 ms: Could not connect to server\n"
-    )
-    dns = (
-        "fatal: unable to access 'https://github.com/susyimes/blackhole-agent.git/': "
-        "Could not resolve host: github.com\n"
-    )
-    handshake = (
-        "fatal: unable to access 'https://github.com/susyimes/blackhole-agent.git/': "
-        "schannel: failed to receive handshake, SSL/TLS connection failed\n"
-    )
-    post_buffer = (
-        "error: unable to rewind rpc post data - try increasing http.postBuffer\n"
-        "error: RPC failed; curl 65 Recv failure: Connection was reset\n"
-    )
-    assert is_http_transport_abort(empty_reply)
-    assert is_http_transport_abort(connect)
-    assert is_http_transport_abort(dns)
-    assert not is_http_transport_abort(handshake)
-    assert not is_http_transport_abort(post_buffer)
-    assert not is_http_transport_abort("protected paths require operator acknowledgment")
-    assert not is_schannel_handshake_failure(empty_reply)
-    assert is_post_buffer_overflow(post_buffer)
-
-    pushes = exercise_transport_retry(tmp_path, empty_reply)
-    assert pushes[0] == pushes[1]
-    assert "http.postBuffer=" not in " ".join(pushes[0])
+@pytest.mark.parametrize("error", [REWIND + CLOSE_NOTIFY, HANDSHAKE, EMPTY_REPLY])
+def test_transport_retry_preserves_ref_expectation(tmp_path, error):
+    first, retry = exercise_transport_retry(tmp_path, error)
+    expected = ["git", "-c", f"http.postBuffer={POST_BUFFER_RETRY_BYTES}", *first[1:]] if error.startswith(REWIND) else first
+    assert retry == expected
+    assert not any("http.postBuffer=" in arg for arg in first)
 
 
-def test_protected_path_refusal_drops_pending_publish() -> None:
-    from blackhole_agent.protected_paths import evaluate_protected_paths_gate
-    from blackhole_agent.publication_resilience import (
-        PROTECTED_PATH_REFUSAL_MARKER,
-        apply_publication_failure,
-        is_terminal_publication_error,
-    )
-
-    harvested = (
-        "protected paths require operator acknowledgment: "
-        "src/blackhole_agent/experience_fuel.py"
-    )
-    dns = (
-        "fatal: unable to access 'https://github.com/susyimes/blackhole-agent.git/': "
-        "Could not resolve host: github.com"
-    )
-    connect = (
-        "fatal: unable to access 'https://github.com/susyimes/blackhole-agent.git/': "
-        "Failed to connect to github.com port 443 after 21097 ms: Could not connect to server"
-    )
-    assert PROTECTED_PATH_REFUSAL_MARKER in harvested
-    assert is_terminal_publication_error(harvested)
-    assert not is_terminal_publication_error(dns)
-    assert not is_terminal_publication_error(connect)
-
-    verdict = evaluate_protected_paths_gate(
-        ("src/blackhole_agent/experience_fuel.py",),
-        operator_acknowledged=False,
-    )
-    assert verdict.blocked is True
-    assert verdict.operator_acknowledged is False
-    pending = {
-        "pending_publish_ref": "e7b754131c475cdb13012f16f8b29f212125fd56",
-        "pending_publish_mission_id": "20260817T150703Z-4f1451c3",
-        "last_publish_error": "",
+def test_protected_path_refusal_drops_pending_publish():
+    verdict = evaluate_protected_paths_gate(("src/blackhole_agent/experience_fuel.py",), operator_acknowledged=False)
+    assert verdict.blocked and not verdict.operator_acknowledged
+    pending = {"pending_publish_ref": "e7b754131c475cdb13012f16f8b29f212125fd56",
+               "pending_publish_mission_id": "20260817T150703Z-4f1451c3"}
+    assert apply_publication_failure(pending.copy(), DNS) == {**pending, "last_publish_error": DNS}
+    error = f"{verdict.reason}: {verdict.touched[0]}"
+    assert error.startswith(PROTECTED_PATH_REFUSAL_MARKER)
+    assert apply_publication_failure(pending, error) == {
+        "pending_publish_ref": "", "pending_publish_mission_id": "", "last_publish_error": error,
     }
-    apply_publication_failure(pending, f"{verdict.reason}: {verdict.touched[0]}")
-    assert pending["pending_publish_ref"] == ""
-    assert pending["pending_publish_mission_id"] == ""
-    assert pending["last_publish_error"].startswith(PROTECTED_PATH_REFUSAL_MARKER)
-
-    transient = {
-        "pending_publish_ref": "e7b754131c475cdb13012f16f8b29f212125fd56",
-        "pending_publish_mission_id": "20260817T150703Z-4f1451c3",
-        "last_publish_error": "",
-    }
-    apply_publication_failure(transient, dns)
-    assert transient["pending_publish_ref"] == "e7b754131c475cdb13012f16f8b29f212125fd56"
-    assert transient["pending_publish_mission_id"] == "20260817T150703Z-4f1451c3"
 
 
 def test_goal_binds_publication_resilience_plane() -> None:

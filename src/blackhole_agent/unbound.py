@@ -2523,6 +2523,9 @@ def continuous_loop_lock(lock_path: Path) -> Iterator[None]:
 
 
 def save_continuous_loop_state(path: Path, state: dict[str, Any]) -> None:
+    if "publication_backlog" in state:
+        ref, mission_id = next(iter(state["publication_backlog"]), ("", ""))
+        state.update(pending_publish_ref=ref, pending_publish_mission_id=mission_id)
     state["updated_at"] = utc_now_iso()
     atomic_write_json(path, state)
 
@@ -2862,7 +2865,9 @@ def run_continuous_loop(
     command_runner: Callable[..., Any] = subprocess.run,
 ) -> int:
     """Continuously create autonomous missions, compounding their proven commits."""
-    from blackhole_agent.publication_resilience import PublicationReview, apply_publication_failure
+    from blackhole_agent.publication_resilience import (
+        PublicationReview, is_http_transport_abort, is_schannel_handshake_failure, is_terminal_publication_error,
+    )
 
     repo_path = repo_path.resolve()
     if kernel not in KERNEL_CHOICES:
@@ -2890,6 +2895,7 @@ def run_continuous_loop(
     stop_path = continuous_loop_stop_path(repo_path, output_dir)
     loop_id = restore.loop_id if restore else new_mission_id()
     created_at = utc_now_iso()
+    backlog: list[tuple[str, str]] = []
     loop_state: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "loop_id": loop_id,
@@ -2919,8 +2925,8 @@ def run_continuous_loop(
         "publish_branch": target_branch,
         "publish_attempt_count": 0,
         "publish_count": 0,
-        "pending_publish_ref": "",
-        "pending_publish_mission_id": "",
+        "publication_backlog": backlog,
+        "last_queued_mission_id": "",
         "last_published_ref": "",
         "last_published_at": "",
         "last_publish_error": "",
@@ -2937,6 +2943,13 @@ def run_continuous_loop(
         append_jsonl(events_path, {"event": f"continuous_loop.{event}", "at": at or utc_now_iso(),
                                    "loop_id": loop_id, **payload})
 
+    def queue_publication(mission: UnboundMission) -> None:
+        entry = (mission.last_milestone_head, mission.mission_id)
+        if (mission.mission_id != loop_state["last_queued_mission_id"] and entry not in backlog
+                and mission.milestone_count and git_commit_exists(repo_path, entry[0], command_runner=command_runner)):
+            backlog.append(entry)
+            loop_state["last_queued_mission_id"] = mission.mission_id
+
     with continuous_loop_lock(lock_path):
         restore_wake = None
         checkpoint = None
@@ -2945,7 +2958,6 @@ def run_continuous_loop(
         else:
             checkpoint, restore_wake = read_restore_checkpoint(state_path, stop_path, restore.predecessor)
         current_state_path: Path | None = None
-        publication_mission: Path | None = None
         lineage_ref = target_branch
         creation_id = ""
         if resume_latest:
@@ -2956,12 +2968,35 @@ def run_continuous_loop(
                 checkpoint=checkpoint,
                 command_runner=command_runner,
             )
-            if current_state_path is None and mission_creator is create_mission:
+            previous = {}
+            if publish_remote or (current_state_path is None and mission_creator is create_mission):
                 try:
                     previous = json.loads(state_path.read_bytes())
-                    creation_id = str(previous.get("creation_id") or "")
-                except (OSError, ValueError, AttributeError):
+                except FileNotFoundError:
                     pass
+                except (OSError, ValueError):
+                    if publish_remote:
+                        raise
+            if current_state_path is None and mission_creator is create_mission:
+                creation_id = str(previous.get("creation_id") or "")
+            if publish_remote and (previous.get("publish_remote"), previous.get("publish_branch")) == (
+                publish_remote, target_branch,
+            ):
+                legacy_ref = previous.get("pending_publish_ref")
+                legacy_id = previous.get("pending_publish_mission_id")
+                for ref, mission_id in previous.get(
+                    "publication_backlog", [(legacy_ref, legacy_id)] if legacy_ref and legacy_id else [],
+                ):
+                    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ref) or not re.fullmatch(r"[\w-]+", mission_id):
+                        raise ValueError("Invalid saved publication backlog")
+                    backlog.append((ref, mission_id))
+                loop_state.update(last_queued_mission_id=previous.get("last_queued_mission_id", legacy_id or ""),
+                                  last_published_ref=previous.get("last_published_ref", ""),
+                                  last_published_at=previous.get("last_published_at", ""))
+                published = loop_state["last_published_ref"]
+                if published and remote_head_is_fast_forward(repo_path, lineage_ref, published,
+                                                            command_runner=command_runner):
+                    lineage_ref = published
         reconcile_kwargs = dict(output_dir=output_dir, worktree_parent=worktree_parent, command_runner=command_runner)
         if creation_reconciler is None:
             from blackhole_agent.loop_creation_reconcile import reconcile_interrupted_creations
@@ -2975,13 +3010,9 @@ def run_continuous_loop(
             current = load_mission(current_state_path)
             loop_state["current_mission_id"] = current.mission_id
             loop_state["current_state_path"] = str(current_state_path)
-        elif (
-            publish_remote and resume_latest and (latest := load_latest_mission_if_present(repo_path, output_dir))
-            and latest[1].status == "complete"
-        ):
-            publication_mission = latest[0]
-            loop_state["pending_publish_ref"] = lineage_ref
-            loop_state["pending_publish_mission_id"] = latest[1].mission_id
+        elif publish_remote and resume_latest and (latest := load_latest_mission_if_present(repo_path, output_dir)):
+            if latest[1].status == "complete":
+                queue_publication(latest[1])
         if restore is not None and time.monotonic() >= restore.deadline:
             raise TimeoutError("Startup recovery expired before the loop was ready")
         loop_state["status"] = "running"
@@ -2995,14 +3026,14 @@ def run_continuous_loop(
 
         def attempt_publication() -> bool:
             nonlocal lineage_ref
-            commit_sha = str(loop_state["pending_publish_ref"])
-            mission_id = str(loop_state["pending_publish_mission_id"])
+            commit_sha, mission_id = backlog[0]
             loop_state["status"] = "publishing"
             loop_state["publish_attempt_count"] = int(loop_state["publish_attempt_count"]) + 1
             save_continuous_loop_state(state_path, loop_state)
             options = {}
-            if publication_mission is not None and lineage_publisher is publish_lineage:
-                options["review_path"] = PublicationReview.path_for(publication_mission, publish_remote, target_branch)
+            if lineage_publisher is publish_lineage:
+                mission_state = mission_root(repo_path, output_dir) / "missions" / mission_id / "state.json"
+                options["review_path"] = PublicationReview.path_for(mission_state, publish_remote, target_branch)
             try:
                 result = lineage_publisher(
                     repo_path,
@@ -3025,15 +3056,16 @@ def run_continuous_loop(
                     command=(),
                 )
             record_loop_event("publication", mission_id=mission_id, **result.to_dict())
+            finished = result.ok or is_terminal_publication_error(result.error)
+            if finished:
+                backlog.pop(0)
+            loop_state["last_publish_error"] = result.error
             if result.ok:
-                loop_state["publish_count"] = int(loop_state["publish_count"]) + 1
-                loop_state["pending_publish_ref"] = ""
-                loop_state["pending_publish_mission_id"] = ""
-                loop_state["last_published_ref"] = result.remote_after
-                loop_state["last_published_at"] = utc_now_iso()
-                loop_state["last_publish_error"] = ""
-                published = str(result.remote_after or "").strip()
-                if published:
+                published = result.remote_after
+                loop_state.update(publish_count=int(loop_state["publish_count"]) + 1,
+                                  last_published_ref=published, last_published_at=utc_now_iso())
+                if published and remote_head_is_fast_forward(repo_path, lineage_ref, published,
+                                                            command_runner=command_runner):
                     lineage_ref = published
                     loop_state["lineage_ref"] = published
                 try:
@@ -3053,13 +3085,15 @@ def run_continuous_loop(
                 loop_state["controller_adopted"] = bool(adoption.get("adopted"))
                 loop_state["controller_adoption_reason"] = str(adoption.get("reason") or "")
                 run_worktree_gc("publication")
-            else:
-                if options:
-                    loop_state["pending_publish_ref"] = result.commit_sha or commit_sha
-                apply_publication_failure(loop_state, result.error)
             loop_state["status"] = "running"
             save_continuous_loop_state(state_path, loop_state)
-            return result.ok
+            return finished
+
+        def drain_publications() -> bool:
+            while backlog and not stop_path.exists():
+                if not attempt_publication():
+                    return False
+            return True
 
         def run_worktree_gc(trigger: str) -> None:
             """Reclaim published mission worktrees; failures never break the loop."""
@@ -3069,8 +3103,9 @@ def run_continuous_loop(
             ancestor_refs = [target_branch]
             if publish_remote:
                 ancestor_refs.append(f"{publish_remote}/{target_branch}")
-            if lineage_ref and lineage_ref not in ancestor_refs:
-                ancestor_refs.append(lineage_ref)
+            reclaimable = loop_state["last_published_ref"] if publish_remote else lineage_ref
+            if reclaimable and reclaimable not in ancestor_refs:
+                ancestor_refs.append(reclaimable)
             try:
                 gc_report = worktree_reclaimer(
                     repo_path,
@@ -3120,23 +3155,23 @@ def run_continuous_loop(
                 save_continuous_loop_state(state_path, loop_state)
             return False
 
-        if loop_state["pending_publish_ref"] and not attempt_publication():
-            should_wait = True
-        else:
-            should_wait = wait_first or restore_wake is not None
+        should_wait = not drain_publications() or wait_first or restore_wake is not None
         try:
             while True:
                 if stop_path.exists():
                     loop_state["stop_reason"] = "stop_requested"
                     break
-                if loop_state["pending_publish_ref"]:
+                if backlog:
                     if should_wait and pause_before_retry(
-                        "sleeping_publish_retry", "publish_retry_sleeping", commit_sha=loop_state["pending_publish_ref"],
+                        "sleeping_publish_retry", "publish_retry_sleeping", commit_sha=backlog[0][0],
                     ):
                         break
-                    if not attempt_publication():
-                        should_wait = True
-                        continue
+                    if not drain_publications():
+                        error = loop_state["last_publish_error"]
+                        if not (is_http_transport_abort(error) or is_schannel_handshake_failure(error)
+                                or error.startswith(("git ls-remote timed out", "git push timed out"))):
+                            should_wait = True
+                            continue
                     should_wait = False
                 if current_state_path is None and max_missions:
                     if int(loop_state["mission_count"]) >= max_missions:
@@ -3208,6 +3243,7 @@ def run_continuous_loop(
                         base_ref=lineage_ref,
                     )
 
+                had_backlog = bool(backlog)
                 exit_code: int | None = None
                 run_error = ""
                 loop_state["status"] = "running_mission"
@@ -3242,9 +3278,7 @@ def run_continuous_loop(
                     loop_state["last_mission_id"] = current.mission_id
                     loop_state["last_mission_status"] = current.status
                     if current.status == "complete" and publish_remote:
-                        publication_mission = current_state_path
-                        loop_state["pending_publish_ref"] = lineage_ref
-                        loop_state["pending_publish_mission_id"] = current.mission_id
+                        queue_publication(current)
                     elif current.status == "complete":
                         # Local-only loops never reach the publication hook, so
                         # reclaim published-by-lineage worktrees here instead.
@@ -3267,8 +3301,8 @@ def run_continuous_loop(
                     mission_status=loop_state["last_mission_status"], exit_code=exit_code,
                     error=run_error, lineage_ref=lineage_ref,
                 )
-                if loop_state["pending_publish_ref"] and not attempt_publication():
-                    should_wait = True
+                if not had_backlog:
+                    drain_publications()
         except KeyboardInterrupt:
             loop_state["stop_reason"] = "keyboard_interrupt"
         finally:

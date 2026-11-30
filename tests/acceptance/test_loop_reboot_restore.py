@@ -71,7 +71,7 @@ def main() -> dict:
         while unbound.pid_is_running(pid):
             pid += 2
         config = dict(kernel="cursor", model="grok-4.7-xhigh", profile="night shift", target_branch="dispatch",
-                      branch_prefix="fleet", interval_seconds=900, timeout_seconds=1800)
+                      branch_prefix="fleet", interval_seconds=900, timeout_seconds=1800, publish_remote="deployment")
         mission = unbound.UnboundMission(1, "unfinished", stamp, stamp, str(repo), str(workspace),
                                         "fleet/recover", config["target_branch"], last_milestone_head=head,
                                         kernel=config["kernel"], model=config["model"], profile=config["profile"],

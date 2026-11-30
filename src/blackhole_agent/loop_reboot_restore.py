@@ -103,6 +103,7 @@ def default_start_restored_controller(
     saved = payload or {}
     options = {key: saved[key] for key in (
         "kernel", "model", "profile", "target_branch", "branch_prefix", "interval_seconds", "timeout_seconds",
+        "publish_remote",
     ) if key in saved}
     predecessor = str(saved.get("loop_id") or "")
     replacement = unbound.new_mission_id()

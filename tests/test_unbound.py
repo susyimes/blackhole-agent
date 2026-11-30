@@ -816,7 +816,7 @@ def test_continuous_loop_retries_failed_mission_creation(tmp_path):
     assert failure["base_ref"] == "main"
 
 
-def test_publish_lineage_pushes_and_verifies_exact_remote_head(tmp_path):
+def test_publish_lineage_verifies_remote_head_and_requires_protected_path_ack(tmp_path):
     repo = tmp_path / "repo"
     remote = tmp_path / "remote.git"
     repo.mkdir()
@@ -827,19 +827,8 @@ def test_publish_lineage_pushes_and_verifies_exact_remote_head(tmp_path):
     result = publish_lineage(repo, commit_sha, str(remote), "main")
     remote_head = git(remote, "rev-parse", "refs/heads/main")
 
-    assert result.ok is True
-    assert result.remote_before == ""
-    assert result.remote_after == commit_sha
-    assert remote_head == commit_sha
-
-
-def test_publish_lineage_blocks_protected_path_diff_without_operator_ack(tmp_path):
-    repo = tmp_path / "repo"
-    remote = tmp_path / "remote.git"
-    repo.mkdir()
-    init_repository(repo)
-    git(tmp_path, "init", "--bare", str(remote))
-    git(repo, "push", str(remote), "main")
+    assert result.ok and result.remote_before == ""
+    assert result.remote_after == remote_head == commit_sha
     package = repo / "src" / "blackhole_agent"
     package.mkdir(parents=True)
     (package / "persona.py").write_text("JUDGE = True\n", encoding="utf-8")

@@ -496,31 +496,15 @@ def builtin_publication_resilience_proof() -> dict[str, Any]:
         "simulated remote failure"
     )
 
-    pending = {
-        "pending_publish_ref": "abc",
-        "pending_publish_mission_id": "m1",
-        "last_publish_error": "",
+    pending = {"pending_publish_ref": "abc", "pending_publish_mission_id": "m1"}
+    mismatch = f"{REMOTE_HEAD_MISMATCH_PREFIX}: abc is not a fast-forward ancestor of def"
+    checks["terminal_mismatch_drops_pending"] = apply_publication_failure(pending.copy(), mismatch) == {
+        "pending_publish_ref": "", "pending_publish_mission_id": "", "last_publish_error": mismatch,
     }
-    apply_publication_failure(
-        pending,
-        f"{REMOTE_HEAD_MISMATCH_PREFIX}: abc is not a fast-forward ancestor of def",
-    )
-    checks["terminal_mismatch_drops_pending"] = (
-        pending["pending_publish_ref"] == ""
-        and pending["pending_publish_mission_id"] == ""
-        and is_remote_head_mismatch(str(pending["last_publish_error"]))
-    )
-    transient = {
-        "pending_publish_ref": "abc",
-        "pending_publish_mission_id": "m1",
-        "last_publish_error": "",
+    transient = "simulated remote failure"
+    checks["transient_error_keeps_pending"] = apply_publication_failure(pending.copy(), transient) == {
+        **pending, "last_publish_error": transient,
     }
-    apply_publication_failure(transient, "simulated remote failure")
-    checks["transient_error_keeps_pending"] = (
-        transient["pending_publish_ref"] == "abc"
-        and transient["pending_publish_mission_id"] == "m1"
-        and transient["last_publish_error"] == "simulated remote failure"
-    )
 
     with tempfile.TemporaryDirectory(prefix="publication-peers-") as tmp:
         root = Path(tmp)
@@ -600,21 +584,9 @@ def builtin_publication_resilience_proof() -> dict[str, Any]:
         root = Path(tmp)
         loop_dir = root / ".blackhole-agent" / "unbound"
         loop_dir.mkdir(parents=True)
-        (loop_dir / "continuous-loop.json").write_text(
-            json.dumps(
-                {
-                    "last_publish_error": (
-                        f"{REMOTE_HEAD_MISMATCH_PREFIX}: abc is not a "
-                        "fast-forward ancestor of def"
-                    )
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        event = harvest_publication_event(
-            json.loads((loop_dir / "continuous-loop.json").read_text(encoding="utf-8"))
-        )
+        loop_state = {"last_publish_error": mismatch}
+        (loop_dir / "continuous-loop.json").write_text(json.dumps(loop_state) + "\n", encoding="utf-8")
+        event = harvest_publication_event(loop_state)
         fuel = harvest_experience(root, limit=5)
         checks["harvests_sticky_publish_error"] = (
             event is not None
