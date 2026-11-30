@@ -85,7 +85,7 @@ class McpProtocolError(RuntimeError):
 
 
 class McpRequestCancelled(McpProtocolError, ProcessCancelled):
-    """A peer's cancellation reply preserves its diagnostic and stops the caller's work."""
+    """The caller or peer cancelled an in-flight request."""
 
 
 def extract_next_cursor(payload: Mapping[str, Any] | None) -> str:
@@ -296,9 +296,8 @@ def is_mcp_transport_failure(exc: BaseException) -> bool:
 
 
 def is_mcp_cancelled(exc: BaseException) -> bool:
-    """True when the server acknowledged notifications/cancelled with -32800."""
-
-    return f"json-rpc error {JSONRPC_REQUEST_CANCELLED}" in str(exc).lower()
+    """Recognize local cancellation and the peer's -32800 reply."""
+    return isinstance(exc, McpRequestCancelled) or f"json-rpc error {JSONRPC_REQUEST_CANCELLED}" in str(exc).lower()
 
 
 def is_jsonrpc_server_request(message: Mapping[str, Any]) -> bool:

@@ -37,6 +37,7 @@ from blackhole_agent.mcp_client import (
     DEFAULT_ELICITATION_CONTENT,
     DEFAULT_PROTOCOL_VERSION,
     McpProtocolError,
+    McpRequestCancelled,
     McpStdioSession,
     _McpRequestMethods,
     _extract_text,
@@ -183,15 +184,39 @@ class _ResponseDeadline:
 
     def __init__(self, timeout: float, limit: float = float("inf")) -> None:
         self.ends_at = min(time.monotonic() + timeout, limit)
+        self.cancelled = False
+        self._finished = False
         self._lock = threading.Lock()
         self._sockets: set[socket.socket] = set()
-        self._timer = threading.Timer(self.remaining(), self._expire)
-        self._timer.daemon = True
-        self._timer.start()
+        self._timer = self._start_timer(self.remaining(), self._expire)
+
+    @staticmethod
+    def _start_timer(delay: float, callback: Callable[[], None]) -> threading.Timer:
+        timer = threading.Timer(delay, callback)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def schedule_cancellation(self, delay: float, notify: Callable[[], None]) -> None:
+        with self._lock:
+            delay = max(0, delay)
+            if delay < self.ends_at - time.monotonic():
+                self._timer.cancel()
+                self._timer = self._start_timer(delay, partial(self._cancel_remote, notify))
+
+    def _cancel_remote(self, notify: Callable[[], None]) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self.cancelled = True
+        try:
+            notify()
+        finally:
+            self._expire()
 
     def remaining(self) -> float:
         remaining = self.ends_at - time.monotonic()
-        if remaining <= 0:
+        if remaining <= 0 or self.cancelled:
             raise TimeoutError("MCP HTTP response deadline exceeded")
         return remaining
 
@@ -214,6 +239,7 @@ class _ResponseDeadline:
         with self._lock:
             if delivering_result:
                 self.remaining()
+            self._finished = True
             self._timer.cancel()
             self._sockets.clear()
 
@@ -325,13 +351,7 @@ def start_http_echo_server() -> Iterator[HttpEchoHandle]:
 
 
 class McpHttpSession(_McpRequestMethods):
-    """One live MCP streamable-HTTP session: initialize -> tools/list -> tools/call.
-
-    After initialize the client opens a GET SSE stream so the server can send
-    reverse-channel JSON-RPC (elicitation, ping, progress). POST-only servers
-    that reject GET stay on the live plane; ``listen_event_stream=False`` is
-    the fail-open hole for hosted plugins that elicit over GET.
-    """
+    """A streamable HTTP client with an optional GET listener for server events."""
 
     def __init__(
         self,
@@ -498,16 +518,32 @@ class McpHttpSession(_McpRequestMethods):
                     )
 
     def _post(self, payload: Mapping[str, Any], *, expect_response: bool,
-              deadline_at: float = float("inf")) -> dict[str, Any] | None:
+              deadline_at: float = float("inf"), cancel_after: float | None = None) -> dict[str, Any] | None:
         self._check_open()
         body = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         headers = {**self._headers(self.accept), "Content-Type": "application/json"}
-        request = Request(self.url, data=body, headers=headers, method="POST")
         request_id = payload.get("id")
+        deadline = None
         try:
             with ExitStack() as owner, ExitStack() as request_scope:
                 deadline = _ResponseDeadline(self.timeout_seconds, deadline_at)
                 request_scope.callback(deadline.cancel)
+                wire_body: bytes | Iterator[bytes] = body
+                if cancel_after is not None:
+                    def cancel_remote() -> None:
+                        with suppress(McpProtocolError):
+                            self._post({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {
+                                "requestId": request_id, "reason": "caller cancellation timer",
+                            }}, expect_response=False, deadline_at=min(deadline.ends_at, time.monotonic() + 1))
+
+                    def send_body() -> Iterator[bytes]:
+                        yield body
+                        # http.client asks for the next chunk after sending the current one.
+                        deadline.schedule_cancellation(cancel_after, cancel_remote)
+
+                    wire_body = send_body()
+                    headers["Content-Length"] = str(len(body))
+                request = Request(self.url, data=wire_body, headers=headers, method="POST")
                 # Fresh opener per POST: GET SSE pump and tools/call run concurrently.
                 handler = _SessionHttpHandler(partial(self._own_connection, owner, deadline=deadline))
                 response = owner.enter_context(build_opener(ProxyHandler({}), handler).open(
@@ -520,10 +556,13 @@ class McpHttpSession(_McpRequestMethods):
                 if not expect_response or response.status == 202:
                     return None
                 if response.headers.get_content_type() == SSE_ACCEPT:
-                    return self._post_events(response, owner, request_id, deadline)
+                    result = self._post_events(response, owner, request_id, deadline)
+                    if result is None:
+                        deadline.remaining()
+                    return result
                 raw = response.read()
                 self._check_open()
-                deadline.remaining()
+                deadline.cancel(delivering_result=True)
         except HTTPError as error:
             www = str(error.headers.get("WWW-Authenticate") or "")
             status_code = int(error.code)
@@ -537,13 +576,16 @@ class McpHttpSession(_McpRequestMethods):
                 self._auth_attempted = True
                 self.access_token = self._exchange_from_challenge(www)
                 if self.access_token:
-                    return self._post(payload, expect_response=expect_response, deadline_at=deadline_at)
+                    return self._post(payload, expect_response=expect_response, deadline_at=deadline_at,
+                                      cancel_after=cancel_after)
             raise McpProtocolError(
                 f"http {status_code} waiting for response id={request_id}",
                 status_code=status_code, www_authenticate=www,
             ) from error
         except (OSError, HTTPException) as error:
             self._check_open()
+            if deadline is not None and deadline.cancelled:
+                raise McpRequestCancelled(f"MCP tool request id={request_id} cancelled by caller") from error
             raise McpProtocolError(f"timeout waiting for response id={request_id}") from error
         try:
             message = json.loads(raw.decode("utf-8") or "{}")
@@ -553,7 +595,8 @@ class McpHttpSession(_McpRequestMethods):
             raise McpProtocolError(f"malformed HTTP JSON-RPC for id={request_id}")
         return message
 
-    def request(self, method: str, params: Mapping[str, Any] | None = None) -> Any:
+    def request(self, method: str, params: Mapping[str, Any] | None = None, *,
+                cancel_after: float | None = None) -> Any:
         with self._transport_lock:
             self._next_id += 1
             request_id = self._next_id
@@ -565,6 +608,7 @@ class McpHttpSession(_McpRequestMethods):
                 "params": dict(params or {}),
             },
             expect_response=True,
+            cancel_after=cancel_after if method == "tools/call" else None,
         )
         if not isinstance(response, dict):
             raise McpProtocolError(f"timeout waiting for response id={request_id}")
@@ -605,8 +649,9 @@ class McpHttpSession(_McpRequestMethods):
             expect_response=False,
         )
 
-    def call_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        result = self.request("tools/call", {"name": name, "arguments": dict(arguments)})
+    def call_tool(self, name: str, arguments: Mapping[str, Any], *,
+                  cancel_after: float | None = None) -> dict[str, Any]:
+        result = self.request("tools/call", {"name": name, "arguments": dict(arguments)}, cancel_after=cancel_after)
         return self._tool_result(name, result)
 
     def _get_event_response(

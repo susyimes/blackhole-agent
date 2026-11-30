@@ -1,25 +1,9 @@
-"""Cancel in-flight MCP tools/call so a hung stdio plugin releases the session.
-
-Call isolation already tears a hung plugin off the plane. A plugin that
-occupies stdio with a long ``tools/call`` still never receives
-``notifications/cancelled``: the client waits until timeout, the abandoned
-request leaves the session blocked, and sibling tools on the same session
-cannot serve. Isolation kills the process instead of aborting the request.
-
-This module closes that hole:
-
-- send ``notifications/cancelled`` for an in-flight JSON-RPC request
-- keep a skip-cancel path so the occupied-session hole stays falsifiable
-- reuse the same stdio session after the server acknowledges -32800
-- let a cancel-gated plugin and a tools-only sibling serve together
-- bind this family as the next diversity-catalog successor after elicitation
-"""
+"""Reference stdio peer and proof for cancelling an in-flight MCP tool call."""
 
 from __future__ import annotations
 
 import json
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -175,32 +159,18 @@ def _slow_spec(name: str, *, timeout_seconds: float) -> McpPluginSpec:
 def builtin_mcp_cancellation_proof() -> dict[str, Any]:
     """Hermetic proof: notifications/cancelled unblocks an occupied stdio session."""
 
-    from blackhole_agent.kernel_genesis_bind import _register_proved as register_catalog_proved
-    from blackhole_agent.kernel_genesis_diversify import (
-        DIVERSITY_CATALOG,
-        _prepare_exhausted_catalog,
-        bind_gate_passing_successor,
-    )
+    from blackhole_agent.kernel_genesis_diversify import DIVERSITY_CATALOG
     from blackhole_agent.mcp_http_event_stream import MCP_HTTP_EVENT_GOAL, MCP_HTTP_EVENT_ID
+    from blackhole_agent.mcp_http_transport import _transport_catalog_trial
 
     catalog = DIVERSITY_CATALOG
     checks: dict[str, bool] = {}
     checks["denylists_self"] = MCP_CANCELLATION_ID in LOCAL_DENYLIST
-    checks["leftover_marker"] = leftover_marker_ids(MCP_CANCELLATION_GOAL) == (
-        MCP_CANCELLATION_ID,
-    )
-    checks["elicitation_goal_is_not_cancellation"] = leftover_marker_ids(
-        MCP_ELICITATION_GOAL
-    ) == (MCP_ELICITATION_ID,)
-    checks["call_goal_is_not_cancellation"] = leftover_marker_ids(MCP_CALL_GOAL) == (
-        MCP_CALL_ID,
-    )
-    checks["elicitation_marker_stays_elicitation"] = (
-        MCP_CANCELLATION_ID not in leftover_marker_ids(MCP_ELICITATION_GOAL)
-    )
-    checks["call_marker_stays_isolation"] = MCP_CANCELLATION_ID not in leftover_marker_ids(
-        MCP_CALL_GOAL
-    )
+    checks["leftover_marker"] = leftover_marker_ids(MCP_CANCELLATION_GOAL) == (MCP_CANCELLATION_ID,)
+    checks["elicitation_goal_is_not_cancellation"] = leftover_marker_ids(MCP_ELICITATION_GOAL) == (MCP_ELICITATION_ID,)
+    checks["call_goal_is_not_cancellation"] = leftover_marker_ids(MCP_CALL_GOAL) == (MCP_CALL_ID,)
+    checks["elicitation_marker_stays_elicitation"] = checks["elicitation_goal_is_not_cancellation"]
+    checks["call_marker_stays_isolation"] = checks["call_goal_is_not_cancellation"]
     checks["http_event_goal_is_not_cancellation"] = leftover_marker_ids(
         MCP_HTTP_EVENT_GOAL
     ) == (MCP_HTTP_EVENT_ID,)
@@ -211,9 +181,7 @@ def builtin_mcp_cancellation_proof() -> dict[str, Any]:
         and catalog[19]["id"] == MCP_ELICITATION_ID
     )
 
-    naive = McpStdioSession(gated_command(), timeout_seconds=PROBE_TIMEOUT_SECONDS)
-    try:
-        naive.start()
+    with McpStdioSession(gated_command(), timeout_seconds=PROBE_TIMEOUT_SECONDS) as naive:
         stalled = False
         try:
             naive.call_tool(SLOW_TOOL_NAME, {})
@@ -221,43 +189,34 @@ def builtin_mcp_cancellation_proof() -> dict[str, Any]:
             stalled = is_mcp_transport_failure(exc) and not is_mcp_cancelled(exc)
         checks["naive_slow_call_times_out"] = stalled
         checks["naive_did_not_send_cancel"] = naive.cancelled_request_ids == []
-    finally:
-        naive.kill()
 
-    live = McpStdioSession(
-        gated_command(), timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS
-    )
-    try:
-        live.start()
+    with McpStdioSession(gated_command(), timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS) as live:
         cancelled = False
         try:
             live.call_tool(SLOW_TOOL_NAME, {}, cancel_after=CANCEL_AFTER_SECONDS)
         except McpProtocolError as exc:
             cancelled = is_mcp_cancelled(exc) and UNLOCK_TOKEN in str(exc)
-        echoed = _extract_text(live.call_tool(ECHO_TOOL_NAME, {"text": "after-cancel"}))
+        echo = live.call_tool(ECHO_TOOL_NAME, {"text": "after-cancel"})
         checks["cancel_returns_request_cancelled"] = cancelled
         checks["cancel_notification_was_sent"] = bool(live.cancelled_request_ids)
-        checks["same_session_echo_after_cancel"] = echoed == "after-cancel"
-        checks["cancelled_session_stays_live"] = live.cancelled_request_ids != []
-    finally:
-        live.kill()
+        checks["same_session_echo_after_cancel"] = echo.get("isError") is not True and _extract_text(echo) == "after-cancel"
+        checks["cancelled_session_stays_live"] = checks["cancel_notification_was_sent"] and checks["same_session_echo_after_cancel"]
 
-    mixed = connect_mcp_plane(
+    with connect_mcp_plane(
         [
             _slow_spec("slow", timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS),
             McpPluginSpec("live", echo_server_command()),
         ],
         isolate_dead=True,
         isolate_hung_calls=True,
-    )
-    try:
+    ) as mixed:
         cancelled = False
         try:
             mixed.call_tool("slow", SLOW_TOOL_NAME, {}, cancel_after=CANCEL_AFTER_SECONDS)
         except McpProtocolError as exc:
             cancelled = is_mcp_cancelled(exc) and UNLOCK_TOKEN in str(exc)
         sibling = _echo_text(mixed, "live", "from-echo")
-        same = _extract_text(mixed.call_tool("slow", ECHO_TOOL_NAME, {"text": "still-slow"}))
+        same = _echo_text(mixed, "slow", "still-slow")
         checks["sibling_echo_still_serves"] = (
             mixed.plane_failed is False
             and mixed.live_names == ("live", "slow")
@@ -265,18 +224,15 @@ def builtin_mcp_cancellation_proof() -> dict[str, Any]:
             and sibling == "from-echo"
             and same == "still-slow"
         )
-    finally:
-        mixed.close()
 
-    unanswered = connect_mcp_plane(
+    with connect_mcp_plane(
         [
             _slow_spec("slow", timeout_seconds=PROBE_TIMEOUT_SECONDS),
             McpPluginSpec("live", echo_server_command()),
         ],
         isolate_dead=True,
         isolate_hung_calls=True,
-    )
-    try:
+    ) as unanswered:
         hung = False
         try:
             unanswered.call_tool("slow", SLOW_TOOL_NAME, {})
@@ -290,21 +246,12 @@ def builtin_mcp_cancellation_proof() -> dict[str, Any]:
             and unanswered.live_names == ("live",)
             and sibling == "still-here"
         )
-    finally:
-        unanswered.close()
 
-    with tempfile.TemporaryDirectory(prefix="mcp-cancellation-bind-") as tmp:
-        root = Path(tmp)
-        _prepare_exhausted_catalog(root)
-        for item in catalog:
-            if item["id"] != MCP_CANCELLATION_ID:
-                register_catalog_proved(root, item["id"])
-        from blackhole_agent.mission_selection import assess_mission_selection
-
-        gate = assess_mission_selection(root, MCP_CANCELLATION_GOAL, MCP_CANCELLATION_DONE_WHEN, history=[])
-        live_goal, live_done, live_source = bind_gate_passing_successor(root)
+    accepted, (live_goal, live_done, live_source) = _transport_catalog_trial(
+        MCP_CANCELLATION_ID, MCP_CANCELLATION_GOAL, MCP_CANCELLATION_DONE_WHEN,
+    )
     checks["exhausted_catalog_rejects_ledger_only_cancellation"] = (
-        not gate.accepted
+        not accepted
         and live_goal != MCP_CANCELLATION_GOAL
         and MCP_CANCELLATION_ID not in live_done
         and live_source != "genesis_bind_cancellation"
