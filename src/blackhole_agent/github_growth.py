@@ -1,10 +1,4 @@
-"""Hourly GitHub trend intake for a rollback-backed blackhole-agent growth loop.
-
-This controller is adapted from the mini-swe-agent `github_growth` runner. The
-important change is the local mutation engine: blackhole-agent can hand a bounded
-self-improvement task to the local Codex CLI kernel, write rollback artifacts,
-and apply local evolution on a prepared branch.
-"""
+"""GitHub trend intake and rollback-backed local evolution."""
 
 import hashlib
 import json
@@ -25,7 +19,7 @@ import typer
 from rich.console import Console
 
 from blackhole_agent.experience_fuel import harvest_experience, merge_experience_into_proposals
-from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, file_guard, json_text
+from blackhole_agent.file_guard import atomic_write_text, file_guard, json_text
 from blackhole_agent.github_quota import GitHubQuota
 from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt
 from blackhole_agent.intake_publication import next_digest_archive, publish_intake_batch, recover_intake_batch
@@ -657,6 +651,9 @@ class GitHubRateLimited(GitHubUnavailable):
         super().__init__(f"{message}. Retry at {until}.", request)
 
 
+_RETRYABLE_GITHUB_ERRORS = (GitHubUnavailable, *_TRANSPORT_ERRORS)
+
+
 class GitHubEventsClient:
     """Small GitHub REST client for repository trend search and event feeds."""
 
@@ -827,26 +824,19 @@ def load_state(path: Path) -> GrowthState:
     return GrowthState.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
-def save_state(path: Path, state: GrowthState) -> None:
-    atomic_write_json(path, state.to_dict())
-
-
 def load_memory(path: Path) -> GrowthMemory:
     if not path.exists():
         return GrowthMemory()
     return GrowthMemory.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
-def save_memory(path: Path, memory: GrowthMemory) -> None:
-    atomic_write_json(path, memory.to_dict())
-
-
 def update_memory_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, lesson_limit: int = 200) -> None:
     generated_at = str(digest.get("generated_at") or "")
     source = digest.get("source") or {}
-    failed = set()
+    failures = digest.get("event_fetch_errors", [])
     if source.get("kind") in {"github_cached_watchlist", "github_deferred_search"}:
-        failed = {row["repo"] for row in source.get("event_fetch_errors", [])}
+        failures = source.get("event_fetch_errors", [])
+    failed = {row["repo"] for row in failures}
     for repo in digest.get("repositories", []):
         if repo not in failed:
             touch_memory_stats(memory.repositories, str(repo), generated_at=generated_at)
@@ -1186,7 +1176,7 @@ def discover_event_sources(
     generated_at = now.isoformat().replace("+00:00", "Z")
     try:
         result = github.search_trending_repositories(config, now=now)
-    except (GitHubUnavailable, *_TRANSPORT_ERRORS) as error:
+    except _RETRYABLE_GITHUB_ERRORS as error:
         saved = state.trend_watchlist
         names = saved.get("repositories")
         scope_for = getattr(github, "_search_scope", None)
@@ -2847,12 +2837,6 @@ def render_markdown_digest(digest: dict[str, Any]) -> str:
             lines.extend([f"- Total matches: {source.get('total_count', 0)}",
                           f"- Incomplete results: {source.get('incomplete_results', False)}"])
         lines.append("")
-        event_fetch_errors = source.get("event_fetch_errors") or []
-        if event_fetch_errors:
-            lines.extend(["### Event Fetch Warnings", ""])
-            for error in event_fetch_errors:
-                lines.append(f"- `{error.get('repo', 'unknown')}`: {error.get('error', '')}")
-            lines.append("")
         repositories = source.get("repositories") or []
         if repositories:
             lines.extend(["### Trending Repositories", ""])
@@ -2867,6 +2851,10 @@ def render_markdown_digest(digest: dict[str, Any]) -> str:
                     f"{repository.get('language') or 'unknown language'}, {first_seen}"
                 )
             lines.append("")
+    if warnings := digest.get("event_fetch_errors") or (source or {}).get("event_fetch_errors"):
+        lines.extend(["### Event Fetch Warnings", ""])
+        lines.extend(f"- `{error.get('repo', 'unknown')}`: {error.get('error', '')}" for error in warnings)
+        lines.append("")
     lines.extend(["## Sources", ""])
     for repo in digest["repositories"]:
         lines.append(f"- `{repo}`")
@@ -3645,6 +3633,7 @@ def run_intake_once(
     proposal_timeout_seconds: int = 180,
     ignore_user_config: bool = True,
     command_runner: Any = subprocess.run,
+    allow_partial_feeds: bool = False,
 ) -> DigestWriteResult:
     repo_specs = repos or []
     if not repo_specs and trend_config is None:
@@ -3683,17 +3672,22 @@ def run_intake_once(
                 }
             else:
                 normalized_repos.extend(names)
-            trend_source["event_fetch_errors"] = []
         normalized_repos = list(dict.fromkeys(normalized_repos))
 
         events: list[GitHubEvent] = []
+        failures: list[dict[str, str]] = []
+        retry: Exception | None = None
         for repo in normalized_repos:
             try:
                 raw_events = github.list_repository_events(repo, per_page=max_events_per_repo)
             except (RuntimeError, requests.RequestException) as error:
-                if trend_source is None:
+                if trend_source is None and (
+                    not allow_partial_feeds or not isinstance(error, _RETRYABLE_GITHUB_ERRORS)
+                    or isinstance(error, GitHubRateLimited)
+                ):
                     raise
-                trend_source["event_fetch_errors"].append({"repo": repo, "error": str(error)})
+                retry = retry or error
+                failures.append({"repo": repo, "error": str(error)})
                 continue
             selected = select_new_events(
                 repo, raw_events, state, lookback_hours=lookback_hours, poll_started_at=poll_started_at,
@@ -3701,6 +3695,10 @@ def run_intake_once(
             update_state(state, selected)
             state.last_poll_at_by_repo[repo] = generated_at
             events.extend(selected)
+        if trend_source is None and retry is not None and len(failures) == len(normalized_repos):
+            raise retry
+        if trend_source is not None:
+            trend_source["event_fetch_errors"] = failures
         events.sort(key=lambda event: parse_github_timestamp(event.created_at), reverse=True)
         signals = extract_growth_signals([*trend_events, *events], topics=topics or list(DEFAULT_TOPICS))
         json_path, suffix = next_digest_archive(output_dir, poll_started_at.strftime("%Y%m%dT%H%M%S.%fZ"))
@@ -3708,6 +3706,8 @@ def run_intake_once(
             normalized_repos, signals, state=state, generated_at=generated_at, source=trend_source, memory=memory,
             digest_id_suffix=suffix,
         )
+        if failures and trend_source is None:
+            digest["event_fetch_errors"] = failures
         if validate_proposal_mode(proposal_mode) != "heuristic":
             digest["proposals"] = synthesize_digest_proposals(
                 digest, signals, digest["proposals"],
@@ -3815,12 +3815,13 @@ def _scheduled_intakes(interval_seconds: int, **options: Any) -> Iterator[Digest
     while True:
         delay = interval_seconds
         try:
-            result = run_intake_once(**options)
-        except GitHubRateLimited as error:
+            result = run_intake_once(**options, allow_partial_feeds=bool(interval_seconds))
+        except _RETRYABLE_GITHUB_ERRORS as error:
             if not interval_seconds:
                 raise
-            console.print(str(error))
-            delay = max(delay, error.retry_at - datetime.now(timezone.utc).timestamp())
+            console.print(str(error), markup=False)
+            if isinstance(error, GitHubRateLimited):
+                delay = max(delay, error.retry_at - datetime.now(timezone.utc).timestamp())
         else:
             yield result
         if not interval_seconds:

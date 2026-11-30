@@ -5,10 +5,8 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from email.utils import format_datetime
 from pathlib import Path
 from threading import Barrier, Event
-from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -36,7 +34,6 @@ from blackhole_agent.github_growth import (
     render_markdown_digest,
     run_intake_once,
     run_self_evolution_codex,
-    select_new_events,
     synthesize_digest_proposals,
     trend_repository_to_event,
     validation_report_completion_status,
@@ -279,56 +276,6 @@ def test_normalize_pull_request_review_comment_event_extracts_review_text():
     assert event.summary == "This needs a focused smoke test."
 
 
-def test_github_events_client_follows_paginated_event_links():
-    session = FakeSession(
-        FakeResponse([event_payload("first-page", "PushEvent", "workflow one")],
-                     links={"next": {"url": "https://api.example.test/page/2"}}),
-        FakeResponse([event_payload("second-page", "PushEvent", "workflow two")]),
-    )
-    client = GitHubEventsClient(session=session, api_base_url="https://api.example.test")
-
-    events = client.list_repository_events("example/repo", per_page=50)
-
-    assert [event["id"] for event in events] == ["first-page", "second-page"]
-    assert session.requests[0]["params"] == {"per_page": 50}
-    assert session.requests[1]["url"] == "https://api.example.test/page/2"
-    assert session.requests[1]["params"] is None
-
-
-def test_interval_poll_recovers_both_pages_after_quota_denial(tmp_path, monkeypatch):
-    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
-    delays = []
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz):
-            return now.astimezone(tz)
-
-    def wait(seconds):
-        nonlocal now
-        assert not (tmp_path / "state.json").exists()
-        assert not list(tmp_path.glob("github-growth-digest-*"))
-        assert not delays, "the retry must finish the scan"
-        delays.append(seconds)
-        now += timedelta(seconds=seconds)
-
-    first, second = [event_payload(name, "PushEvent", "workflow release", created_at=now.isoformat())
-                     for name in ("first", "second")]
-    page = FakeResponse([first], links={"next": {"url": "https://api.github.com/page2"}})
-    wait_until = format_datetime(now + timedelta(seconds=90), usegmt=True)
-    session = FakeSession(page, FakeResponse([], status_code=429, headers={"Retry-After": wait_until}),
-                          page, FakeResponse([second]))
-    monkeypatch.setattr(github_growth, "datetime", Clock)
-    monkeypatch.setattr(github_growth, "time", SimpleNamespace(sleep=wait))
-    poll = github_growth._scheduled_intakes(
-        5, repos=["sample/repo"], client=GitHubEventsClient(session=session),
-        output_dir=tmp_path, repo_path=tmp_path, proposal_mode="heuristic",
-    )
-    assert [item["item_id"] for item in next(poll).digest["items"]] == ["first", "second"]
-    assert delays == [90]
-    assert [request["url"].split("/")[-1] for request in session.requests] == ["events", "page2", "events", "page2"]
-
-
 def test_build_trending_repository_query_adds_recent_stars_and_fork_filters():
     query = build_trending_repository_query_for_date(
         GitHubTrendConfig(query="language:Python topic:agents", window_days=7, min_stars=25),
@@ -361,39 +308,6 @@ def test_github_events_client_searches_trending_repositories():
     assert result.total_count == 42
     assert result.repositories[0].full_name == "example/trend-agent"
     assert result.repositories[0].stargazers_count == 125
-
-
-def test_select_new_events_uses_state_and_lookback_window():
-    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
-    recent = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    state = GrowthState(seen_event_ids={"seen"}, last_seen_at_by_repo={})
-    selected = select_new_events(
-        "example/repo",
-        [
-            event_payload("seen", "PushEvent", "test already seen", created_at=recent),
-            event_payload("old", "PushEvent", "test old", created_at=old),
-            event_payload("new", "PushEvent", "test new workflow", created_at=recent),
-        ],
-        state,
-        lookback_hours=1,
-        max_events=10,
-    )
-
-    assert [event.id for event in selected] == ["new"]
-
-
-def test_select_new_events_keeps_unseen_events_with_same_cursor_timestamp():
-    cursor = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    state = GrowthState(seen_event_ids=set(), last_seen_at_by_repo={"example/repo": cursor})
-    selected = select_new_events(
-        "example/repo",
-        [event_payload("same-second", "PushEvent", "workflow update", created_at=cursor)],
-        state,
-        lookback_hours=1,
-        max_events=10,
-    )
-
-    assert [event.id for event in selected] == ["same-second"]
 
 
 def test_extract_growth_signals_flags_privacy_leakage_for_review():

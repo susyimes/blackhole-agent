@@ -2,6 +2,20 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "SVM-23 Hourly GitHub Growth Digest",
   "type": "object",
+  "$defs": {
+    "eventFetchErrors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "error"],
+        "properties": {
+          "repo": { "type": "string" },
+          "error": { "type": "string" }
+        }
+      }
+    }
+  },
   "additionalProperties": false,
   "required": ["digest_id", "generated_at", "repositories", "items", "proposals"],
   "properties": {
@@ -15,6 +29,7 @@
       "type": "object",
       "additionalProperties": { "type": "string" }
     },
+    "event_fetch_errors": { "$ref": "#/$defs/eventFetchErrors" },
     "source": {
       "type": "object",
       "additionalProperties": false,
@@ -33,18 +48,7 @@
         "min_stars": { "type": "integer", "minimum": 0 },
         "total_count": { "type": "integer", "minimum": 0 },
         "incomplete_results": { "type": "boolean" },
-        "event_fetch_errors": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["repo", "error"],
-            "properties": {
-              "repo": { "type": "string" },
-              "error": { "type": "string" }
-            }
-          }
-        },
+        "event_fetch_errors": { "$ref": "#/$defs/eventFetchErrors" },
         "repositories": {
           "type": "array",
           "items": {
