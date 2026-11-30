@@ -53,6 +53,7 @@ from blackhole_agent.genesis_rollback import GenesisRollback, restore_unaccepted
 from blackhole_agent.loop_reboot_restore import RestoreAttempt, read_restore_checkpoint
 from blackhole_agent.loop_reboot_restore import restore_orphaned_loop_on_startup as restore_orphaned_continuous_loop
 from blackhole_agent.milestone_commit import ensure_git_longpaths, preview_milestone_tree, stage_milestone_tree
+from blackhole_agent.mission_journal_bound import PENDING_TURN, append_jsonl, checkpoint_turn
 from blackhole_agent.mission_prompt import TurnPrompt, compact_text, decision_only_prompt
 from blackhole_agent.mission_selection import (
     SELECTION_REJECTION_LIMIT,
@@ -357,12 +358,6 @@ def normalize_validation(value: Any) -> list[dict[str, Any]]:
             row["witness_receipt"] = witness_receipt
         normalized.append(row)
     return normalized
-
-
-def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n")
 
 
 def load_mission(state_path: Path) -> UnboundMission:
@@ -1970,8 +1965,6 @@ def semantic_commit_message(decision: TurnDecision, milestone_number: int) -> st
     return f"Blackhole unbound milestone {milestone_number}: {first_line or 'capability increment'}"
 
 
-
-
 def commit_milestone(
     workspace: Path,
     decision: TurnDecision,
@@ -2016,6 +2009,8 @@ def _persist_unbound_turn(
         except Exception:  # noqa: BLE001 - pattern resolve must never fail completion
             pass
     with file_guard(state_path):
+        if event_offset is None:
+            event_offset = checkpoint_turn(state_path, turn_dir / PENDING_TURN, asdict(state), record)
         state.status = status if status in {"complete", "blocked"} else load_mission(state_path).status
         milestone = None
         if commit:
@@ -2059,7 +2054,7 @@ def _persist_process_cleanup_block(state_path: Path, state: UnboundMission, rece
     return _persist_unbound_turn(state_path, state, record, receipt.parent, event_offset=0)
 
 
-def _resume_accepted_milestone(
+def _resume_pending_turn(
     state_path: Path, pending: Path, previous: UnboundMission, command_runner: Callable[..., Any],
 ) -> dict[str, Any]:
     receipt = json.loads(pending.read_bytes())
@@ -2067,28 +2062,31 @@ def _resume_accepted_milestone(
     if (state.mission_id, state.workspace_path, state.iteration, state.last_milestone_head) != (
         previous.mission_id, previous.workspace_path, previous.iteration + 1, previous.last_milestone_head,
     ):
-        raise RuntimeError("Accepted milestone receipt does not match the current mission checkpoint.")
+        raise RuntimeError("Pending turn receipt does not match the current mission checkpoint.")
+    commit = _recover_milestone_commit(receipt, state, command_runner) if "expected" in receipt else ""
+    result = _persist_unbound_turn(state_path, state, receipt["record"], pending.parent,
+                                   commit=commit, event_offset=receipt["event_offset"])
+    pending.unlink(missing_ok=True)
+    return result
+
+
+def _recover_milestone_commit(receipt: dict[str, Any], state: UnboundMission, command_runner: Callable[..., Any]) -> str:
     parent, tree = expected = tuple(receipt["expected"])
-    workspace = Path(previous.workspace_path)
+    workspace = Path(state.workspace_path)
     git = partial(git_text, workspace, command_runner=command_runner)
     branch = git(["git", "rev-parse", "--symbolic-full-name", "HEAD"])
     head = git(["git", "rev-parse", "--verify", "HEAD"])
     if branch != receipt["branch"]:
         raise RuntimeError("Cannot recover accepted milestone: the mission checkout changed branches.")
     if head == parent:
-        commit = commit_milestone(
+        return commit_milestone(
             workspace, TurnDecision.from_payload(receipt["decision"]), state.milestone_count + 1,
             command_runner=command_runner, expected=expected, prepare=lambda *_: receipt["trailer"],
         )
-    else:
-        parents, actual_tree, *message = git(["git", "show", "-s", "--format=%P%n%T%n%B", head]).splitlines()
-        if (parents, actual_tree) != expected or receipt["trailer"] not in message:
-            raise RuntimeError("Cannot recover accepted milestone: HEAD moved to an unrelated commit.")
-        commit = head
-    result = _persist_unbound_turn(state_path, state, receipt["record"], pending.parent,
-                                   commit=commit, event_offset=receipt["event_offset"])
-    pending.unlink(missing_ok=True)
-    return result
+    parents, actual_tree, *message = git(["git", "show", "-s", "--format=%P%n%T%n%B", head]).splitlines()
+    if (parents, actual_tree) != expected or receipt["trailer"] not in message:
+        raise RuntimeError("Cannot recover accepted milestone: HEAD moved to an unrelated commit.")
+    return head
 
 
 @contextmanager
@@ -2146,9 +2144,10 @@ def run_unbound_turn(
         cleanup_receipt = turn_dir / PROCESS_CLEANUP_RECEIPT
         if cleanup_receipt.is_file():
             return _persist_process_cleanup_block(state_path, state, cleanup_receipt)
-        pending = turn_dir / "accepted-milestone.json"
-        if pending.is_file():
-            return _resume_accepted_milestone(state_path, pending, state, command_runner)
+        pending = turn_dir / PENDING_TURN
+        for receipt in (pending, turn_dir / "accepted-milestone.json"):
+            if receipt.is_file():
+                return _resume_pending_turn(state_path, receipt, state, command_runner)
         if hydrate_mission_from_campaign(state, persist=True).get("applied"):
             with file_guard(state_path):
                 state.status = load_mission(state_path).status
@@ -2322,27 +2321,23 @@ def run_unbound_turn(
             "rejected_workspace_restore": rejection_restore,
         }
         commit = ""
+        event_offset = None
         if gate.accepted and not skip_commit:
             previous_local_count = state.local_no_progress_count
 
             def prepare(head: str, tree: str) -> str:
-                from blackhole_agent.mission_journal_bound import bound_turn_record
-
+                nonlocal event_offset
                 trailer = f"Blackhole-Milestone: {uuid.uuid4().hex}"
                 branch = git_text(workspace, ["git", "rev-parse", "--symbolic-full-name", "HEAD"],
                                   command_runner=command_runner)
-                events = state_path.with_name("events.jsonl")
                 record["progress_watchdog"] = record_local_progress(
                     state, kernel=kernel_result.kernel, before=before_fingerprint,
                     after=after_fingerprint, milestone=True,
                 )
                 state.last_error = ""
                 with file_guard(state_path):
-                    atomic_write_json(pending, {
-                        "expected": [head, tree], "branch": branch, "trailer": trailer,
-                        "state": asdict(state), "record": bound_turn_record(record), "decision": asdict(decision),
-                        "event_offset": events.stat().st_size if events.exists() else 0,
-                    })
+                    event_offset = checkpoint_turn(state_path, pending, asdict(state), record, expected=[head, tree],
+                                                   branch=branch, trailer=trailer, decision=asdict(decision))
                 return trailer
 
             try:
@@ -2374,7 +2369,8 @@ def run_unbound_turn(
                     f"local fallback made no behavior-content progress for {state.local_no_progress_count} consecutive turns; "
                     "worktree preserved; restore a CLI kernel or revise the mission before resuming"
                 )
-        result = _persist_unbound_turn(state_path, state, record, turn_dir, commit=commit)
+        result = _persist_unbound_turn(state_path, state, record, turn_dir,
+                                       commit=commit, event_offset=event_offset if commit else None)
         pending.unlink(missing_ok=True)
         return result
 

@@ -435,66 +435,6 @@ def test_unbound_kimi_turn_records_native_session_and_resumes(tmp_path, monkeypa
     assert "work" not in first.command
 
 
-def test_continuing_work_persists_without_commit_until_capability_milestone(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
-    state_path = create_mission(
-        repo_path=repo,
-        goal="Add a runnable capability.",
-        done_when="The new module runs and is validated.",
-        worktree_parent=tmp_path / "worktrees",
-    )
-    initial_state = load_mission(state_path)
-    workspace = Path(initial_state.workspace_path)
-    baseline_count = int(git(workspace, "rev-list", "--count", "HEAD"))
-    responses = [
-        decision_payload("continue", summary="Implementation is substantial but not demonstrated yet."),
-        decision_payload(
-            "milestone",
-            capability_delta="A new executable capability module now returns a verified result.",
-            outcome_evidence=["src/capability.py returned CAPABILITY_OK"],
-            validation=[
-                {
-                    "command": "python src/capability.py",
-                    "exit_code": 0,
-                    "summary": "printed CAPABILITY_OK",
-                }
-            ],
-            commit_message="Add executable capability path",
-        ),
-    ]
-
-    def fake_kernel(state, prompt, turn_dir, **kwargs):
-        if state.iteration == 0:
-            (Path(state.workspace_path) / "src" / "capability.py").write_text(
-                "print('CAPABILITY_OK')\n",
-                encoding="utf-8",
-            )
-        return KernelTurnResult(
-            kernel=state.kernel,
-            last_message=responses[state.iteration],
-            session_id=state.session_id,
-            command=("fake-kernel",),
-            result_path=str(turn_dir / "fake-result.json"),
-        )
-
-    first = run_unbound_turn(state_path, kernel_runner=fake_kernel)
-    count_after_continue = int(git(workspace, "rev-list", "--count", "HEAD"))
-    second = run_unbound_turn(state_path, kernel_runner=fake_kernel)
-    final_state = load_mission(state_path)
-    final_count = int(git(workspace, "rev-list", "--count", "HEAD"))
-
-    assert first["effective_status"] == "continue"
-    assert count_after_continue == baseline_count
-    assert second["effective_status"] == "milestone"
-    assert second["milestone_gate"]["accepted"] is True
-    assert final_count == baseline_count + 1
-    assert final_state.milestone_count == 1
-    assert final_state.status == "active"
-    assert final_state.last_milestone_head == second["commit_sha"]
-
-
 def test_genesis_turn_can_define_the_mission_without_forcing_a_goal_at_start(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()

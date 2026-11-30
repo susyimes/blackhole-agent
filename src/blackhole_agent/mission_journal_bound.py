@@ -17,8 +17,9 @@ import stat
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from blackhole_agent.file_guard import file_guard
+from blackhole_agent.file_guard import atomic_write_json, file_guard
 
+PENDING_TURN = "pending-turn.json"
 PATH_LIST_KEEP = 32
 PATH_SAMPLE = 8
 _PATH_FIELDS = ("changed_paths", "behavior_paths")
@@ -59,6 +60,18 @@ def bound_turn_record(record: dict[str, Any]) -> dict[str, Any]:
     return copied
 
 
+def checkpoint_turn(
+    state_path: Path, pending: Path, state: dict[str, Any], record: dict[str, Any], **milestone: Any,
+) -> int:
+    """Save the decision and journal position while the caller holds the state guard."""
+    events = state_path.with_name("events.jsonl")
+    offset = events.stat().st_size if events.exists() else 0
+    atomic_write_json(pending, {
+        "state": state, "record": bound_turn_record(record), "event_offset": offset, **milestone,
+    })
+    return offset
+
+
 def write_bounded_turn_files(
     mission_dir: Path,
     record: dict[str, Any],
@@ -83,9 +96,9 @@ def write_bounded_turn_files(
     log = mission / "events.jsonl"
     recorded = _recorded_turn_events(log, event_offset, persisted) if event_offset is not None else set()
     if milestone and "mission.milestone" not in recorded:
-        _append_jsonl(log, {"event": "mission.milestone", "mission_id": mission_id, **milestone})
+        append_jsonl(log, {"event": "mission.milestone", "mission_id": mission_id, **milestone})
     if "turn.completed" not in recorded:
-        _append_jsonl(log, {**persisted, "event": "turn.completed"})
+        append_jsonl(log, {**persisted, "event": "turn.completed"})
     return persisted
 
 
@@ -373,7 +386,7 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n")
