@@ -21,6 +21,15 @@ does not affect request identity. The response header
 `false`. Error responses are saved too: a tool can perform a side effect
 before returning an error.
 
+Send `Accept: text/event-stream` on a keyed `POST /invoke` to see live tool
+output. A connection drop leaves the admitted tool running under the same
+execution limits. Reconnect with the same key and input or poll
+`GET /invocations/{key}`. A completed SSE retry sends only the saved terminal
+event. A JSON retry returns the saved HTTP status and response. SSE responses
+use HTTP 200 and carry failures as terminal `error` events with a
+`status_code`. Receipt refusals before the stream opens still use their HTTP
+status and a JSON body.
+
 `GET /invocations/report-2026-09-13` retrieves the request digest, state,
 original `status_code`, and `response`. It requires no resubmission of the
 input. A missing key returns 404.

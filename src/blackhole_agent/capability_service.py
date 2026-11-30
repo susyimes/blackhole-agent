@@ -238,8 +238,8 @@ module turns the ledger into a service:
   ``output`` events while the owned tree is still running, then a
   terminal ``result`` or ``error`` event. The operator console uses
   that Accept header so a browser watches a running tool instead of
-  waiting for the JSON blob. Default JSON ``POST /invoke`` is
-  unchanged. Idempotent invokes keep the saved JSON receipt.
+  waiting for the JSON blob. A keyed stream saves its terminal response
+  for replay and continues if the client disconnects.
   ``GET /health`` reports ``live_invoke_stream``.
 - ``POST /solve`` with a ``forage`` list acquires a missing covering
   tool when the operator has opted in with ``--forage-root`` (or
@@ -480,6 +480,7 @@ from blackhole_agent.invocation_failure_circuit import (
     parse_circuit_path,
     public_circuit_view,
 )
+from blackhole_agent.invocation_receipts import InvocationReceipts, ReceiptError, request_digest, solve_request_digest
 from blackhole_agent.invocation_webhooks import (
     DISABLED_WEBHOOKS,
     SIGNATURE_HEADER as WEBHOOK_SIGNATURE_HEADER,
@@ -2258,53 +2259,78 @@ def _stream_live_invoke(
     root: Path,
     body: Mapping[str, Any],
     cancel_event: threading.Event | None,
+    *,
+    receipt: tuple[InvocationReceipts, str] | None = None,
 ) -> None:
-    """POST /invoke reverse channel: output events while the tree still runs."""
+    """Stream the original execution and replay its saved terminal response."""
+    opened = False
+    writable = True
 
-    try:
-        handler.close_connection = True
-        handler.send_response(200)
-        handler.send_header("Content-Type", "text/event-stream")
-        handler.send_header("Cache-Control", "no-cache")
-        handler.send_header("Connection", "close")
-        handler.end_headers()
-        handler.wfile.flush()
-    except OSError:
+    def abandon_stream() -> None:
+        nonlocal writable
+        writable = False
         if cancel_event is not None:
             cancel_event.set()
-        return
 
-    def emit(event: str, payload: Mapping[str, Any]) -> bool:
+    def open_stream(replayed: bool) -> None:
+        nonlocal opened
+        opened = True
+        handler.close_connection = True
+        headers = {"Cache-Control": "no-cache", "Connection": "close"}
+        if receipt is not None:
+            headers["Idempotency-Replayed"] = "true" if replayed else "false"
+        try:
+            _response_headers(handler, 200, "text/event-stream", None, headers)
+        except OSError:
+            abandon_stream()
+
+    def emit(event: str, payload: Mapping[str, Any]) -> None:
+        if not writable:
+            return
         try:
             handler.wfile.write(_encode_sse(event, payload))
             handler.wfile.flush()
-            return True
         except OSError:
-            if cancel_event is not None:
-                cancel_event.set()
-            return False
+            abandon_stream()
 
     def listener(stream: str, text: str) -> None:
         emit("output", {"stream": stream, "text": text})
 
-    if not emit("started", {"capability_id": body.get("capability_id")}):
-        return
+    capability_id, provided_input = body.get("capability_id"), body.get("input")
+
+    def operation() -> tuple[int, dict[str, Any]]:
+        open_stream(False)
+        emit("started", {"capability_id": capability_id})
+        if not writable and receipt is None:
+            raise ProcessCancelled()
+        try:
+            return 200, invoke_capability(
+                root, capability_id, provided_input, cancel_event=cancel_event, output_listener=listener,
+            )
+        except InvocationError as exc:
+            return exc.status, {"ok": False, "error": exc.error, **exc.extra}
+
     try:
-        result = invoke_capability(
-            root,
-            body.get("capability_id"),
-            body.get("input"),
-            cancel_event=cancel_event,
-            output_listener=listener,
-        )
+        if receipt is None:
+            status, result = operation()
+        else:
+            receipts, key = receipt
+            digest = request_digest(capability_id, provided_input)
+            status, result, replayed = receipts.execute_digest(key, digest, operation)
+            if replayed:
+                open_stream(True)
     except ProcessCancelled:
         emit("error", {"ok": False, "cancelled": True, "error": "cancelled"})
         return
-    except InvocationError as exc:
-        payload = {"ok": False, "error": exc.error, **exc.extra}
-        emit("error", payload)
-        return
-    emit("result", result)
+    except ReceiptError as exc:
+        if not opened:
+            _json_response(handler, exc.status, exc.payload)
+            return
+        status, result = exc.status, exc.payload
+    if status >= 400:
+        emit("error", {**result, "status_code": status} if receipt is not None else result)
+    else:
+        emit("result", result)
 
 
 def _write_mcp_rpc(
@@ -2441,12 +2467,6 @@ def build_server(
         start_mcp_plugin_plane(mcp_plugin_commands)
     from blackhole_agent.capability_sessions import (
         TERMINAL_STATUSES, SessionManager, session_event_offset, session_event_payload,
-    )
-    from blackhole_agent.invocation_receipts import (
-        InvocationReceipts,
-        ReceiptError,
-        request_digest,
-        solve_request_digest,
     )
 
     sessions = SessionManager(service_root)
@@ -3158,6 +3178,12 @@ def build_server(
                     _json_response(self, exc.status, {"ok": False, "error": exc.error, **exc.extra})
                     return
 
+            live_stream = path == "/invoke" and _wants_live_invoke_stream(self)
+            if live_stream and keys:
+                # A reserved stream has a durable result sink. Keep the
+                # socket's write timeout and let the tool finish on hang-up.
+                _stream_live_invoke(self, service_root, body, None, receipt=(receipts, keys[0]))
+                return
             cancel_event: threading.Event | None = None
             stop_watch: Callable[[], None] | None = None
             if path in {"/invoke", "/solve"} and not dry_run:
@@ -3200,7 +3226,7 @@ def build_server(
                     extra_headers = _admission_retry_headers(status, result) if isinstance(result, dict) else None
                     _json_response(self, status, result, replayed=replayed, headers=extra_headers)
                     return
-                if path == "/invoke" and _wants_live_invoke_stream(self):
+                if live_stream:
                     _stream_live_invoke(self, service_root, body, cancel_event)
                     return
                 try:
