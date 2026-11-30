@@ -361,6 +361,7 @@ def is_mcp_transport_failure(exc: BaseException) -> bool:
             "timeout waiting for response",
             "closed stdout",
             "process is not running",
+            "mcp http session is closed",
         )
     )
 
@@ -466,7 +467,105 @@ def sampling_reply(
     }
 
 
-class McpStdioSession:
+class _McpRequestMethods:
+    """Transport-independent JSON-RPC operations for stdio and HTTP sessions."""
+
+    tool_names: list[str]
+    tool_output_schemas: dict[str, dict[str, Any]]
+    tool_list_count: int
+    last_tools_cursor: str
+    validate_structured: bool
+
+    def request(self, method: str, params: Mapping[str, Any] | None = None) -> Any:
+        raise NotImplementedError
+
+    def _list_result(self, method: str, field: str, params: dict[str, Any]) -> dict[str, Any]:
+        result = self.request(method, params)
+        if not isinstance(result, Mapping) or not isinstance(result.get(field), list):
+            raise McpProtocolError(f"malformed {method} result: {result!r}")
+        return dict(result)
+
+    def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+        resolved = str(cursor or "")
+        payload = self._list_result("tools/list", "tools", {"cursor": resolved} if resolved else {})
+        self.tool_names, self.tool_output_schemas = remember_tool_catalog(payload)
+        self.tool_list_count += 1
+        self.last_tools_cursor = extract_next_cursor(payload)
+        return payload
+
+    def refresh_tools(self) -> dict[str, Any]:
+        """Re-list after ``notifications/tools/list_changed`` so a dynamic catalog is visible."""
+
+        return self.list_tools()
+
+    def paginate_tools(self, *, max_pages: int = MAX_LIST_PAGES) -> dict[str, Any]:
+        """Follow ``nextCursor`` until a page-two tool is part of the snapshot."""
+
+        payload = paginate_mcp_list(
+            self.list_tools, result_key="tools", max_pages=max_pages
+        )
+        self.tool_names, self.tool_output_schemas = remember_tool_catalog(payload)
+        self.last_tools_cursor = ""
+        return payload
+
+    def list_resources(self) -> dict[str, Any]:
+        return self._list_result("resources/list", "resources", {})
+
+    def list_resource_templates(self) -> dict[str, Any]:
+        return self._list_result("resources/templates/list", "resourceTemplates", {})
+
+    def read_resource(self, uri: str) -> dict[str, Any]:
+        return self._list_result("resources/read", "contents", {"uri": str(uri)})
+
+    def list_prompts(self) -> dict[str, Any]:
+        return self._list_result("prompts/list", "prompts", {})
+
+    def get_prompt(self, name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"name": str(name)}
+        if arguments:
+            params["arguments"] = dict(arguments)
+        return self._list_result("prompts/get", "messages", params)
+
+    def complete(
+        self,
+        ref: Mapping[str, Any],
+        argument_name: str,
+        argument_value: str = "",
+    ) -> dict[str, Any]:
+        result = self.request(
+            "completion/complete",
+            {
+                "ref": dict(ref),
+                "argument": {
+                    "name": str(argument_name),
+                    "value": str(argument_value),
+                },
+            },
+        )
+        completion = result.get("completion") if isinstance(result, Mapping) else None
+        if not isinstance(result, Mapping) or not isinstance(completion, Mapping):
+            raise McpProtocolError(f"malformed completion/complete result: {result!r}")
+        if not isinstance(completion.get("values"), list):
+            raise McpProtocolError(f"malformed completion/complete result: {result!r}")
+        return dict(result)
+
+    def set_log_level(self, level: str) -> dict[str, Any]:
+        result = self.request("logging/setLevel", {"level": str(level)})
+        if result is None:
+            return {}
+        if not isinstance(result, Mapping):
+            raise McpProtocolError(f"malformed logging/setLevel result: {result!r}")
+        return dict(result)
+
+    def _tool_result(self, name: str, result: Any) -> dict[str, Any]:
+        if not isinstance(result, Mapping):
+            raise McpProtocolError(f"malformed tools/call result: {result!r}")
+        return apply_structured_output(
+            dict(result), schema=self.tool_output_schemas.get(str(name)), validate=self.validate_structured,
+        )
+
+
+class McpStdioSession(_McpRequestMethods):
     """One live MCP stdio session: initialize -> tools/list -> nextCursor pages -> resources/list -> resources/subscribe -> prompts/list -> completion/complete -> logging/setLevel -> elicitation/create -> notifications/cancelled -> notifications/roots/list_changed -> notifications/progress -> notifications/tools/list_changed -> structuredContent."""
 
     def __init__(
@@ -715,35 +814,6 @@ class McpStdioSession:
         self.notify("notifications/roots/list_changed", {})
         self.roots_list_changed_sent.append(extract_root_uris(self.roots))
 
-    def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
-        params: dict[str, Any] = {}
-        resolved = str(cursor or "")
-        if resolved:
-            params["cursor"] = resolved
-        result = self.request("tools/list", params)
-        if not isinstance(result, Mapping) or not isinstance(result.get("tools"), list):
-            raise McpProtocolError(f"malformed tools/list result: {result!r}")
-        payload = dict(result)
-        self.tool_names, self.tool_output_schemas = remember_tool_catalog(payload)
-        self.tool_list_count += 1
-        self.last_tools_cursor = extract_next_cursor(payload)
-        return payload
-
-    def refresh_tools(self) -> dict[str, Any]:
-        """Re-list after ``notifications/tools/list_changed`` so a dynamic catalog is visible."""
-
-        return self.list_tools()
-
-    def paginate_tools(self, *, max_pages: int = MAX_LIST_PAGES) -> dict[str, Any]:
-        """Follow ``nextCursor`` until a page-two tool is part of the snapshot."""
-
-        payload = paginate_mcp_list(
-            self.list_tools, result_key="tools", max_pages=max_pages
-        )
-        self.tool_names, self.tool_output_schemas = remember_tool_catalog(payload)
-        self.last_tools_cursor = ""
-        return payload
-
     def call_tool(
         self,
         name: str,
@@ -760,35 +830,7 @@ class McpStdioSession:
             cancel_event=cancel_event,
             progress_token=progress_token,
         )
-        if not isinstance(result, Mapping):
-            raise McpProtocolError(f"malformed tools/call result: {result!r}")
-        return apply_structured_output(
-            dict(result),
-            schema=self.tool_output_schemas.get(str(name)),
-            validate=self.validate_structured,
-        )
-
-    def list_resources(self) -> dict[str, Any]:
-        result = self.request("resources/list", {})
-        if not isinstance(result, Mapping) or not isinstance(result.get("resources"), list):
-            raise McpProtocolError(f"malformed resources/list result: {result!r}")
-        return dict(result)
-
-    def list_resource_templates(self) -> dict[str, Any]:
-        result = self.request("resources/templates/list", {})
-        if not isinstance(result, Mapping) or not isinstance(
-            result.get("resourceTemplates"), list
-        ):
-            raise McpProtocolError(
-                f"malformed resources/templates/list result: {result!r}"
-            )
-        return dict(result)
-
-    def read_resource(self, uri: str) -> dict[str, Any]:
-        result = self.request("resources/read", {"uri": str(uri)})
-        if not isinstance(result, Mapping) or not isinstance(result.get("contents"), list):
-            raise McpProtocolError(f"malformed resources/read result: {result!r}")
-        return dict(result)
+        return self._tool_result(name, result)
 
     def subscribe_resource(self, uri: str) -> dict[str, Any]:
         """Watch ``uri`` so notifications/resources/updated can unlock it."""
@@ -815,52 +857,6 @@ class McpStdioSession:
                 f"malformed resources/unsubscribe result: {result!r}"
             )
         self.subscribed_uris = [item for item in self.subscribed_uris if item != resolved]
-        return dict(result)
-
-    def list_prompts(self) -> dict[str, Any]:
-        result = self.request("prompts/list", {})
-        if not isinstance(result, Mapping) or not isinstance(result.get("prompts"), list):
-            raise McpProtocolError(f"malformed prompts/list result: {result!r}")
-        return dict(result)
-
-    def get_prompt(self, name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        params: dict[str, Any] = {"name": str(name)}
-        if arguments:
-            params["arguments"] = dict(arguments)
-        result = self.request("prompts/get", params)
-        if not isinstance(result, Mapping) or not isinstance(result.get("messages"), list):
-            raise McpProtocolError(f"malformed prompts/get result: {result!r}")
-        return dict(result)
-
-    def complete(
-        self,
-        ref: Mapping[str, Any],
-        argument_name: str,
-        argument_value: str = "",
-    ) -> dict[str, Any]:
-        result = self.request(
-            "completion/complete",
-            {
-                "ref": dict(ref),
-                "argument": {
-                    "name": str(argument_name),
-                    "value": str(argument_value),
-                },
-            },
-        )
-        completion = result.get("completion") if isinstance(result, Mapping) else None
-        if not isinstance(result, Mapping) or not isinstance(completion, Mapping):
-            raise McpProtocolError(f"malformed completion/complete result: {result!r}")
-        if not isinstance(completion.get("values"), list):
-            raise McpProtocolError(f"malformed completion/complete result: {result!r}")
-        return dict(result)
-
-    def set_log_level(self, level: str) -> dict[str, Any]:
-        result = self.request("logging/setLevel", {"level": str(level)})
-        if result is None:
-            return {}
-        if not isinstance(result, Mapping):
-            raise McpProtocolError(f"malformed logging/setLevel result: {result!r}")
         return dict(result)
 
     def kill(self) -> None:
