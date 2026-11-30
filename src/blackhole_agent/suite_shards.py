@@ -174,6 +174,7 @@ class _CaseWatch:
         self.failures: list[dict[str, str]] = []
         self.durations: dict[str, float] = {}
         self.active: tuple[int, str] | None = None
+        self.phase_reported = False
         self.started = 0.0
         self.worker_expired = False
 
@@ -198,6 +199,8 @@ class _CaseWatch:
                 continue
             if event == "result":
                 phase, outcome, duration = value
+                if self.active == (index, phase):
+                    self.phase_reported = True
                 nodeid = self.collection["nodeids"][index]
                 self.durations[nodeid] = self.durations.get(nodeid, 0.0) + duration
                 if outcome == "failed":
@@ -207,6 +210,7 @@ class _CaseWatch:
                 self.entered.add(index)
                 self.started = value
             self.active = None if event == "finished" else (index, event)
+            self.phase_reported = False
 
     def is_set(self) -> bool:
         self.refresh()
@@ -231,6 +235,18 @@ class _CaseWatch:
         return True
 
 
+def stalled_pytest_case(directory: Path) -> dict[str, str] | None:
+    try:
+        with (directory / "events").open("rb") as events:
+            watch = _CaseWatch(directory, events, None)
+            watch.refresh()
+            if watch.active is not None and not watch.phase_reported:
+                return watch.describe(*watch.active)
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        pass
+    return None
+
+
 def _run_shard(
     repo_root: Path,
     files: Sequence[Path],
@@ -243,7 +259,7 @@ def _run_shard(
 ) -> dict[str, Any]:
     started = time.monotonic()
     directory.mkdir()
-    shutil.copyfile(Path(__file__).with_name("_pytest_cases.py"), directory / "_blackhole_pytest_cases.py")
+    shutil.copyfile(Path(__file__).with_name("_promotion_pytest.py"), directory / "_blackhole_pytest_cases.py")
     command = [*pytest_command, "-q", "--durations=0", "-p", "_blackhole_pytest_cases",
                *(str(path.relative_to(repo_root)) for path in files)]
     env = dict(env, PYTHONPATH=os.pathsep.join(filter(None, (str(directory), env.get("PYTHONPATH")))),

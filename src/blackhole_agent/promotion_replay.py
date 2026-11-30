@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from blackhole_agent.process_capture import run_captured_process
+from blackhole_agent.suite_shards import stalled_pytest_case
 from blackhole_agent.validation_env import sync_locked_environment
 
 
@@ -119,7 +120,7 @@ def retain_rejected_pytest_snapshot(repo: Path, acceptance: dict, replays: list[
 
 def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
              context: list[str] | None = None, candidate_tree: str | None = None,
-             deadline: float = float("inf")) -> dict[str, Any]:
+             deadline: float = float("inf"), watch_timeout: bool = False) -> dict[str, Any]:
     result = {"tree": candidate_tree, "cases": {}} if candidate_tree else {"commit": revision, "cases": {}}
     try:
         with _checkout(repo, revision, timeout, candidate_tree=candidate_tree, deadline=deadline) as (tree, env, python):
@@ -132,7 +133,7 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
             env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
                        BLACKHOLE_DURABLE_ROOT=str(tree.parent / "state"))
             command = [str(python or sys.executable), "-I"]
-            request = dict(rows=rows, files=available, contextual=context is not None)
+            request = dict(rows=rows, files=available, contextual=context is not None, watch_timeout=watch_timeout)
             if python is None:
                 # Legacy receipts use installed tools, without editable .pth files.
                 command.append("-S")
@@ -142,9 +143,13 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
                 ])))
             output = tree.parent / "results.json"
             worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
-            process = run_captured_process([*command, str(worker), str(output)], input=json.dumps(request),
-                                           cwd=tree, env=env, timeout=min(timeout, deadline - time.monotonic()),
-                                           read_output=_output_tail)
+            try:
+                process = run_captured_process([*command, str(worker), str(output)], input=json.dumps(request),
+                                               cwd=tree, env=env, timeout=min(timeout, deadline - time.monotonic()),
+                                               read_output=_output_tail)
+            except subprocess.TimeoutExpired as exc:
+                return {**result, "error": f"pytest timed out after {exc.timeout:g} seconds", "timed_out": True,
+                        "active": stalled_pytest_case(tree.parent)}
             if output.is_file():
                 observed = json.loads(output.read_bytes())
                 if process.returncode in (0, 1, 5) or (process.returncode == 2 and observed.get("collection_errors")):
@@ -216,7 +221,14 @@ def _output_tail(stream: BinaryIO) -> str:
     return stream.read().decode("utf-8", "replace")
 
 
-def _attribution(target: dict, candidate: dict) -> str:
+def _attribution(target: dict, candidate: dict, *, archived_timeout: bool = False) -> str:
+    if archived_timeout:
+        return {
+            ("passed", "timed_out"): "introduced_timeout",
+            ("timed_out", "timed_out"): "inherited_timeout",
+            ("passed", "passed"): "not_reproduced",
+            ("timed_out", "passed"): "not_reproduced",
+        }.get((target["status"], candidate["status"]), "inconclusive")
     verified = {"passed", "failed"}
     if {target["status"], candidate["status"]} - verified or target.get("nodeid") != candidate.get("nodeid"):
         return "inconclusive"
@@ -228,6 +240,9 @@ def _attribution(target: dict, candidate: dict) -> str:
 
 
 def _case_observation(run: dict, row: str, phase: str) -> dict:
+    active = {"nodeid": row, "phase": phase}
+    if run.get("timed_out") and run.get("active") == active:
+        return {**active, "status": "timed_out"}
     if row in run["cases"]:
         node, phases = run["cases"][row]
         observation = {"nodeid": node, "phase": phase, "status": "not_run", **phases.get(phase, {})}
@@ -243,7 +258,9 @@ def _case_observation(run: dict, row: str, phase: str) -> dict:
     return {**context, "status": "unavailable" if "error" in run else "not_collected"}
 
 
-def _compare_cases(rows: list[tuple[str, str]], target: dict, candidate: dict) -> list[dict]:
+def _compare_cases(
+    rows: list[tuple[str, str]], target: dict, candidate: dict, *, archived_timeout: bool = False,
+) -> list[dict]:
     compared = {}
     for kind, row in rows:
         phases = ("setup", "teardown") if kind == "fixture" else (kind,)
@@ -257,8 +274,8 @@ def _compare_cases(rows: list[tuple[str, str]], target: dict, candidate: dict) -
         for phase, before, after in checks:
             old_node, new_node = before.get("nodeid"), after.get("nodeid")
             key = (phase, old_node, new_node) if old_node or new_node else (phase, row)
-            compared.setdefault(key, {"reported": row, "phase": phase, "outcome": _attribution(before, after),
-                                      "target": before, "candidate": after})
+            compared.setdefault(key, dict(reported=row, phase=phase, target=before, candidate=after,
+                                          outcome=_attribution(before, after, archived_timeout=archived_timeout)))
     return list(compared.values())
 
 
@@ -299,8 +316,16 @@ def _unbound_context(record: dict) -> tuple[Any, str, list[str], list[dict]]:
 
 def _failed_pytest_files(row: dict) -> list[str]:
     command = row.get("command")
-    if row.get("reproduced_exit_code") in (1, 2) and isinstance(command, str):
-        return _pytest_files(command)
+    files = _pytest_files(command) if isinstance(command, str) else []
+    if row.get("timed_out") is not True:
+        return files if row.get("reproduced_exit_code") in (1, 2) else []
+    witness = row.get("pytest_timeout")
+    if isinstance(witness, dict):
+        node, phase = witness.get("nodeid"), witness.get("phase")
+        if isinstance(node, str) and "::" in node and node.partition("::")[0] in files and phase in (
+            "setup", "call", "teardown",
+        ):
+            return files
     return []
 
 
@@ -362,21 +387,26 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate
             checks = promotion["health_checks"]
             target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
         identity = {"files": context} if context else {"pass_id": record.get("pass_id")}
-        failed = next((check for check in checks if check.get("returncode")), {})
+        failed = next((check for check in checks if check.get("returncode") or check.get("timed_out")), {})
         if failed.get("command") in (["ruff", "check", "."], ["uv", "run", "ruff", "check", "."]):
             with _checkout(repo, target_id, timeout) as old, _checkout(repo, candidate_id, timeout) as new:
                 before, after = (_observe_lint(*snapshot, timeout) for snapshot in (old, new))
                 return {"ok": True, **identity, "target": {"commit": target_id},
                         "candidate": {"commit": candidate_id}, "cases": [],
                         "lint": {"findings": _compare_lint(before, after, old[0], new[0])}}
+        archived_timeout = bool(context and failed.get("timed_out"))
+        if archived_timeout and isolate_node:
+            raise ValueError("timeout replay requires the full module selection")
         original = {}
-        for report in failed.get("pytest_failures") or ():
+        reports = (failed["pytest_timeout"],) if archived_timeout else failed.get("pytest_failures") or ()
+        for report in reports:
             phase, node = report["phase"], report["nodeid"]
             file = node.partition("::")[0]
             if phase in {"setup", "call", "teardown", "collection"} and file in (context or ()):
                 original.setdefault((phase, file if phase == "collection" else node), report)
         rows, candidate = list(original) or _failed_tests(checks), None
-        observe = partial(_observe, repo, candidate_id, timeout=timeout, candidate_tree=candidate_tree)
+        observe = partial(_observe, repo, candidate_id, timeout=timeout, candidate_tree=candidate_tree,
+                          watch_timeout=archived_timeout)
         if isolate_node:
             isolation = _isolate_modules(isolate_node, context, rows, partial(observe, deadline=time.monotonic() + timeout))
             return {**identity, "candidate": {"tree": candidate_tree}, "cases": [], "module_isolation": isolation,
@@ -393,9 +423,9 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate
         elif not rows:
             raise ValueError("no named pytest failures or supported Ruff check in the recorded summary")
         selections = list(dict.fromkeys(row for _, row in rows))
-        target = _observe(repo, target_id, selections, timeout, context=context)
+        target = _observe(repo, target_id, selections, timeout, context=context, watch_timeout=archived_timeout)
         candidate = candidate or observe(selections, context=context)
-        cases = _compare_cases(rows, target, candidate)
+        cases = _compare_cases(rows, target, candidate, archived_timeout=archived_timeout)
         for case in cases:
             occurrence = original.get((case["phase"], case["reported"]))
             if occurrence is not None:

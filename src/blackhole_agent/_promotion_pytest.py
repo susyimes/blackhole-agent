@@ -1,11 +1,22 @@
-"""Private isolated pytest worker for an archived promotion."""
+"""Private pytest worker and hook plugin for shard and validation replay."""
 
 import hashlib
 import json
 import os
 import sys
+import time
+from collections import defaultdict, deque
 from contextlib import suppress
 from pathlib import Path
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin)
+    if "libraries" in request:
+        # On Python 3.10–3.13, -S also hides the legacy environment's prefixes.
+        sys.prefix, sys.exec_prefix = request["prefix"], request["exec_prefix"]
+        sys.path.extend(request["libraries"])
+
+import pytest  # noqa: E402
 
 
 def _normalize(detail, tree):
@@ -18,14 +29,98 @@ def _fingerprint(detail):
     return hashlib.sha256(detail.encode("utf-8")).hexdigest()
 
 
-def pytest_configure():
-    # A pytest subprocess launched by a test is a separate invocation.
-    plugins = os.environ.get("PYTEST_PLUGINS", "").split(",")
-    os.environ["PYTEST_PLUGINS"] = ",".join(plugin for plugin in plugins if plugin != __name__)
+def pytest_configure(config):
+    limit = 0
+    if __name__ == "_blackhole_pytest_cases":
+        limit = float(os.environ.get("_BLACKHOLE_CASE_DEADLINE") or 0)
+    else:
+        # A pytest subprocess launched by a test is a separate invocation.
+        plugins = os.environ.get("PYTEST_PLUGINS", "").split(",")
+        os.environ["PYTEST_PLUGINS"] = ",".join(plugin for plugin in plugins if plugin != __name__)
+    _register_phases(config, Path(__file__).resolve().parent, limit)
+
+
+def _register_phases(config, directory, limit=0):
+    parallel = config.getoption("numprocesses", default=0) or config.getoption("dist", default="no") != "no"
+    if parallel or hasattr(config, "workerinput"):
+        if limit:
+            raise pytest.UsageError("Blackhole case deadlines require serial pytest execution")
+        return
+    config.pluginmanager.register(_Cases(directory, limit))
+
+
+class _Cases:
+    def __init__(self, directory, limit):
+        self.directory = directory
+        self.events = (directory / "events").open("a", encoding="ascii", buffering=1)
+        self.positions = defaultdict(deque)
+        self.current = None
+        self.limit = limit
+        self.deadline = 0.0
+
+    def pytest_unconfigure(self):
+        self.events.close()
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_collection_modifyitems(self, config, items):
+        yield  # Observe the final selection, including -k, marks and parametrization.
+        collection = self.directory / "collection.json"
+        names = [item.nodeid for item in items]
+        if collection.exists():
+            if names != json.loads(collection.read_bytes())["nodeids"]:
+                raise pytest.UsageError("pytest collection changed during timeout recovery")
+            recovery = json.loads((self.directory / "recovery.json").read_bytes())
+            entered = set(recovery["entered"])
+            if config.option.maxfail:
+                config.option.maxfail -= recovery["failures"]
+        else:
+            collection.write_text(json.dumps({"nodeids": names, "maxfail": config.option.maxfail}), encoding="ascii")
+            entered = set()
+        for i, item in enumerate(items):
+            if i not in entered:
+                self.positions[item].append(i)
+        if entered:
+            config.hook.pytest_deselected(items=[item for i, item in enumerate(items) if i in entered])
+            items[:] = [item for i, item in enumerate(items) if i not in entered]
+
+    def record(self, event, value):
+        print(json.dumps([self.current, event, value]), file=self.events)
+
+    def next_phase(self, phase):
+        now = time.monotonic()
+        if self.limit and now >= self.deadline:
+            # The old phase overran between parent polls. Stop before entering another phase.
+            self.record("expired", None)
+            os._exit(124)
+        self.record(phase, now)
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_protocol(self, item):
+        self.current = self.positions[item].popleft()
+        started = time.monotonic()
+        self.deadline = started + self.limit
+        self.record("setup", started)
+        yield
+        self.next_phase("finished")
+        self.current = None
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_call(self):
+        self.next_phase("call")
+        yield
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_teardown(self):
+        self.next_phase("teardown")
+        yield
+
+    def pytest_runtest_logreport(self, report):
+        if self.current is not None:
+            self.record("result", (report.when, report.outcome, report.duration))
 
 
 def _record_failure(report, phase):
-    if report.failed and not hasattr(report, "wasxfail"):
+    if __name__ == "_blackhole_validation_pytest_report" and report.failed and not hasattr(report, "wasxfail"):
         output = Path(__file__).with_suffix(".jsonl")
         crash = getattr(report.longrepr, "reprcrash", None)
         message = crash.message if crash is not None else str(report.longrepr)
@@ -45,12 +140,17 @@ def pytest_runtest_logreport(report):
 
 
 class RecordedCases:
-    def __init__(self, rows, contextual):
+    def __init__(self, rows, contextual, watchdog_directory):
         self.contextual = contextual
+        self.watchdog_directory = watchdog_directory
         self.discover = contextual and not rows
         self.rows = [row for row in rows if "::" in row]
         self.modules = dict.fromkeys(row for row in rows if "::" not in row)
         self.selected, self.pending, self.cases, self.collection_errors = {}, {}, {}, {}
+
+    def pytest_configure(self, config):
+        if self.watchdog_directory is not None:
+            _register_phases(config, self.watchdog_directory)
 
     def pytest_collectreport(self, report):
         if report.nodeid in self.modules:
@@ -122,17 +222,11 @@ class RecordedCases:
         return {"cases": self.cases, **({"collection_errors": errors} if errors else {})}
 
 
-def main():
-    request = json.load(sys.stdin)
-    if "libraries" in request:
-        # On Python 3.10–3.13, -S also hides the legacy environment's prefixes.
-        sys.prefix, sys.exec_prefix = request["prefix"], request["exec_prefix"]
-        sys.path.extend(request["libraries"])
-    import pytest
-
+def main(request):
     tree = Path.cwd()
     sys.path[:0] = [str(tree / "src"), str(tree)]
-    cases = RecordedCases(request["rows"], request["contextual"])
+    output = Path(sys.argv[1])
+    cases = RecordedCases(request["rows"], request["contextual"], output.parent if request.get("watch_timeout") else None)
     args = ["-q"]
     if not cases.contextual:
         args += ["--rootdir", str(tree), "--color=no", "--tb=line", "-p", "no:cacheprovider",
@@ -140,9 +234,9 @@ def main():
         if not cases.rows:
             args.append("--collect-only")
     code = pytest.main([*args, "--", *request["files"]], plugins=[cases])
-    Path(sys.argv[1]).write_text(json.dumps(cases.results()), encoding="ascii")
+    output.write_text(json.dumps(cases.results()), encoding="ascii")
     return code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(request))

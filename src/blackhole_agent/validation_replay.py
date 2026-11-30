@@ -150,6 +150,7 @@ def failure_output_writer(turn_dir: Path) -> FailureOutputWriter:
 def observe_pytest_validation(command: str, environment: dict[str, str], receipt: dict[str, Any]):
     """Capture phase reports from the exact replay subprocess, even without a terminal summary."""
     from blackhole_agent.promotion_replay import _pytest_files
+    from blackhole_agent.suite_shards import stalled_pytest_case
 
     if replay_failure_archive.get() is None or not _pytest_files(command):
         yield environment
@@ -166,6 +167,10 @@ def observe_pytest_validation(command: str, environment: dict[str, str], receipt
         plugins = ",".join(filter(None, (environment.get("PYTEST_PLUGINS"), plugin.stem)))
         try:
             yield {**environment, "PYTHONPATH": path, "PYTEST_PLUGINS": plugins}
+        except subprocess.TimeoutExpired:
+            if active := stalled_pytest_case(Path(directory)):
+                receipt["pytest_timeout"] = active
+            raise
         finally:
             with suppress(OSError, ValueError):
                 lines = plugin.with_suffix(".jsonl").read_bytes().splitlines()
