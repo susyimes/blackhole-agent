@@ -735,6 +735,11 @@ normalizing temporary checkout paths. Missing modules or tests, skips, setup err
 yield `inconclusive`. The command exits zero when it can classify every entry. `--shard-timeout`
 limits each run.
 
+The same command accepts a rejected Unbound `turn.json` with a recorded baseline and candidate
+tree. For a failed `python -m pytest [-q] FILE...` replay, it runs the original file selection in
+order at both snapshots and reports the original named failures in that context. The candidate
+tree can be replayed after rollback while its Git objects are still available.
+
 For a failed `ruff check .` or `uv run ruff check .`, replay runs Ruff with each
 revision's lint configuration. `lint.findings` reports new diagnostics as `introduced`, a
 matching diagnostic on an unchanged source span as `inherited` even if line numbers shifted,

@@ -17,10 +17,12 @@ def _fingerprint(detail):
 
 
 class RecordedCases:
-    def __init__(self, rows):
+    def __init__(self, rows, contextual):
         self.rows = [row for row in rows if "::" in row]
         self.modules = dict.fromkeys(row for row in rows if "::" not in row)
         self.selected = {}
+        self.wanted = set()
+        self.contextual = contextual
         self.outcomes = {}
         self.finished = set()
         self.collection_errors = {}
@@ -44,11 +46,14 @@ class RecordedCases:
                 self.selected[row] = row
             elif len(matches) == 1:
                 self.selected[row] = matches[0]
-        wanted = set(self.selected.values())
-        session.config.hook.pytest_deselected(items=[item for item in items if item.nodeid not in wanted])
-        items[:] = [item for item in items if item.nodeid in wanted]
+        self.wanted = set(self.selected.values())
+        if not self.contextual:
+            session.config.hook.pytest_deselected(items=[item for item in items if item.nodeid not in self.wanted])
+            items[:] = [item for item in items if item.nodeid in self.wanted]
 
     def pytest_runtest_logreport(self, report):
+        if report.nodeid not in self.wanted:
+            return
         outcome = {"status": report.outcome}
         if hasattr(report, "wasxfail"):
             outcome["status"] = "xfail"
@@ -70,7 +75,8 @@ class RecordedCases:
         self.outcomes.setdefault(report.nodeid, {})[report.when] = outcome
 
     def pytest_runtest_logfinish(self, nodeid):
-        self.finished.add(nodeid)
+        if nodeid in self.wanted:
+            self.finished.add(nodeid)
 
     def results(self):
         cases = {row: (node, self.outcomes[node]) for row, node in self.selected.items()
@@ -99,11 +105,14 @@ def main():
 
     tree = Path.cwd()
     sys.path[:0] = [str(tree / "src"), str(tree)]
-    cases = RecordedCases(request["rows"])
-    mode = [] if cases.rows else ["--collect-only"]
-    code = pytest.main(["--rootdir", str(tree), "--color=no", "-q", "--tb=line", "-p", "no:cacheprovider",
-                        "--continue-on-collection-errors", *mode, "-o", "addopts=", "--", *request["files"]],
-                       plugins=[cases])
+    cases = RecordedCases(request["rows"], request["contextual"])
+    args = ["-q"]
+    if not cases.contextual:
+        args += ["--rootdir", str(tree), "--color=no", "--tb=line", "-p", "no:cacheprovider",
+                 "--continue-on-collection-errors", "-o", "addopts="]
+        if not cases.rows:
+            args.append("--collect-only")
+    code = pytest.main([*args, "--", *request["files"]], plugins=[cases])
     Path(sys.argv[1]).write_text(json.dumps(cases.results()), encoding="ascii")
     return code
 

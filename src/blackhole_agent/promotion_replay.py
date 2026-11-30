@@ -1,10 +1,11 @@
-"""Compare failed pytest and Ruff promotion checks at the recorded revisions."""
+"""Compare failed promotion and Unbound validation checks at their recorded revisions."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import sysconfig
@@ -19,6 +20,14 @@ from blackhole_agent.validation_env import sync_locked_environment
 
 
 _SUMMARY_ROW = re.compile(r"(?P<kind>FAILED|ERROR) (?P<file>[^:]+\.py)(?P<case>::.+)?(?: - .*)?")
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_CHECKOUT_TIMEOUT = 15 * 60
+
+
+def _relative_test_file(name: str) -> bool:
+    parts = name.lower().split("/")
+    return (name.endswith(".py") and not name.startswith(("-", "@")) and ":" not in name and "\0" not in name
+            and not {"", ".", "..", ".git"}.intersection(parts))
 
 
 def _failed_tests(checks: list[dict]) -> list[tuple[str, str]]:
@@ -34,7 +43,7 @@ def _failed_tests(checks: list[dict]) -> list[tuple[str, str]]:
             if not in_summary or not (match := _SUMMARY_ROW.fullmatch(line)):
                 continue
             file, case = match["file"].replace("\\", "/"), match["case"] or ""
-            if file.startswith(("-", "@")) or "\0" in file or {"", ".", "..", ".git"}.intersection(file.lower().split("/")):
+            if not _relative_test_file(file):
                 continue
             phase = "call" if match["kind"] == "FAILED" else "fixture" if case else "collection"
             if phase != "call" or case:
@@ -42,14 +51,15 @@ def _failed_tests(checks: list[dict]) -> list[tuple[str, str]]:
     return list(summaries)
 
 
-def _git(cwd: Path, env: dict[str, str], *args: str) -> None:
-    subprocess.run(["git", "-c", "core.longpaths=true", *args], cwd=cwd, env=env,
-                   check=True, capture_output=True, timeout=120)
+def _git(cwd: Path, env: dict[str, str], *args: str, timeout: float = 120) -> str:
+    result = run_captured_process(["git", "-c", "core.longpaths=true", *args], cwd=cwd, env=env, timeout=timeout)
+    result.check_returncode()
+    return result.stdout.strip()
 
 
 @contextmanager
-def _checkout(repo: Path, revision: str, timeout: float):
-    if not isinstance(revision, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
+def _checkout(repo: Path, revision: str, timeout: float, *, candidate_tree: str | None = None):
+    if not isinstance(revision, str) or not _OBJECT_ID.fullmatch(revision):
         raise ValueError("missing full commit ID in promotion receipt")
     with tempfile.TemporaryDirectory(prefix="blackhole-promotion-") as directory:
         scratch = Path(directory).resolve()
@@ -59,7 +69,16 @@ def _checkout(repo: Path, revision: str, timeout: float):
         _git(repo, env, "clone", "--quiet", "--local", "--shared", "--no-checkout", "--no-tags", "--origin", "origin",
              "--single-branch", "--", str(repo), str(tree))
         _git(tree, env, "remote", "remove", "origin")
-        _git(tree, env, "-c", f"core.hooksPath={scratch / 'no-hooks'}", "checkout", "--quiet", "--detach", revision)
+        checkout = revision
+        if candidate_tree is not None:
+            if _git(tree, env, "cat-file", "-t", candidate_tree) != "tree":
+                raise ValueError("missing candidate tree in validation receipt")
+            checkout = _git(tree, env, "-c", "user.name=Replay", "-c", "user.email=replay@example.invalid",
+                            "-c", "commit.gpgSign=false", "commit-tree", candidate_tree, "-p", revision,
+                            "-m", "Temporary validation replay")
+        _git(tree, env, "-c", f"core.hooksPath={scratch / 'no-hooks'}",
+             "-c", f"checkout.workers={min(4, os.cpu_count() or 1)}", "checkout", "--quiet", "--detach", checkout,
+             timeout=_CHECKOUT_TIMEOUT)
         python = None
         if (tree / "uv.lock").is_file():
             python = sync_locked_environment(tree, scratch, env, timeout, options=("--all-extras",),
@@ -69,22 +88,26 @@ def _checkout(repo: Path, revision: str, timeout: float):
 
 def _error_detail(exc: BaseException) -> str:
     if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
-        return exc.stderr.decode("utf-8", "replace")[-1000:]
+        detail = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else exc.stderr
+        return detail[-1000:]
     return str(exc)
 
 
-def _observe(repo: Path, revision: str, rows: list[str], timeout: float) -> dict[str, Any]:
-    result = {"commit": revision, "cases": {}}
+def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
+             context: list[str] | None = None, candidate_tree: str | None = None) -> dict[str, Any]:
+    result = {"tree": candidate_tree, "cases": {}} if candidate_tree else {"commit": revision, "cases": {}}
     try:
-        with _checkout(repo, revision, timeout) as (tree, env, python):
-            files = dict.fromkeys(row.partition("::")[0] for row in rows)
+        with _checkout(repo, revision, timeout, candidate_tree=candidate_tree) as (tree, env, python):
+            files = context if context is not None else list(dict.fromkeys(row.partition("::")[0] for row in rows))
             available = [name for name in files if (tree / name).is_file() and (tree / name).resolve().is_relative_to(tree)]
+            if context is not None and available != files:
+                raise ValueError("an original pytest file is unavailable at this revision")
             if not available:
                 return {**result, "detail": "recorded test files absent at this revision"}
             env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
                        BLACKHOLE_DURABLE_ROOT=str(tree.parent / "state"))
             command = [str(python or sys.executable), "-I"]
-            request = dict(rows=rows, files=available)
+            request = dict(rows=rows, files=available, contextual=context is not None)
             if python is None:
                 # Legacy receipts use installed tools, without editable .pth files.
                 command.append("-S")
@@ -211,30 +234,69 @@ def _compare_cases(rows: list[tuple[str, str]], target: dict, candidate: dict) -
     return list(compared.values())
 
 
+def _pytest_files(command: str) -> list[str]:
+    """Interpret the recorded file selection as data, with no shell or pytest options from the receipt."""
+    if re.search(r"[\x00\r\n;&|<>^%$`*?]", command):
+        return []
+    args = shlex.split(command.replace("\\", "/"))
+    if not args or not re.fullmatch(r"(?:\./)?(?:\.venv/(?:Scripts|bin)/)?python(?:\.exe)?", args[0], re.I):
+        return []
+    if args[1:3] != ["-m", "pytest"]:
+        return []
+    files = args[3:]
+    if files[:1] == ["-q"]:
+        files = files[1:]
+    if files[:1] == ["--"]:
+        files = files[1:]
+    return files if all(map(_relative_test_file, files)) else []
+
+
+def _unbound_context(record: dict) -> tuple[Any, str, list[str], list[dict]]:
+    gate = record["milestone_gate"]
+    if gate.get("accepted") is not False or not gate.get("requested"):
+        raise ValueError("expected a rejected Unbound milestone receipt")
+    replays = gate["validation_replay"]
+    snapshot = next((row for row in replays if row.get("command") == "controller:behavior-acceptance"), {})
+    revision, tree = snapshot.get("baseline_commit"), snapshot.get("candidate_tree")
+    if not revision or not isinstance(tree, str) or not _OBJECT_ID.fullmatch(tree):
+        raise ValueError("receipt has no recorded baseline commit and candidate tree")
+    for row in replays:
+        command = row.get("command")
+        if row.get("reproduced_exit_code") == 1 and isinstance(command, str) and (files := _pytest_files(command)):
+            return revision, tree, files, [{**row, "returncode": 1}]
+    raise ValueError("no failed standalone 'python -m pytest [-q] FILE...' replay in receipt")
+
+
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120) -> dict[str, Any]:
-    """Compare observations in two private checkouts of the recorded commits."""
+    """Compare observations in two private checkouts of the recorded snapshots."""
     repo = repo.resolve()
     try:
         record = json.loads(receipt.read_text(encoding="utf-8-sig"))
-        promotion = record["promotion_result"]
-        checks = promotion["health_checks"]
-        target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
-        pass_id = record.get("pass_id")
+        context = candidate_tree = None
+        if "milestone_gate" in record:
+            target_id, candidate_tree, context, checks = _unbound_context(record)
+            candidate_id = target_id
+        else:
+            promotion = record["promotion_result"]
+            checks = promotion["health_checks"]
+            target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
+        identity = {"files": context} if context else {"pass_id": record.get("pass_id")}
         failed = next((check for check in checks if check.get("returncode")), {})
         if failed.get("command") in (["ruff", "check", "."], ["uv", "run", "ruff", "check", "."]):
             with _checkout(repo, target_id, timeout) as old, _checkout(repo, candidate_id, timeout) as new:
                 before, after = (_observe_lint(*snapshot, timeout) for snapshot in (old, new))
-                return {"ok": True, "pass_id": pass_id, "target": {"commit": target_id},
+                return {"ok": True, **identity, "target": {"commit": target_id},
                         "candidate": {"commit": candidate_id}, "cases": [],
                         "lint": {"findings": _compare_lint(before, after, old[0], new[0])}}
         rows = _failed_tests(checks)
         if not rows:
-            raise ValueError("no named pytest failures or supported Ruff check in the pre-merge health summary")
+            raise ValueError("no named pytest failures or supported Ruff check in the recorded summary")
         selections = list(dict.fromkeys(row for _, row in rows))
-        target, candidate = (_observe(repo, revision, selections, timeout) for revision in (target_id, candidate_id))
+        target = _observe(repo, target_id, selections, timeout, context=context)
+        candidate = _observe(repo, candidate_id, selections, timeout, context=context, candidate_tree=candidate_tree)
         cases = _compare_cases(rows, target, candidate)
         del target["cases"], candidate["cases"]
-        return {"ok": all(case["outcome"] != "inconclusive" for case in cases), "pass_id": pass_id,
+        return {"ok": all(case["outcome"] != "inconclusive" for case in cases), **identity,
                 "target": target, "candidate": candidate, "cases": cases}
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": _error_detail(exc), "cases": []}
