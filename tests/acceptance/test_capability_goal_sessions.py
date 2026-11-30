@@ -10,18 +10,23 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from threading import Barrier, Thread
 
 TOKEN = "session-fixture"
 PREPARE = "capability.absorbed-prepare"
 TOOL_HEADER = """import json, os, sys, time
 from pathlib import Path
-effects = Path(os.environ['BLACKHOLE_EFFECT_DIR'])
+effects = Path(os.environ.get('BLACKHOLE_EFFECT_DIR', '.'))
 """
 PREPARE_TOOL = TOOL_HEADER + """
-label = json.load(sys.stdin)['label']
-(effects / ('prepared-' + label)).touch()
+payload = json.load(sys.stdin)
+label = payload['label']
+if payload.get('hold_reproof'):
+    while not Path('release-proof').exists():
+        time.sleep(0.02)
+if os.environ.get('BLACKHOLE_EFFECT_DIR'):
+    (effects / ('prepared-' + label)).touch()
 print(json.dumps({'ticket': label.upper()}))
 """
 FINISH_TOOL = TOOL_HEADER + """
@@ -53,6 +58,8 @@ def install_tools(root):
         (tool / "tool.py").write_text(source, encoding="utf-8")
         cases = [{"input": {needs: val}, "expect": {gives: val.upper() if slug == "prepare" else val + "!"}}
                  for val in ("QUICK", "FAST")]
+        if slug == "prepare":
+            cases[0]["input"]["hold_reproof"] = True
         manifest = {"schema_version": 1, "slug": slug, "name": slug, "command": ["python", "tool.py"],
                     "requires": [needs], "provides": [gives], "cases": cases}
         (tool / "absorption.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -61,7 +68,7 @@ def install_tools(root):
 
 
 @contextmanager
-def server(root):
+def server(root, ready_timeout=15):
     import blackhole_agent
 
     env = {**os.environ, "PYTHONPATH": str(Path(blackhole_agent.__file__).resolve().parents[1])}
@@ -75,15 +82,15 @@ def server(root):
         try:
             ready = Queue()
             Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True).start()
-            yield json.loads(ready.get(timeout=15))["listening"], process
+            yield json.loads(ready.get(timeout=ready_timeout))["listening"], process
         finally:
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=10)
 
 
-def request(port, method, path, data=None):
-    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=8)) as client:
+def request(port, method, path, data=None, *, timeout=10):
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)) as client:
         headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
         client.request(method, path, None if data is None else json.dumps(data), headers)
         response = client.getresponse()
@@ -110,7 +117,7 @@ def until(read, ready, seconds=5):
 
 
 def observe(root, stack, observed):
-    from blackhole_agent.capability_service import INVOKE_TIMEOUT_SECONDS
+    from blackhole_agent.capability_service import INVOKE_TIMEOUT_SECONDS, record_resource_quarantine
 
     install_tools(root)
     effects = root / ".blackhole-agent" / "invocation-artifacts"
@@ -208,6 +215,19 @@ def observe(root, stack, observed):
         }
 
     preserved = get(other, waiting)
+    record_resource_quarantine(root, PREPARE, {"resource": "memory", "reason": "re-proof fixture"})
+
+    def listing(port):
+        code, body = request(port, "GET", "/sessions", timeout=3)
+        return {row["session_id"]: row["status"] for row in body["sessions"]} if code == 200 else code
+
+    def streamed():
+        with events(other, waiting) as stream:
+            return next(stream)
+
+    def replica():
+        with server(root, ready_timeout=5) as (started, _):
+            return listing(started)
 
     def answer(port):
         barrier.wait(timeout=5)
@@ -216,8 +236,27 @@ def observe(root, stack, observed):
         except (OSError, http.client.HTTPException):
             return 0
 
-    with ThreadPoolExecutor(2) as clients:
-        answers = sorted(clients.map(answer, (peer, other)))
+    with ThreadPoolExecutor(6) as clients:
+        inputs = [clients.submit(answer, port) for port in (peer, other)]
+        try:
+            def proving():
+                return request(other, "GET", "/health")[1]["inflight"]
+
+            if not until(proving, bool):
+                raise RuntimeError("input did not start supervised tool re-proof")
+            checks = {"listing": lambda: listing(other), "replica": replica, "events": streamed,
+                      "detail": lambda: request(other, "GET", waiting, timeout=3)[1]["session_digest"]}
+            pending = {name: clients.submit(check) for name, check in checks.items()}
+            overlap = {}
+            for name, check in pending.items():
+                try:
+                    overlap[name] = check.result(timeout=9)
+                except (TimeoutError, Empty):
+                    overlap[name] = "blocked"
+            observed["during_reproof"] = overlap
+        finally:
+            (root / "capabilities/absorbed/prepare/release-proof").touch()
+        answers = sorted(result.result() for result in inputs)
     answered = settled(other, waiting)
     observed["input_effects"] = len(markers("prepared-quick"))
     solve_code, direct = request(other, "POST", "/solve", {"initial_state": {"label": "quick"}, "goal": ["answer"]})
@@ -227,8 +266,13 @@ def observe(root, stack, observed):
         "solve_http": solve_code, "direct_solved": direct.get("solved"), "has_plan_digest": bool(answered["plan_digest"]),
         "same_plan": answered["plan"] == direct.get("plan"),
         "same_results": len(digests) == 2 and digests == [s["response_digest"] for s in direct.get("steps", [])],
+        "healed_once": [entry["reinstated"] for entry in answered["healing"]] == [True],
     }
 
+    expected_listing = {path.rsplit("/", 1)[1]: status for path, status in (
+        (waiting, "awaiting_input"), (live, "solved"), (independent, "solved"),
+        (cancel, "cancelled"), (interrupted, "solved"),
+    )}
     return observed == {
         "elicited": {"status": "awaiting_input", "pending_keys": ["label"], "key_consumers": {"label": PREPARE}, "steps": []},
         "live_status": "running", "independent": {"answer": "FAST!"}, "live_resume_http": 409,
@@ -238,9 +282,11 @@ def observe(root, stack, observed):
         "recovered": {"outcome": {"answer": "RECOVER!"}, "steps": 2, "checkpoint_preserved": True,
                       "prepare_effects": 1, "finish_effects": 1},
         "input_effects": 1,
+        "during_reproof": {"listing": expected_listing, "replica": expected_listing,
+                           "events": "awaiting_input", "detail": preserved["session_digest"]},
         "interactive": {"preserved": "awaiting_input", "input_http": [200, 409], "outcome": {"answer": "QUICK!"},
                         "solve_http": 200, "direct_solved": True, "has_plan_digest": True,
-                        "same_plan": True, "same_results": True},
+                        "same_plan": True, "same_results": True, "healed_once": True},
     }
 
 

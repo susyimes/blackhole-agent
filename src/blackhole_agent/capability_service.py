@@ -3069,7 +3069,7 @@ def build_server(
                 if not initial and record["status"] in TERMINAL_STATUSES and after == len(record["transitions"]) - 1:
                     _response_headers(self, 204, None, None)
                     return
-                listener = sessions.subscribe_events(events_id, coalesce=True)
+                listener = sessions.subscribe_events(events_id)
                 try:
                     release_request_deadline(self)
                     _response_headers(self, 200, "text/event-stream", None,
@@ -3085,10 +3085,9 @@ def build_server(
                             initial = False
                         if record["status"] in TERMINAL_STATUSES:
                             break
-                        try:
-                            record = listener.get(timeout=0.5)
-                        except queue.Empty:
-                            record = sessions.get_session(events_id)["session"]
+                        listener.wait(timeout=0.5)  # The timeout also discovers commits by other replicas.
+                        listener.clear()
+                        record = sessions.get_session(events_id)["session"]
                 except (OSError, InvocationError):
                     return
                 finally:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib import request as urlrequest
 from urllib.error import HTTPError
@@ -43,7 +43,7 @@ print(json.dumps({'marker_done': True}))
 """
 
 
-def _write_tool(root: Path, slug: str, source: str, requires: list, provides: list) -> None:
+def _write_tool(root: Path, slug: str, source: str, requires: list, provides: list, *, cases=None) -> None:
     tool_dir = root / "capabilities" / "absorbed" / slug
     tool_dir.mkdir(parents=True)
     (tool_dir / "tool.py").write_text(source, encoding="utf-8")
@@ -54,7 +54,7 @@ def _write_tool(root: Path, slug: str, source: str, requires: list, provides: li
         "command": ["python", "tool.py"],
         "requires": requires,
         "provides": provides,
-        "cases": [
+        "cases": cases if cases is not None else [
             {
                 "input": {key: value for key in requires},
                 "expect": {key: "x" for key in provides},
@@ -66,21 +66,7 @@ def _write_tool(root: Path, slug: str, source: str, requires: list, provides: li
 
 
 def _ledger_entry(capability_id: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": capability_id,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
+    return {"id": capability_id, "last_proof_exit_code": 0}
 
 
 def _fixture_root(base: Path, *, with_sleeper: bool = False) -> Path:
@@ -117,16 +103,23 @@ def _request(method: str, url: str, payload: dict | None = None) -> tuple[int, o
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
+@contextmanager
+def _running_server(root: Path):
+    with build_server(root, port=0) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{httpd.server_address[1]}"
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=10)
+
+
 @pytest.fixture()
 def server(tmp_path: Path):
     root = _fixture_root(tmp_path, with_sleeper=True)
-    httpd = build_server(root, port=0)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    yield root, f"http://127.0.0.1:{httpd.server_address[1]}"
-    httpd.shutdown()
-    httpd.server_close()
-    thread.join(timeout=10)
+    with _running_server(root) as base:
+        yield root, base
 
 
 def _wait_status(base: str, session_id: str, wanted: set[str], timeout: float = 30.0) -> dict:
@@ -211,25 +204,9 @@ _HEALER = (
 
 
 def _write_healable_tool(root: Path) -> str:
-    tool_dir = root / "capabilities" / "absorbed" / "heal-reverser"
-    tool_dir.mkdir(parents=True)
-    (tool_dir / "tool.py").write_text(_HEALER, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "heal-reverser",
-                "name": "fixture heal-reverser",
-                "command": ["python", "tool.py"],
-                "requires": ["raw_text"],
-                "provides": ["healed_text"],
-                "cases": [
-                    {"input": {"raw_text": "ab"}, "expect": {"healed_text": "ba"}},
-                    {"input": {"raw_text": "cd"}, "expect": {"healed_text": "dc"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
+    _write_tool(
+        root, "heal-reverser", _HEALER, ["raw_text"], ["healed_text"],
+        cases=[{"input": {"raw_text": value}, "expect": {"healed_text": value[::-1]}} for value in ("ab", "cd")],
     )
     capability_id = "capability.absorbed-heal-reverser"
     ledger_path = root / "capabilities" / "ledger.json"
@@ -469,33 +446,17 @@ def test_session_listing(server) -> None:
 
 def test_sessions_survive_restart(tmp_path: Path) -> None:
     root = _fixture_root(tmp_path)
-    httpd = build_server(root, port=0)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    base = f"http://127.0.0.1:{httpd.server_address[1]}"
-    _, created = _request("POST", f"{base}/sessions", {"initial_state": {}, "goal": ["loud_text"]})
+    with _running_server(root) as base:
+        _, created = _request("POST", f"{base}/sessions", {"initial_state": {}, "goal": ["loud_text"]})
     session_id = created["session"]["session_id"]
-    digest_before = created["session"]["session_digest"]
-    httpd.shutdown()
-    httpd.server_close()
-    thread.join(timeout=10)
-
-    httpd2 = build_server(root, port=0)
-    thread2 = threading.Thread(target=httpd2.serve_forever, daemon=True)
-    thread2.start()
-    base2 = f"http://127.0.0.1:{httpd2.server_address[1]}"
-    try:
-        status, body = _request("GET", f"{base2}/sessions/{session_id}")
+    with _running_server(root) as base:
+        status, body = _request("GET", f"{base}/sessions/{session_id}")
         assert status == 200
         assert body["session"]["status"] == "awaiting_input"
-        assert body["session"]["session_digest"] == digest_before
-        _request("POST", f"{base2}/sessions/{session_id}/input", {"input": {"raw_text": "blackhole"}})
-        final = _wait_status(base2, session_id, {"solved"})
+        assert body["session"]["session_digest"] == created["session"]["session_digest"]
+        _request("POST", f"{base}/sessions/{session_id}/input", {"input": {"raw_text": "blackhole"}})
+        final = _wait_status(base, session_id, {"solved"})
         assert final["outcome"] == {"loud_text": "ELOHKCALB"}
-    finally:
-        httpd2.shutdown()
-        httpd2.server_close()
-        thread2.join(timeout=10)
 
 
 def test_interrupted_session_resumes_after_restart(tmp_path: Path) -> None:
@@ -521,21 +482,13 @@ def test_interrupted_session_resumes_after_restart(tmp_path: Path) -> None:
     reloaded = manager.get_session(record["session_id"])["session"]
     assert reloaded["status"] == "interrupted"
 
-    httpd = build_server(root, port=0)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    base = f"http://127.0.0.1:{httpd.server_address[1]}"
-    try:
-        status, body = _request("POST", f"{base}/sessions/{record['session_id']}/resume", {"input": {}})
+    with _running_server(root) as base:
+        status, _ = _request("POST", f"{base}/sessions/{record['session_id']}/resume", {"input": {}})
         assert status == 200
         final = _wait_status(base, record["session_id"], {"solved"})
         assert final["outcome"] == {"loud_text": "ELOHKCALB"}
         assert len(final["steps"]) == 2  # persisted step + resumed step
         assert final["steps"][0]["response_digest"] == "deadbeef"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=10)
 
 
 def test_resume_rejected_when_not_interrupted(server) -> None:

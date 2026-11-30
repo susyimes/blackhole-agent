@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import heapq
 import json
-import queue
 import re
 import threading
 import time
@@ -243,7 +242,7 @@ class SessionManager:
     def __init__(self, root: Path):
         self.root = Path(root).resolve()
         self._listeners_lock = threading.Lock()
-        self._event_listeners: dict[str, list[queue.Queue]] = {}
+        self._event_listeners: dict[str, set[threading.Event]] = {}
         self.outbox = CallbackOutbox(durable_write_path(sessions_dir(self.root)), self._deliver_notify)
 
     # -- persistence ------------------------------------------------------
@@ -271,31 +270,23 @@ class SessionManager:
             self.outbox.mark(record["session_id"])
         atomic_write_json(_session_path(self.root, record["session_id"]), record)
         with self._listeners_lock:
-            listeners = tuple(self._event_listeners.get(record["session_id"], ()))
-        if listeners:
-            event = session_event_payload(record)
-            for listener in listeners:
-                try:
-                    listener.put_nowait(event)
-                except queue.Full:
-                    pass  # A durable reader already has a wakeup pending.
+            for listener in self._event_listeners.get(record["session_id"], ()):
+                listener.set()
         if pending:
             self.outbox.wake()
         return record
 
-    def subscribe_events(self, session_id: str, *, coalesce: bool = False) -> queue.Queue:
-        """Enqueue the current snapshot, then publish local updates to this reader."""
-        listener: queue.Queue = queue.Queue(maxsize=1 if coalesce else 0)
-        with self._edit(session_id) as record, self._listeners_lock:
-            listener.put_nowait(session_event_payload(record))
-            self._event_listeners.setdefault(session_id, []).append(listener)
+    def subscribe_events(self, session_id: str) -> threading.Event:
+        listener = threading.Event()
+        listener.set()  # Recheck for commits between the initial read and registration.
+        with self._listeners_lock:
+            self._event_listeners.setdefault(session_id, set()).add(listener)
         return listener
 
-    def unsubscribe_events(self, session_id: str, listener: queue.Queue) -> None:
+    def unsubscribe_events(self, session_id: str, listener: threading.Event) -> None:
         with self._listeners_lock:
-            listeners = self._event_listeners.get(session_id)
-            if listeners and listener in listeners:
-                listeners.remove(listener)
+            if listeners := self._event_listeners.get(session_id):
+                listeners.discard(listener)
                 if not listeners:
                     del self._event_listeners[session_id]
 
@@ -334,13 +325,20 @@ class SessionManager:
     # -- recovery ---------------------------------------------------------
 
     @contextmanager
-    def _edit(self, session_id: str, recovered: list[str] | None = None) -> Iterator[dict[str, Any]]:
+    def _edit(
+        self, session_id: str, recovered: list[str] | None = None, *, allow_snapshot: bool = False,
+    ) -> Iterator[dict[str, Any]]:
         source = _session_path(self.root, session_id)
         if not durable_read_path(source).is_file():
             raise InvocationError(404, f"unknown session: {session_id}")
         path = durable_write_path(source)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with file_guard(path):
+        guard = try_file_guard(path) if allow_snapshot else file_guard(path)
+        if guard is None:
+            # The writer has a private draft. Atomic replacement keeps its last checkpoint readable.
+            yield self._load(session_id)
+            return
+        with guard:
             record = self._load(session_id)
             if record.get("status") == "running":
                 lease = try_file_guard(path.with_suffix(".worker"))
@@ -358,8 +356,7 @@ class SessionManager:
             yield record
 
     def _current(self, session_id: str, recovered: list[str] | None = None) -> dict[str, Any]:
-        # A Windows reader can collide with a checkpoint's atomic replacement.
-        with self._edit(session_id, recovered) as record:
+        with self._edit(session_id, recovered, allow_snapshot=True) as record:
             return record
 
     def _records(self, recovered: list[str] | None = None) -> Iterator[dict[str, Any]]:
