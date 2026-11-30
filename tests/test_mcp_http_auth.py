@@ -1,9 +1,11 @@
+from contextlib import closing
+from http.client import HTTPConnection
 from pathlib import Path
 
 from blackhole_agent.capability_compounder import default_ledger_path, load_ledger
 from blackhole_agent.kernel_leftover import leftover_marker_ids
 from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
-from blackhole_agent.mcp_client import McpProtocolError, _extract_text, echo_server_command
+from blackhole_agent.mcp_client import _extract_text, echo_server_command
 from blackhole_agent.mcp_handshake_isolation import (
     LIVE_HANDSHAKE_TIMEOUT_SECONDS,
     McpPluginSpec,
@@ -17,7 +19,6 @@ from blackhole_agent.mcp_http_auth import (
     MCP_HTTP_AUTH_ID,
     UNLOCK_TOKEN,
     builtin_mcp_http_auth_proof,
-    is_mcp_http_unauthorized,
     parse_www_authenticate,
     start_protected_mcp_server,
 )
@@ -76,16 +77,15 @@ def test_parse_www_authenticate_extracts_resource_metadata() -> None:
 
 def test_skip_token_stays_401_and_bearer_unlocks_echo() -> None:
     with start_protected_mcp_server() as hosted:
-        naive = McpHttpSession(hosted.mcp_url, timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS)
-        try:
-            try:
-                naive.start()
-                raise AssertionError("unauthenticated initialize should 401")
-            except McpProtocolError as exc:
-                assert is_mcp_http_unauthorized(exc)
-                assert "resource_metadata" in exc.www_authenticate
-        finally:
-            naive.kill()
+        with closing(HTTPConnection(*hosted.server.server_address, timeout=LIVE_HANDSHAKE_TIMEOUT_SECONDS)) as conn:
+            conn.request("POST", "/mcp", body=b'{"jsonrpc":"2.0","method":"initialize","id":1}')
+            challenge = conn.getresponse()
+            assert challenge.status == 401 and "resource_metadata=" in challenge.headers["WWW-Authenticate"]
+            challenge.read()
+            assert conn.sock is not None
+            conn.request("GET", "/.well-known/oauth-protected-resource")
+            with conn.getresponse() as metadata:
+                assert metadata.status == 200
 
         live = McpHttpSession(
             hosted.mcp_url,

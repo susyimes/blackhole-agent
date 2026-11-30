@@ -40,7 +40,6 @@ from blackhole_agent.capability_compounder import (
 from blackhole_agent.kernel_leftover import leftover_marker_ids
 from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 from blackhole_agent.mcp_client import (
-    DEFAULT_PROTOCOL_VERSION,
     McpProtocolError,
     _extract_text,
     echo_server_command,
@@ -509,7 +508,7 @@ def builtin_mcp_http_event_stream_proof() -> dict[str, Any]:
                 naive.call_tool(GATED_TOOL_NAME, {"text": "nope"})
             except McpProtocolError as exc:
                 stalled = is_mcp_transport_failure(exc)
-            checks["naive_without_get_stalls"] = stalled and not naive.event_stream_open
+            checks["naive_without_get_stalls"] = stalled and not naive.event_stream_open and not naive.answered_requests
         finally:
             naive.kill()
 

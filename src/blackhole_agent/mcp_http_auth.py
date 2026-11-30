@@ -256,11 +256,12 @@ class _ProtectedMcpHandler(BaseHTTPRequestHandler):
         if path.rstrip("/") != "/mcp":
             self.send_error(404, "not an MCP endpoint")
             return
+        # Consume the request before challenging, including on connections that close after the 401.
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
         if not self._bearer_ok():
             self._challenge()
             return
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
             message = json.loads(raw.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError):

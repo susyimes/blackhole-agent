@@ -17,19 +17,20 @@ This module closes that hole:
 from __future__ import annotations
 
 import json
-import select
+import re
 import socket
 import sys
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from http.client import HTTPConnection, HTTPException, HTTPSConnection, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterator, Mapping
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from typing import Any, Iterable, Iterator, Mapping
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from blackhole_agent.capability_compounder import (
@@ -74,6 +75,7 @@ MCP_HTTP_ID = "capability.mcp-http-transport"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ACCEPT = "application/json, text/event-stream"
 SSE_ACCEPT = "text/event-stream"
+_SSE_LINE_END = re.compile(rb"\r\n|\r|\n")
 
 MCP_HTTP_DONE_WHEN = (
     f"capability_exists:{MCP_HTTP_ID};"
@@ -107,29 +109,51 @@ def encode_sse_jsonrpc(payload: Mapping[str, Any]) -> bytes:
     return f"event: message\ndata: {body}\n\n".encode("utf-8")
 
 
-def parse_sse_event(raw: bytes | str) -> dict[str, Any] | None:
-    """Parse one SSE event into a JSON object, or None when it is not JSON-RPC."""
+def _sse_messages(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
+    """Frame the decoded HTTP body before decoding UTF-8 or dispatching JSON-RPC."""
+    line, data = bytearray(), []
+    first_line, skip_lf = True, False
+    for chunk in chunks:
+        start = int(skip_lf and chunk.startswith(b"\n"))
+        skip_lf = chunk.endswith(b"\r")
+        for ending in _SSE_LINE_END.finditer(chunk, start):
+            line.extend(chunk[start:ending.start()])
+            start = ending.end()
+            field_line = bytes(line)
+            line.clear()
+            if first_line:
+                field_line = field_line.removeprefix(b"\xef\xbb\xbf")
+                first_line = False
+            if not field_line:
+                if data:
+                    with suppress(json.JSONDecodeError):
+                        message = json.loads(b"\n".join(data).decode("utf-8", errors="replace"))
+                        if isinstance(message, dict):
+                            yield message
+                    data.clear()
+            else:
+                field, _, value = field_line.partition(b":")
+                if field == b"data":
+                    data.append(value.removeprefix(b" "))
+        line.extend(chunk[start:])
 
-    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
-    data_lines = [
-        line[5:].lstrip() for line in text.splitlines() if line.startswith("data:")
-    ]
-    if not data_lines:
-        return None
-    try:
-        payload = json.loads("\n".join(data_lines))
-    except json.JSONDecodeError:
-        return None
-    return payload if isinstance(payload, dict) else None
+
+def parse_sse_event(raw: bytes | str) -> dict[str, Any] | None:
+    """Parse one SSE event, including a caller-supplied frame without its delimiter."""
+    body = raw.encode("utf-8") if isinstance(raw, str) else raw
+    return next(_sse_messages((body + b"\r\n\r\n",)), None)
 
 
 def parse_sse_jsonrpc(raw: bytes | str, request_id: Any) -> dict[str, Any]:
-    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
-    for event in text.split("\n\n"):
-        payload = parse_sse_event(event)
-        if payload is not None and payload.get("id") == request_id:
-            return payload
+    body = raw.encode("utf-8") if isinstance(raw, str) else raw
+    for message in _sse_messages((body,)):
+        if _matches_response(message, request_id):
+            return message
     raise McpProtocolError(f"timeout waiting for response id={request_id}")
+
+
+def _matches_response(message: Mapping[str, Any], request_id: Any) -> bool:
+    return message.get("id") == request_id and ("result" in message or "error" in message)
 
 
 class _McpHttpEchoServer(ThreadingHTTPServer):
@@ -271,13 +295,12 @@ class McpHttpSession:
         self._auth_attempted = False
         self.event_stream_error = ""
         self._event_sock: socket.socket | None = None
-        self._event_rest = b""
+        self._retained: list[HTTPResponse] = []
 
     def start(self) -> "McpHttpSession":
-        client_capabilities: dict[str, Any] = {}
-        if self.listen_event_stream:
+        client_capabilities: dict[str, Any] = {"roots": {}}
+        if self.answer_elicitation:
             client_capabilities["elicitation"] = {}
-            client_capabilities["roots"] = {}
         handshake = self.request(
             "initialize",
             {
@@ -295,61 +318,99 @@ class McpHttpSession:
             self._try_open_event_stream()
         return self
 
+    def _headers(self, accept: str) -> dict[str, str]:
+        headers = {"Accept": accept}
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        if self.protocol_version:
+            headers["MCP-Protocol-Version"] = self.protocol_version
+        if self.access_token:
+            headers["Authorization"] = f"Bearer {self.access_token}"
+        return headers
+
+    def _retain_response(self, response: HTTPResponse, pending: Iterator[dict[str, Any]]) -> None:
+        """Keep reading a POST SSE body after its result so a later call shares that open stream."""
+
+        self._retained.append(response)
+
+        def pump() -> None:
+            try:
+                for message in pending:
+                    if self._closed:
+                        return
+                    self._handle_event_message(message)
+            except (OSError, HTTPException):
+                return
+            finally:
+                with suppress(ValueError):
+                    self._retained.remove(response)
+                with suppress(OSError):
+                    response.close()
+
+        threading.Thread(target=pump, daemon=True).start()
+
     def _post(self, payload: Mapping[str, Any], *, expect_response: bool) -> dict[str, Any] | None:
         if self._closed:
             raise McpProtocolError("MCP HTTP session is not running")
         body = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": self.accept,
-        }
-        if self.session_id:
-            headers["Mcp-Session-Id"] = self.session_id
-        if self.access_token:
-            headers["Authorization"] = f"Bearer {self.access_token}"
+        headers = {**self._headers(self.accept), "Content-Type": "application/json"}
         request = Request(self.url, data=body, headers=headers, method="POST")
         request_id = payload.get("id")
+        response: HTTPResponse | None = None
         try:
-            # Fresh opener per POST: GET SSE pump and tools/call run concurrently.
-            opener = build_opener(ProxyHandler({}))
-            with opener.open(request, timeout=self.timeout_seconds) as response:
-                session = response.headers.get("Mcp-Session-Id") or ""
-                if session:
-                    self.session_id = session
-                status = getattr(response, "status", 200)
-                content_type = str(response.headers.get("Content-Type") or "")
-                raw = response.read()
-        except HTTPError as error:
-            www = str(error.headers.get("WWW-Authenticate") or error.headers.get("www-authenticate") or "")
-            status_code = int(error.code)
             try:
-                error.read()
-            except Exception:  # noqa: BLE001 - drain the HTTPError body
-                pass
-            if www:
-                self.last_www_authenticate = www
-            if (
-                status_code == 401
-                and self.authorize_on_401
-                and not self.access_token
-                and self.client_secret
-                and not self._auth_attempted
-            ):
-                self._auth_attempted = True
-                self.access_token = self._exchange_from_challenge(www)
-                if self.access_token:
-                    return self._post(payload, expect_response=expect_response)
-            raise McpProtocolError(
-                f"http {status_code} waiting for response id={request_id}",
-                status_code=status_code,
-                www_authenticate=www,
-            ) from error
-        except (TimeoutError, URLError, OSError) as error:
-            raise McpProtocolError(f"timeout waiting for response id={request_id}") from error
-        if not expect_response or status == 202:
-            return None
-        if "text/event-stream" in content_type:
-            return parse_sse_jsonrpc(raw, request_id)
+                # Fresh opener per POST: GET SSE pump and tools/call run concurrently.
+                response = build_opener(ProxyHandler({})).open(request, timeout=self.timeout_seconds)
+            except HTTPError as error:
+                www = str(error.headers.get("WWW-Authenticate") or error.headers.get("www-authenticate") or "")
+                status_code = int(error.code)
+                try:
+                    error.read()
+                except Exception:  # noqa: BLE001 - drain the HTTPError body
+                    pass
+                if www:
+                    self.last_www_authenticate = www
+                if (
+                    status_code == 401
+                    and self.authorize_on_401
+                    and not self.access_token
+                    and self.client_secret
+                    and not self._auth_attempted
+                ):
+                    self._auth_attempted = True
+                    self.access_token = self._exchange_from_challenge(www)
+                    if self.access_token:
+                        return self._post(payload, expect_response=expect_response)
+                raise McpProtocolError(
+                    f"http {status_code} waiting for response id={request_id}",
+                    status_code=status_code,
+                    www_authenticate=www,
+                ) from error
+            except (OSError, HTTPException) as error:
+                raise McpProtocolError(f"timeout waiting for response id={request_id}") from error
+            session = response.headers.get("Mcp-Session-Id") or ""
+            if session:
+                self.session_id = session
+            if not expect_response or response.status == 202:
+                return None
+            if response.headers.get_content_type() == SSE_ACCEPT:
+                held = response
+                pending = _sse_messages(iter(lambda held=held: held.read1(65536), b""))
+                # next() rather than for: leaving a for-loop closes the generator and drops the open body.
+                while True:
+                    try:
+                        message = next(pending)
+                    except StopIteration:
+                        return None
+                    if _matches_response(message, request_id):
+                        self._retain_response(held, pending)
+                        response = None
+                        return message
+                    self._handle_event_message(message)
+            raw = response.read()
+        finally:
+            if response is not None:
+                response.close()
         try:
             message = json.loads(raw.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -518,86 +579,51 @@ class McpHttpSession:
 
     def _try_open_event_stream(self) -> None:
         """Best-effort GET SSE; POST-only hosted plugins stay on the plane."""
-
         if self._closed or not self.session_id:
             return
-        parsed = urlparse(self.url)
-        host = parsed.hostname or "127.0.0.1"
-        port = int(parsed.port or (443 if parsed.scheme == "https" else 80))
-        path = parsed.path or "/mcp"
+        url = urlsplit(self.url)
+        connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
+        connection = connection_type(url.netloc, timeout=min(5.0, self.timeout_seconds))
+        target = (url.path or "/") + (f"?{url.query}" if url.query else "")
+        response = None
+        started = False
         try:
-            sock = socket.create_connection((host, port), timeout=min(5.0, self.timeout_seconds))
-        except OSError as exc:
-            self.event_stream_error = f"GET connect failed: {exc}"
-            return
-        try:
-            auth_header = (
-                f"Authorization: Bearer {self.access_token}\r\n" if self.access_token else ""
-            )
-            sock.sendall(
-                (
-                    f"GET {path} HTTP/1.1\r\n"
-                    f"Host: {host}:{port}\r\n"
-                    "Accept: text/event-stream\r\n"
-                    f"Mcp-Session-Id: {self.session_id}\r\n"
-                    f"{auth_header}"
-                    "Cache-Control: no-cache\r\n"
-                    "Connection: keep-alive\r\n"
-                    "\r\n"
-                ).encode("ascii")
-            )
-            sock.settimeout(2.0)
-            header_buf = b""
-            while b"\r\n\r\n" not in header_buf:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    raise OSError("GET stream closed during headers")
-                header_buf += chunk
-            header_text, rest = header_buf.split(b"\r\n\r\n", 1)
-            status_line = header_text.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
-            parts = status_line.split()
-            if len(parts) < 2 or parts[1] != "200":
-                sock.close()
-                self.event_stream_error = status_line
+            connection.request("GET", target, headers={**self._headers(SSE_ACCEPT), "Cache-Control": "no-cache"})
+            sock = connection.sock
+            response = connection.getresponse()
+            if response.status != 200 or response.headers.get_content_type() != SSE_ACCEPT:
+                self.event_stream_error = f"GET returned {response.status} {response.reason}"
                 return
+            if sock is None or self._closed:
+                return
+            sock.settimeout(None)
             self._event_sock = sock
-            self._event_rest = rest
             self.event_stream_open = True
             self.event_stream_error = ""
-            threading.Thread(target=self._pump_event_stream, daemon=True).start()
-        except OSError as exc:
+            threading.Thread(target=self._pump_event_stream, args=(connection, response), daemon=True).start()
+            started = True
+        except (OSError, HTTPException) as exc:
             self.event_stream_error = str(exc)
-            try:
-                sock.close()
-            except OSError:
-                pass
-
-    def _pump_event_stream(self) -> None:
-        sock = self._event_sock
-        buffer = self._event_rest.decode("utf-8", errors="replace")
-        try:
-            while not self._closed and sock is not None:
-                while "\n\n" in buffer:
-                    raw, buffer = buffer.split("\n\n", 1)
-                    payload = parse_sse_event(raw)
-                    if payload is not None:
-                        self._handle_event_message(payload)
-                try:
-                    ready, _, _ = select.select([sock], [], [], 0.25)
-                except (OSError, ValueError):
-                    break
-                if not ready:
-                    continue
-                try:
-                    chunk = sock.recv(4096)
-                except TimeoutError:
-                    continue
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                buffer += chunk.decode("utf-8", errors="replace")
         finally:
+            if not started:
+                if response is not None:
+                    response.close()
+                connection.close()
+
+    def _pump_event_stream(self, connection: HTTPConnection, response: HTTPResponse) -> None:
+        try:
+            if self._closed:
+                return
+            for message in _sse_messages(iter(lambda: response.read1(65536), b"")):
+                if self._closed:
+                    return
+                self._handle_event_message(message)
+        except (OSError, HTTPException) as exc:
+            if not self._closed:
+                self.event_stream_error = str(exc)
+        finally:
+            response.close()
+            connection.close()
             self.event_stream_open = False
 
     def _handle_event_message(self, message: Mapping[str, Any]) -> None:
@@ -628,12 +654,14 @@ class McpHttpSession:
         self._closed = True
         sock = self._event_sock
         self._event_sock = None
+        retained, self._retained = self._retained, []
         self.event_stream_open = False
+        for response in retained:
+            with suppress(OSError):
+                response.close()
         if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
+            with suppress(OSError):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
     def close(self) -> None:
         self.kill()
