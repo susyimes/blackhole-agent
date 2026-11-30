@@ -1323,6 +1323,7 @@ def _run_governed_case(
     timeout: int,
     *,
     root: Path,
+    cancel_event: CancellationSignal | None = None,
 ) -> dict[str, Any]:
     """Execute one frozen proof case under the plane's enforced resource bounds."""
 
@@ -1335,12 +1336,15 @@ def _run_governed_case(
             input=json.dumps(case["input"]),
             env=_tool_env(),
             resource_limits=limits,
+            cancel_event=cancel_event,
             sandbox_roots=_sandbox_roots(root, tool_root),
             max_output_bytes=current_max_output_bytes(),
             max_scratch_bytes=current_max_scratch_bytes(),
         )
     except (OutputLimitExceeded, ScratchLimitExceeded) as exc:
         return {"ok": False, "error": str(exc), "violation": exc.payload()}
+    except ProcessCancelled:
+        raise
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     if completed.returncode != 0:
@@ -1386,6 +1390,7 @@ def reproof_capability(
     capability_id: Any,
     *,
     timeout: int = INVOKE_TIMEOUT_SECONDS,
+    cancel_event: CancellationSignal | None = None,
 ) -> dict[str, Any]:
     """Reserve one slot for the frozen cases and lift quarantine when every case passes."""
 
@@ -1402,7 +1407,9 @@ def reproof_capability(
     limits = effective_resource_limits(item)
     with tool_execution_slot(root):
         case_results = [
-            _run_governed_case(Path(item["tool_root"]), manifest["command"], case, limits, timeout, root=root)
+            _run_governed_case(
+                Path(item["tool_root"]), manifest["command"], case, limits, timeout, root=root, cancel_event=cancel_event,
+            )
             for case in manifest["cases"]
         ]
     cases_pass = all(result["ok"] for result in case_results)
@@ -1846,34 +1853,39 @@ def plan_goal_programs(
     return None
 
 
-def heal_quarantined_blockers(
+def plan_with_reproof(
     root: Path,
-    invocable: Mapping[str, Mapping[str, Any]],
-    program: Sequence[str],
+    load: Callable[[], dict[str, dict[str, Any]]],
+    plan: Callable[[dict[str, dict[str, Any]]], dict[str, Any] | None],
+    healing: list[dict[str, Any]],
     *,
     timeout: int = INVOKE_TIMEOUT_SECONDS,
-    attempted: set[str] | None = None,
-    max_healed: int = SOLVE_MAX_HEALED,
-) -> list[dict[str, Any]]:
-    """Re-prove quarantined steps against their frozen cases and return each verdict.
-
-    One-shot solves and sessions share a limit on distinct attempts per goal.
-    """
-
-    tried = attempted if attempted is not None else set()
-    budget = max_healed - len(tried)
-    blockers = [
-        capability_id
-        for capability_id in dict.fromkeys(program)
-        if isinstance(invocable.get(capability_id), Mapping)
-        and invocable[capability_id].get("quarantine")
-        and capability_id not in tried
-    ]
-    healing: list[dict[str, Any]] = []
-    for capability_id in blockers[: max(budget, 0)]:
+    dry_run: bool = False,
+    cancel_event: CancellationSignal | None = None,
+) -> dict[str, Any] | None:
+    """Spend each proof on a route that can solve the goal or save a user input."""
+    tried = {entry["capability_id"] for entry in healing}
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProcessCancelled()
+        invocable = load()
+        healthy = {cid: item for cid, item in invocable.items() if not item.get("quarantine")}
+        planned = plan(healthy)
+        if (dry_run or len(tried) >= SOLVE_MAX_HEALED or len(healthy) == len(invocable)
+                or (planned is not None and not planned.get("elicited_keys"))):
+            return planned
+        eligible = {cid: item for cid, item in invocable.items() if cid in healthy or cid not in tried}
+        blocked = plan(eligible)
+        if blocked is None or (planned is not None
+                               and len(blocked.get("elicited_keys", ())) >= len(planned["elicited_keys"])):
+            return planned
+        capability_id = next((cid for cid in blocked["program"] if cid not in healthy), None)
+        if capability_id is None:
+            return planned
+        # A refused blocker removes its dependent routes before the next proof.
         tried.add(capability_id)
         try:
-            verdict = reproof_capability(root, capability_id, timeout=timeout)
+            verdict = reproof_capability(root, capability_id, timeout=timeout, cancel_event=cancel_event)
         except ToolAdmissionError:
             raise
         except InvocationError as exc:
@@ -1887,7 +1899,6 @@ def heal_quarantined_blockers(
         if verdict.get("error"):
             entry["error"] = verdict["error"]
         healing.append(entry)
-    return healing
 
 
 def _preview_solve_result(
@@ -1949,34 +1960,32 @@ def solve_goal_request(
     ):
         raise InvocationError(422, "goal must be a non-empty list of state keys")
     goal_keys = list(dict.fromkeys(str(key).strip() for key in goal))
-    invocable = scoped_invocable_capabilities(root)
+    invocable: dict[str, dict[str, Any]] = {}
     healing: list[dict[str, Any]] = []
-    attempted: set[str] = set()
     failed_steps: set[str] = set()
 
-    def evidence_ranked_plan(state: dict[str, Any]) -> tuple[list[str] | None, dict[str, Any] | None]:
-        if all(key in state for key in goal_keys):
-            return [], None
-        pool = {cid: item for cid, item in invocable.items() if cid not in failed_steps and not item.get("quarantine")}
-        stats = load_capability_stats(root)
-        ranked = plan_goal_programs(pool, set(state), goal_keys, max_steps=max_steps, stats=stats)
-        if not ranked:
-            return None, None
-        return ranked[0], plan_evidence(ranked, stats, selected=ranked[0])
+    def load_routes() -> dict[str, dict[str, Any]]:
+        nonlocal invocable
+        invocable = scoped_invocable_capabilities(root)
+        return {cid: item for cid, item in invocable.items() if cid not in failed_steps}
 
-    program, evidence = evidence_ranked_plan(initial_state)
-    if program is None and not dry_run and any(item.get("quarantine") for item in invocable.values()):
-        blocked_program = plan_goal_program(
-            invocable, set(initial_state), goal_keys, max_steps=max_steps
+    def select_plan(state: dict[str, Any]) -> dict[str, Any] | None:
+        if all(key in state for key in goal_keys):
+            return {"program": [], "evidence": None}
+        stats = load_capability_stats(root)
+
+        def rank(pool: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+            ranked = plan_goal_programs(pool, set(state), goal_keys, max_steps=max_steps, stats=stats)
+            if not ranked:
+                return None
+            return {"program": ranked[0], "evidence": plan_evidence(ranked, stats, selected=ranked[0])}
+
+        return plan_with_reproof(
+            root, load_routes, rank, healing, timeout=timeout, dry_run=dry_run, cancel_event=cancel_event,
         )
-        if blocked_program is not None:
-            entries = heal_quarantined_blockers(
-                root, invocable, blocked_program, timeout=timeout, attempted=attempted
-            )
-            healing.extend(entries)
-            if any(entry["reinstated"] for entry in entries):
-                invocable = scoped_invocable_capabilities(root)
-                program, evidence = evidence_ranked_plan(initial_state)
+
+    selected = select_plan(initial_state)
+    program, evidence = (selected["program"], selected["evidence"]) if selected else (None, None)
     if dry_run:
         return _preview_solve_result(initial_state, goal_keys, program, evidence)
     if program is None:
@@ -2012,43 +2021,29 @@ def solve_goal_request(
         except ToolAdmissionError:
             raise
         except InvocationError as exc:
-            violation = (exc.extra or {}).get("violation")
-            if (
-                violation in {"resource_quarantined", "resource_limit"}
-                and capability_id not in attempted
-                and len(attempted) < SOLVE_MAX_HEALED
-            ):
-                # Reload the quarantine recorded since this request began.
-                invocable = scoped_invocable_capabilities(root)
-                entries = heal_quarantined_blockers(
-                    root, invocable, [capability_id], timeout=timeout, attempted=attempted
-                )
-                healing.extend(entries)
-                if entries and entries[-1]["reinstated"]:
-                    invocable = scoped_invocable_capabilities(root)
-                    replanned, replanned_evidence = evidence_ranked_plan(state)
-                    if replanned is not None:
-                        if replanned_evidence is not None:
-                            evidence = replanned_evidence
-                        remaining = replanned
-                        continue
-            if capability_id in failed_steps or len(fallbacks) >= SOLVE_MAX_FALLBACKS:
+            if len(fallbacks) >= SOLVE_MAX_FALLBACKS:
                 raise
-            failed_steps.add(capability_id)
-            invocable = scoped_invocable_capabilities(root)
-            replanned, replanned_evidence = evidence_ranked_plan(state)
+            if (exc.extra or {}).get("violation") not in {"resource_quarantined", "resource_limit"}:
+                failed_steps.add(capability_id)
+            before = len(healing)
+            replanned = select_plan(state)
+            reinstated = any(entry["capability_id"] == capability_id and entry["reinstated"]
+                             for entry in healing[before:])
+            if replanned and capability_id in replanned["program"] and not reinstated:
+                # A concurrent ledger update may have cleared the quarantine. Only
+                # a proof from this recovery attempt permits retrying the failed step.
+                failed_steps.add(capability_id)
+                replanned = select_plan(state)
             if replanned is None:
                 raise
-            fallbacks.append(
-                {
+            if not reinstated or replanned["program"] != remaining:
+                fallbacks.append({
                     "capability_id": capability_id,
                     "error": exc.error,
-                    "replaced_by": list(replanned),
-                }
-            )
-            if replanned_evidence is not None:
-                evidence = replanned_evidence
-            remaining = replanned
+                    "replaced_by": list(replanned["program"]),
+                })
+            evidence = replanned["evidence"] or evidence
+            remaining = replanned["program"]
             continue
         state.update(result["output"])
         executed_program.append(capability_id)

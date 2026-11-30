@@ -1,333 +1,193 @@
-"""Self-healing goal solving acceptance, replayable against baseline src.
-
-A live HTTP invocation plane serves a fixture ledger. The only program for
-a goal runs through a quarantined capability: acceptance is that a single
-POST /solve re-proves the blocker under governed re-execution of its frozen
-cases, reinstates it, replans, and returns the solved outcome with a
-healing trace — no operator /reproof round-trip. A blocker whose frozen
-cases genuinely fail must stay quarantined and yield solved=false, and a
-healthy goal must report an empty healing trace. Exit 0 either way.
-"""
-
-from __future__ import annotations
+"""Exercise supervised recovery across competing routes through the live goal APIs."""
 
 import json
-import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
-REVERSER = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'healed_text': state['raw_text'][::-1]}))\n"
-)
+from blackhole_agent.capability_service import build_server, record_resource_quarantine
 
-BROKEN = "import sys\nsys.exit(3)\n"
+PREFIX = "capability.absorbed-"
+DIRECT, BRIDGE, FINISH = "a-direct", "b-bridge", "c-finish"
+TOOL = """import json, os, sys, time
+from pathlib import Path
 
-TAINTER = (
-    "import json, os, sys, time\n"
-    "from pathlib import Path\n"
-    "state = json.load(sys.stdin)\n"
-    "Path(os.environ.get('BLACKHOLE_EFFECT_DIR') or '.', 'ready.txt').write_text('1', encoding='utf-8')\n"
-    "time.sleep(float(state.get('hold_seconds') or 1.5))\n"
-    "print(json.dumps({'tainted_text': state['start_text']}))\n"
-)
-
-LATE = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'final_text': state['tainted_text'][::-1]}))\n"
-)
-
-
-def write_tool(root: Path, slug: str, source: str, provides: str) -> str:
-    tool = root / "capabilities" / "absorbed" / slug
-    tool.mkdir(parents=True)
-    (tool / "tool.py").write_text(source, encoding="utf-8")
-    cases = [{"input": {"raw_text": text}, "expect": {provides: text[::-1]}} for text in ("ab", "cd")]
-    (tool / "absorption.json").write_text(json.dumps({
-        "schema_version": 1, "slug": slug, "name": slug,
-        "command": [sys.executable, "tool.py"],
-        "requires": ["raw_text"], "provides": [provides], "cases": cases,
-    }), encoding="utf-8")
-    return f"capability.absorbed-{slug}"
+name, source, target, mode = sys.argv[1:]
+state = json.load(sys.stdin)
+effect = os.environ.get('BLACKHOLE_EFFECT_DIR')
+if effect:
+    Path(effect, 'called').write_text(name, encoding='utf-8')
+if mode == 'broken':
+    sys.exit(3)
+if mode == 'hold' and state.get('hold'):
+    deadline = time.monotonic() + 10
+    while not Path('release').exists():
+        if time.monotonic() >= deadline:
+            sys.exit('probe did not release prefix')
+        time.sleep(.02)
+value = state[source]
+print(json.dumps({target: value[::-1] if mode == 'reverse' else value}))
+"""
 
 
-def fixture(root: Path) -> dict[str, str]:
-    ids = {
-        "healer": write_tool(root, "heal-reverser", REVERSER, "healed_text"),
-        "broken": write_tool(root, "sick-tool", BROKEN, "broken_text"),
-        "plain": write_tool(root, "plain-reverser", REVERSER.replace(
-            "healed_text", "plain_text"), "plain_text"),
-    }
-    taint = root / "capabilities" / "absorbed" / "tainter"
-    taint.mkdir(parents=True, exist_ok=True)
-    (taint / "tool.py").write_text(TAINTER, encoding="utf-8")
-    (taint / "absorption.json").write_text(json.dumps({
-        "schema_version": 1, "slug": "tainter", "name": "tainter",
-        "command": [sys.executable, "tool.py"],
-        "requires": ["start_text", "hold_seconds"], "provides": ["tainted_text"],
-        "cases": [
-            {"input": {"start_text": v, "hold_seconds": "0"},
-             "expect": {"tainted_text": v}}
-            for v in ("ab", "cd")
-        ],
-    }), encoding="utf-8")
-    late = root / "capabilities" / "absorbed" / "late-reverser"
-    late.mkdir(parents=True, exist_ok=True)
-    (late / "tool.py").write_text(LATE, encoding="utf-8")
-    (late / "absorption.json").write_text(json.dumps({
-        "schema_version": 1, "slug": "late-reverser", "name": "late-reverser",
-        "command": [sys.executable, "tool.py"],
-        "requires": ["tainted_text"], "provides": ["final_text"],
-        "cases": [
-            {"input": {"tainted_text": "ab"}, "expect": {"final_text": "ba"}},
-            {"input": {"tainted_text": "cd"}, "expect": {"final_text": "dc"}},
-        ],
-    }), encoding="utf-8")
-    ids["tainter"] = "capability.absorbed-tainter"
-    ids["late"] = "capability.absorbed-late-reverser"
-    (root / "capabilities").mkdir(exist_ok=True)
-    (root / "capabilities" / "ledger.json").write_text(json.dumps({
-        "schema_version": 1,
-        "capabilities": {
-            cid: {
-                "id": cid, "name": cid, "kind": "python",
-                "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-                "proof_command": "python -c pass", "dependencies": [], "behavior_paths": [],
-                "last_proof_exit_code": 0, "last_proved_at": "2026-01-01T00:00:00Z",
-            }
-            for cid in ids.values()
-        },
-    }), encoding="utf-8")
-    return ids
+def install(root, *, broken_direct):
+    tools = [
+        ("hold", "raw", "buffered", "hold"),
+        (DIRECT, "buffered", "result", "broken" if broken_direct else "reverse"),
+        (BRIDGE, "buffered", "intermediate", "copy"),
+        (FINISH, "intermediate", "result", "reverse"),
+        ("manual", "manual_entry", "result", "copy"),
+        ("plain", "raw", "plain", "reverse"),
+        ("permanent", "raw", "impossible", "broken"),
+    ]
+    ledger = {}
+    for name, source, target, mode in tools:
+        folder = root / "capabilities" / "absorbed" / name
+        folder.mkdir(parents=True)
+        (folder / "tool.py").write_text(TOOL, encoding="utf-8")
+        required = [source, "hold"] if mode == "hold" else [source]
+        cases = [
+            {"input": {source: raw, **({"hold": False} if mode == "hold" else {})},
+             "expect": {target: raw[::-1] if mode in {"reverse", "broken"} else raw}}
+            for raw in ("ab", "cd")
+        ]
+        (folder / "absorption.json").write_text(json.dumps({
+            "schema_version": 1, "slug": name, "name": name,
+            "command": [sys.executable, "tool.py", name, source, target, mode],
+            "requires": required, "provides": [target], "cases": cases,
+        }), encoding="utf-8")
+        ledger[PREFIX + name] = {"id": PREFIX + name, "last_proof_exit_code": 0}
+    (root / "capabilities/ledger.json").write_text(json.dumps({"capabilities": ledger}), encoding="utf-8")
 
 
-def quarantine(root: Path, capability_id: str) -> None:
-    path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(path.read_text(encoding="utf-8"))
-    ledger["capabilities"][capability_id]["resource_quarantine"] = {
-        "reason": "probe violation", "resource": "memory", "limit_bytes": 1,
-        "quarantined_at": "2026-01-01T00:00:00Z",
-    }
-    path.write_text(json.dumps(ledger), encoding="utf-8")
+def quarantine(root, *names):
+    for name in names:
+        record_resource_quarantine(root, PREFIX + name, {
+            "resource": "memory", "reason": "probe resource violation", "limit_bytes": 1,
+        })
 
 
-def is_quarantined(root: Path, capability_id: str) -> bool:
-    path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(path.read_text(encoding="utf-8"))
-    return "resource_quarantine" in ledger["capabilities"][capability_id]
+def quarantined(root, name):
+    entries = json.loads((root / "capabilities/ledger.json").read_bytes())["capabilities"]
+    return bool(entries[PREFIX + name].get("resource_quarantine"))
 
 
-def request(base: str, path: str, payload: dict) -> tuple[int, dict]:
-    data = json.dumps(payload).encode()
-    req = Request(base + path, data=data, headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urlopen(req, timeout=30) as response:
-            return response.status, json.loads(response.read())
-    except HTTPError as exc:
-        return exc.code, json.loads(exc.read())
-    except (OSError, URLError) as exc:
-        return 0, {"transport_error": type(exc).__name__}
-
-
-def get(base: str, path: str) -> tuple[int, dict]:
-    try:
-        with urlopen(base + path, timeout=15) as response:
-            return response.status, json.loads(response.read())
-    except HTTPError as exc:
-        return exc.code, json.loads(exc.read())
-    except (OSError, URLError) as exc:
-        return 0, {"transport_error": type(exc).__name__}
-
-
-class Server:
-    def __init__(self, src: Path, root: Path):
-        code = (
-            "import sys;sys.path.insert(0,sys.argv[1]);from pathlib import Path;"
-            "from blackhole_agent.capability_service import serve;serve(Path(sys.argv[2]))"
-        )
-        self.process = subprocess.Popen(
-            [sys.executable, "-I", "-c", code, str(src), str(root)],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-        )
-        ready = []
-        reader = threading.Thread(target=lambda: ready.append(self.process.stdout.readline()), daemon=True)
-        reader.start()
-        reader.join(20)
+@contextmanager
+def running(root):
+    with build_server(root, token="probe") as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05})
+        worker.start()
         try:
-            self.port = json.loads(ready[0])["listening"]
-        except (IndexError, KeyError, ValueError):
-            self.stop()
-            raise RuntimeError("HTTP service did not become ready")
-        self.base = f"http://127.0.0.1:{self.port}"
-
-    def stop(self):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=10)
-        if self.process.stdout:
-            self.process.stdout.close()
+            yield server.server_address
+        finally:
+            server.shutdown()
+            worker.join()
 
 
-def main() -> dict:
-    observed = {"family": "self-healing-goal-solving"}
-    server = None
+def request(address, path, payload=None):
+    connection = HTTPConnection(*address, timeout=20)
     try:
-        import blackhole_agent.capability_service as service
-
-        src = Path(service.__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(prefix="solve-healing-acceptance-") as directory:
-            root = Path(directory)
-            ids = fixture(root)
-            server = Server(src, root)
-            checks = {}
-
-            # (a) goal blocked only by a quarantined capability heals inline.
-            quarantine(root, ids["healer"])
-            status, healed = request(server.base, "/solve", {
-                "initial_state": {"raw_text": "unbound"}, "goal": ["healed_text"],
-            })
-            trace = healed.get("healing") or []
-            checks["blocked_goal_solves"] = (
-                status == 200
-                and healed.get("solved") is True
-                and healed.get("outcome") == {"healed_text": "dnuobnu"}
-            )
-            checks["healing_trace_recorded"] = any(
-                entry.get("capability_id") == ids["healer"]
-                and entry.get("reinstated") is True
-                and entry.get("cases_pass") is True
-                and entry.get("case_count") == 2
-                for entry in trace
-            )
-            checks["quarantine_lifted"] = not is_quarantined(root, ids["healer"])
-            observed["healed_solve"] = {
-                "status": status, "solved": healed.get("solved"),
-                "outcome": healed.get("outcome"), "healing": trace,
-            }
-
-            # (b) unhealable blocker: frozen cases genuinely fail.
-            quarantine(root, ids["broken"])
-            status, unhealed = request(server.base, "/solve", {
-                "initial_state": {"raw_text": "unbound"}, "goal": ["broken_text"],
-            })
-            checks["unhealable_stays_unsolved"] = status == 200 and unhealed.get("solved") is False
-            checks["unhealable_named"] = ids["broken"] in str(unhealed.get("reason", ""))
-            checks["unhealable_trace"] = any(
-                entry.get("capability_id") == ids["broken"] and entry.get("reinstated") is False
-                for entry in (unhealed.get("healing") or [])
-            )
-            checks["quarantine_kept"] = is_quarantined(root, ids["broken"])
-            observed["unhealed_solve"] = {
-                "status": status, "solved": unhealed.get("solved"),
-                "reason": unhealed.get("reason"), "healing": unhealed.get("healing"),
-            }
-
-            # (c) healthy goal solves with no healing attempted.
-            status, healthy = request(server.base, "/solve", {
-                "initial_state": {"raw_text": "blackhole"}, "goal": ["plain_text"],
-            })
-            checks["healthy_solve"] = (
-                status == 200
-                and healthy.get("solved") is True
-                and healthy.get("outcome") == {"plain_text": "elohkcalb"}
-            )
-            checks["healthy_no_healing"] = healthy.get("healing") == []
-            observed["healthy_solve"] = {
-                "status": status, "solved": healthy.get("solved"),
-                "healing": healthy.get("healing"),
-            }
-
-            # (d) a capability quarantined mid-execution (by a concurrent
-            # violation, simulated here by the probe process writing the
-            # ledger while the first step holds) is healed inline and the
-            # remaining goal replanned.
-            def step_started() -> bool:
-                legacy = root / "capabilities" / "absorbed" / "tainter" / "ready.txt"
-                return legacy.is_file() or any((root / ".blackhole-agent/invocation-artifacts").glob("*/ready.txt"))
-
-            box: dict[str, object] = {}
-
-            def _midexec() -> None:
-                box["status"], box["body"] = request(server.base, "/solve", {
-                    "initial_state": {"start_text": "ab", "hold_seconds": "2"},
-                    "goal": ["final_text"],
-                })
-
-            worker = threading.Thread(target=_midexec)
-            worker.start()
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and not step_started():
-                time.sleep(0.05)
-            if step_started():
-                quarantine(root, ids["late"])
-            worker.join(timeout=30)
-            status = int(box.get("status") or 0)
-            midexec = box.get("body") if isinstance(box.get("body"), dict) else {}
-            checks["mid_execution_heals"] = (
-                status == 200
-                and midexec.get("solved") is True
-                and midexec.get("outcome") == {"final_text": "ba"}
-            )
-            checks["mid_execution_trace"] = any(
-                entry.get("capability_id") == ids["late"] and entry.get("reinstated") is True
-                for entry in (midexec.get("healing") or [])
-            )
-            observed["mid_execution_solve"] = {
-                "status": status, "solved": midexec.get("solved"),
-                "outcome": midexec.get("outcome"), "healing": midexec.get("healing"),
-            }
-
-            # (e) a durable goal session blocked by a quarantined capability
-            # heals at planning time and reaches a solved terminal state.
-            quarantine(root, ids["healer"])
-            status, created = request(server.base, "/sessions", {
-                "initial_state": {"raw_text": "abc"}, "goal": ["healed_text"],
-            })
-            session = (created or {}).get("session") or {}
-            session_id = session.get("session_id", "")
-            deadline = time.monotonic() + 30
-            final = session
-            while session_id and final.get("status") not in {
-                "solved", "unsolvable", "failed", "cancelled",
-            } and time.monotonic() < deadline:
-                time.sleep(0.1)
-                code, body = get(server.base, f"/sessions/{session_id}")
-                if code == 200:
-                    final = body.get("session") or final
-            checks["session_heals_blocker"] = (
-                final.get("status") == "solved"
-                and final.get("outcome") == {"healed_text": "cba"}
-            )
-            checks["session_healing_trace"] = any(
-                entry.get("capability_id") == ids["healer"] and entry.get("reinstated") is True
-                for entry in (final.get("healing") or [])
-            )
-            observed["session_heal"] = {
-                "status": final.get("status"), "outcome": final.get("outcome"),
-                "healing": final.get("healing"),
-            }
-
-            observed["checks"] = checks
-            verdict = {"passed": all(checks.values()), "observed": observed}
-            # Stop the server (and its session threads) before the temporary
-            # directory is torn down: on Windows an open session record would
-            # otherwise fail the cleanup with a locking error.
-            server.stop()
-            server = None
-            return verdict
-    except Exception as exc:
-        observed["error"] = f"{type(exc).__name__}: {exc}"
-        return {"passed": False, "observed": observed}
+        headers = {"Authorization": "Bearer probe", "Content-Type": "application/json"}
+        connection.request("GET" if payload is None else "POST", path,
+                           None if payload is None else json.dumps(payload), headers)
+        response = connection.getresponse()
+        return response.status, json.load(response)
     finally:
-        if server is not None:
-            server.stop()
+        connection.close()
+
+
+def wait_for(probe):
+    deadline = time.monotonic() + 12
+    while not (result := probe()) and time.monotonic() < deadline:
+        time.sleep(.03)
+    return result
+
+
+def finish_session(address, body):
+    session = body.get("session", {})
+    if "session_id" not in session:
+        return session
+
+    def terminal():
+        _, current = request(address, "/sessions/" + session["session_id"])
+        record = current.get("session", {})
+        return record if record.get("status") not in {"queued", "running"} else None
+
+    return wait_for(terminal) or session
+
+
+def observe(root, endpoint, *, during_execution, broken_direct):
+    install(root, broken_direct=broken_direct)
+    quarantine(root, BRIDGE)
+    state = {"raw": "unbound", "hold": True} if during_execution else {"buffered": "unbound"}
+    if not during_execution:
+        quarantine(root, DIRECT)
+    with running(root) as address, ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(request, address, endpoint, {"initial_state": state, "goal": ["result"]})
+        if during_execution:
+            release = root / "capabilities/absorbed/hold/release"
+            try:
+                if not wait_for(lambda: any(root.glob(".blackhole-agent/invocation-artifacts/*/called"))):
+                    raise TimeoutError("prefix did not start")
+                quarantine(root, DIRECT)
+            finally:
+                release.touch()
+        status, body = future.result()
+        if endpoint == "/sessions":
+            body = finish_session(address, body)
+    calls = sorted(path.read_text(encoding="utf-8") for path in
+                   root.glob(".blackhole-agent/invocation-artifacts/*/called"))
+    route = (["hold"] if during_execution else []) + ([BRIDGE, FINISH] if broken_direct else [DIRECT])
+    expected = [(DIRECT, False, 2), (BRIDGE, True, 2)] if broken_direct else [(DIRECT, True, 2)]
+    healing = [(step["capability_id"].removeprefix(PREFIX), step["reinstated"], step["case_count"])
+               for step in body.get("healing") or []]
+    plan = [name.removeprefix(PREFIX) for name in body.get("plan") or []]
+    solved = status < 300 and (body.get("solved") is True or body.get("status") == "solved")
+    remaining = {name: quarantined(root, name) for name in (DIRECT, BRIDGE)}
+    observed = {"status": status, "session_status": body.get("status"), "solved": solved,
+                "pending": body.get("pending_keys"), "outcome": body.get("outcome"), "plan": plan,
+                "healing": healing, "calls": calls, "quarantine": remaining}
+    passed = (solved and body.get("outcome") == {"result": "dnuobnu"} and not body.get("pending_keys")
+              and plan == route and calls == sorted(route) and healing == expected
+              and remaining == {DIRECT: broken_direct, BRIDGE: not broken_direct})
+    return passed, observed
+
+
+def observe_unhealable_and_healthy(root):
+    install(root, broken_direct=True)
+    quarantine(root, "permanent")
+    with running(root) as address:
+        base = {"initial_state": {"raw": "blackhole"}}
+        failed, failure = request(address, "/solve", {**base, "goal": ["impossible"]})
+        ok, healthy = request(address, "/solve", {**base, "goal": ["plain"]})
+    healing = failure.get("healing") or []
+    passed = (failed == ok == 200 and failure.get("solved") is False and PREFIX + "permanent" in failure["reason"]
+              and len(healing) == 1 and healing[0]["reinstated"] is False and quarantined(root, "permanent")
+              and healthy.get("outcome") == {"plain": "elohkcalb"} and healthy.get("healing") == [])
+    return passed, {"refusal": failure, "healthy": healthy}
+
+
+def main():
+    observed = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="blackhole-reproof-") as directory:
+            root = Path(directory)
+            for endpoint in ("/solve", "/sessions"):
+                for name, during, broken in (("single", False, False), ("mid-single", True, False),
+                                             ("alternate", False, True), ("mid-alternate", True, True)):
+                    label = endpoint[1:] + "-" + name
+                    passed, details = observe(root / label, endpoint, during_execution=during, broken_direct=broken)
+                    observed[label] = {"passed": passed, **details}
+            passed, details = observe_unhealable_and_healthy(root / "controls")
+            observed["controls"] = {"passed": passed, **details}
+    except Exception as exc:
+        return {"passed": False, "observed": {**observed, "error": repr(exc)}}
+    return {"passed": all(row["passed"] for row in observed.values()), "observed": observed}
 
 
 if __name__ == "__main__":

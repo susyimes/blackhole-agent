@@ -27,18 +27,18 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from blackhole_agent.capability_compounder import atomic_write_json, utc_now_iso
 from blackhole_agent.capability_service import (
-    SOLVE_MAX_HEALED,
+    SOLVE_MAX_FALLBACKS,
     SOLVE_MAX_STEPS,
     InvocationError,
     _digest,
-    heal_quarantined_blockers,
     invoke_capability,
     load_invocable_capabilities,
+    plan_with_reproof,
 )
 from blackhole_agent.durable_state import durable_read_path, durable_write_path
 from blackhole_agent.file_guard import atomic_write_json as write_step_receipt
 from blackhole_agent.file_guard import file_guard, try_file_guard
-from blackhole_agent.process_capture import ProcessCancelled
+from blackhole_agent.process_capture import CancellationSignal, ProcessCancelled
 from blackhole_agent.session_notify import (
     MAX_NOTIFY_ATTEMPTS,
     RETRY_DELAYS_SECONDS,
@@ -312,34 +312,23 @@ class SessionManager:
     # -- planning ---------------------------------------------------------
 
     def _plan_with_healing(
-        self, record: dict[str, Any], state_keys: set[str]
+        self, record: dict[str, Any], *, max_steps: int = SOLVE_MAX_STEPS, max_elicited: int = MAX_ELICITED_KEYS,
+        cancel_event: CancellationSignal | None = None,
     ) -> dict[str, Any] | None:
-        """Re-prove quarantined steps only if they unlock a plan or save a user input."""
+        state_keys = set(record["state"])
 
-        invocable = load_invocable_capabilities(self.root)
-        healthy = {cid: item for cid, item in invocable.items() if not item.get("quarantine")}
-        planned = plan_goal_with_elicitation(healthy, state_keys, record["goal"])
-        if len(healthy) == len(invocable) or (planned is not None and not planned["elicited_keys"]):
-            return planned
-        blocked = plan_goal_with_elicitation(invocable, state_keys, record["goal"])
-        if blocked is None or (planned is not None and len(blocked["elicited_keys"]) >= len(planned["elicited_keys"])):
-            return planned
-        attempted = {entry["capability_id"] for entry in record["healing"]}
-        entries = heal_quarantined_blockers(
-            self.root, invocable, blocked["program"], attempted=attempted
+        def plan(invocable: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+            return plan_goal_with_elicitation(
+                invocable, state_keys, record["goal"], max_steps=max_steps, max_elicited=max_elicited,
+            )
+
+        before = len(record["healing"])
+        planned = plan_with_reproof(
+            self.root, lambda: load_invocable_capabilities(self.root), plan, record["healing"],
+            cancel_event=cancel_event,
         )
-        if entries:
-            record["healing"].extend(entries)
+        if entries := record["healing"][before:]:
             self._transition(record, "healed", {"healing": entries})
-        if not any(entry["reinstated"] for entry in entries):
-            return planned
-        invocable = load_invocable_capabilities(self.root)
-        healthy = {cid: item for cid, item in invocable.items() if not item.get("quarantine")}
-        healed_plan = plan_goal_with_elicitation(healthy, state_keys, record["goal"])
-        if healed_plan is not None and (
-            planned is None or len(healed_plan["elicited_keys"]) < len(planned["elicited_keys"])
-        ):
-            return healed_plan
         return planned
 
     # -- recovery ---------------------------------------------------------
@@ -484,7 +473,7 @@ class SessionManager:
             return self._plan_session(record)
 
     def _plan_session(self, record: dict[str, Any]) -> dict[str, Any]:
-        planned = self._plan_with_healing(record, set(record["state"]))
+        planned = self._plan_with_healing(record)
         if planned is None:
             record["status"] = "unsolvable"
             self._transition(record, "unsolvable", "no bounded capability program covers the goal")
@@ -597,6 +586,7 @@ class SessionManager:
             state = dict(record["state"])
             program = list(record["plan"] or [])
             start = len(record["steps"])
+            replans = sum(transition["kind"] == "route_replanned" for transition in record["transitions"])
             try:
                 receipt = json.loads(receipt_path.read_bytes())
             except FileNotFoundError:
@@ -605,56 +595,51 @@ class SessionManager:
                 raise ValueError("step receipt is ahead of the session checkpoint")
 
             def run_step(capability_id: str) -> dict[str, Any]:
-                nonlocal invocable
                 item = invocable.get(capability_id)
                 if item is None:
                     raise InvocationError(502, f"planned capability is no longer invocable: {capability_id}")
                 step_input = {key: state[key] for key in item["requires"]}
-
-                def invoke() -> dict[str, Any]:
-                    return invoke_capability(self.root, capability_id, step_input, cancel_event=cancel_event)
-
-                try:
-                    result = invoke()
-                except InvocationError as exc:
-                    # Quarantined between planning and execution (a concurrent
-                    # violation, or one attributed to this step): heal once
-                    # under supervised re-proof and retry, like /solve does.
-                    violation = (exc.extra or {}).get("violation")
-                    attempted = {entry["capability_id"] for entry in record["healing"]}
-                    if (
-                        violation not in {"resource_quarantined", "resource_limit"}
-                        or capability_id in attempted
-                        or len(attempted) >= SOLVE_MAX_HEALED
-                    ):
-                        raise
-                    # The quarantine was recorded after this session's
-                    # planning snapshot; reload so the healer can see it.
-                    invocable = load_invocable_capabilities(self.root)
-                    entries = heal_quarantined_blockers(
-                        self.root, invocable, [capability_id], attempted=attempted
-                    )
-                    record["healing"].extend(entries)
-                    self._transition(record, "healed", {"healing": entries})
-                    checkpoint()
-                    if not entries or not entries[-1]["reinstated"]:
-                        raise
-                    invocable = load_invocable_capabilities(self.root)
-                    result = invoke()
+                result = invoke_capability(self.root, capability_id, step_input, cancel_event=cancel_event)
                 return {
                     "capability_id": capability_id, "input": step_input,
                     "output": result["output"], "response_digest": result["response_digest"],
                 }
 
-            for index, capability_id in enumerate(program[start:], start):
+            index = start
+            while index < len(program):
                 if cancel_event.is_set():
                     raise ProcessCancelled()
+                capability_id = program[index]
                 if receipt["index"] == index:
                     step = receipt["step"]
                     if step["capability_id"] != capability_id:
                         raise ValueError("step receipt does not match the session plan")
                 else:
-                    step = run_step(capability_id)
+                    try:
+                        step = run_step(capability_id)
+                    except InvocationError as exc:
+                        if (replans >= SOLVE_MAX_FALLBACKS
+                                or (exc.extra or {}).get("violation") not in {"resource_quarantined", "resource_limit"}):
+                            raise
+                        before = len(record["healing"])
+                        route = self._plan_with_healing(
+                            record, max_steps=SOLVE_MAX_STEPS - index, max_elicited=0, cancel_event=cancel_event,
+                        )
+                        replacement = route["program"] if route is not None else None
+                        reinstated = any(entry["capability_id"] == capability_id and entry["reinstated"]
+                                         for entry in record["healing"][before:])
+                        if replacement is None or (capability_id in replacement and not reinstated):
+                            checkpoint()
+                            raise
+                        if replacement != program[index:]:
+                            replans += 1
+                            program = program[:index] + replacement
+                            record["plan"] = program
+                            self._transition(record, "route_replanned", {"failed": capability_id, "plan": program})
+                        # Commit the replacement before it can produce a step receipt.
+                        checkpoint()
+                        invocable = load_invocable_capabilities(self.root)
+                        continue
                     write_step_receipt(receipt_path, {"index": index, "step": step})
                 state.update(step["output"])
                 record["state"] = state
@@ -668,6 +653,7 @@ class SessionManager:
                 # A crash before cleanup leaves an older index that resume skips.
                 with suppress(OSError):
                     receipt_path.unlink(missing_ok=True)
+                index += 1
             outcome = {key: state[key] for key in record["goal"]}
             record["outcome"] = outcome
             record["status"] = "solved"
