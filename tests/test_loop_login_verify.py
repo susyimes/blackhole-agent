@@ -1,5 +1,6 @@
 import json
 import os
+from functools import partial
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -13,9 +14,7 @@ from blackhole_agent.loop_login_compact import (
     DEFAULT_COMPACT_RETENTION_DAYS,
     compact_login_audit_tombstones,
 )
-from blackhole_agent.loop_login_prune import DEFAULT_PRUNE_RETENTION_DAYS
 from blackhole_agent.loop_login_rollup import (
-    LOGIN_AUDIT_ROLLUP_EVENT,
     is_login_audit_rollup,
 )
 from blackhole_agent.loop_login_rollup_repair import (
@@ -32,7 +31,6 @@ from blackhole_agent.loop_login_task import (
     register_loop_restore_at_login,
 )
 from blackhole_agent.loop_login_sweep import sweep_login_tasks_missing_registration
-from blackhole_agent.loop_login_tombstone import LOGIN_AUDIT_TOMBSTONE_EVENT
 from blackhole_agent.loop_login_verify import (
     LOOP_LOGIN_VERIFY_DONE_WHEN,
     LOOP_LOGIN_VERIFY_GOAL,
@@ -41,61 +39,10 @@ from blackhole_agent.loop_login_verify import (
     verify_login_audit_rollup,
 )
 from blackhole_agent.mission_selection import assess_mission_selection
-from tests.loop_login_fixtures import RecordingScheduler, aged_iso
+from tests.loop_login_fixtures import RecordingScheduler, aged_iso, fresh_dead_pid, rollup, seed_orphaned_loop, tombstone
 
 
-def seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
-    path = unbound.continuous_loop_state_path(repo)
-    unbound.save_continuous_loop_state(
-        path,
-        {
-            "loop_id": "login-verify-test",
-            "status": status,
-            "pid": pid,
-            "orphaned_from_status": "running_mission" if status == "orphaned" else "",
-            "current_mission_id": "unfinished",
-            "current_state_path": str(repo / "mission.json"),
-            "next_wake_at": "",
-            "last_error": "preserve diagnostic",
-            "stop_reason": "controller_process_missing" if status == "orphaned" else "operator_stop",
-        },
-    )
-    return path
-
-
-def tombstone(task_name: str, *, pruned_days: int) -> dict:
-    return {
-        "schema_version": 1,
-        "event": LOGIN_AUDIT_TOMBSTONE_EVENT,
-        "tombstone": True,
-        "task_name": task_name,
-        "reason": "registration_gone",
-        "aged_out_scrubbed_at": aged_iso(pruned_days + DEFAULT_PRUNE_RETENTION_DAYS),
-        "pruned_at": aged_iso(pruned_days),
-        "retention_days": DEFAULT_PRUNE_RETENTION_DAYS,
-    }
-
-
-def rollup(**overrides) -> dict:
-    record = {
-        "schema_version": 1,
-        "event": LOGIN_AUDIT_ROLLUP_EVENT,
-        "rollup": True,
-        "compacted_count": 2,
-        "compaction_runs": 2,
-        "oldest_pruned_at": aged_iso(400),
-        "newest_pruned_at": aged_iso(380),
-        "last_compacted_at": aged_iso(15),
-    }
-    record.update(overrides)
-    return record
-
-
-def dead_pid() -> int:
-    pid = 1_000_293
-    while unbound.pid_is_running(pid):
-        pid += 2
-    return pid
+seed_orphaned = partial(seed_orphaned_loop, loop_id="login-verify-test", next_wake_at="")
 
 
 def test_builtin_proof_verifies_rollup_and_detects_drift_without_disturbing_live_owner():
@@ -265,11 +212,9 @@ def test_sweep_verify_detects_drift_and_keeps_live_owner(tmp_path: Path):
     parent = tmp_path
     orphan = parent / "orphan-repo"
     orphan.mkdir()
-    (orphan / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-    seed_orphaned(orphan, pid=dead_pid())
+    seed_orphaned(orphan, pid=fresh_dead_pid(1_000_293))
     surviving = parent / "surviving-repo"
     surviving.mkdir()
-    (surviving / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
     live_pid = os.getpid()
     surviving_state = seed_orphaned(surviving, pid=live_pid, status="running_mission")
     unbound.continuous_loop_lock_path(surviving).write_text(f"{live_pid}\n", encoding="utf-8")

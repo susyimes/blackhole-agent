@@ -715,6 +715,10 @@ next invocation. Scheduled callers can set `BLACKHOLE_PYTEST_CASE_TIMEOUT` in se
 With only a shard deadline, `active_at_shard_timeout` identifies the serial case running
 when the budget expired. A timeout during collection has no active case.
 
+On resume, each shard checks the top-level test modules it imported or read, including
+modules collected by another shard. A worker that launches a subprocess checks all
+top-level tests on its next run. Existing cached passes run once to collect this information.
+
 To investigate a rejected promotion after its worktree has been removed, replay its failed health check.
 
 ```bash

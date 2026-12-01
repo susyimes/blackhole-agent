@@ -1,5 +1,6 @@
 """Private pytest worker and hook plugin for shard and validation replay."""
 
+import atexit
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import suppress
 from pathlib import Path
+from types import ModuleType
 
 if __name__ == "__main__":
     request = json.load(sys.stdin)
@@ -17,6 +19,50 @@ if __name__ == "__main__":
         sys.path.extend(request["libraries"])
 
 import pytest  # noqa: E402
+
+
+def _observe_test_imports(directory):
+    """Record sibling test sources even when a loader removes them from sys.modules."""
+    tests = Path.cwd() / "tests"
+    loaded = set()
+    opaque = False
+    pid = os.getpid()
+
+    def remember(filename):
+        nonlocal opaque
+        name = os.path.normcase(os.path.basename(filename)) if isinstance(filename, str) else ""
+        if name.startswith("test_") and name.endswith(".py"):
+            try:
+                if Path(os.path.abspath(filename)).parent == tests:
+                    loaded.add(name)
+            except (OSError, ValueError):
+                opaque = True
+
+    def observe(event, args):
+        nonlocal opaque
+        if event == "exec":
+            remember(args[0].co_filename)
+        elif event == "open":
+            remember(os.fsdecode(args[0]) if isinstance(args[0], bytes) else args[0])
+        elif event in {"subprocess.Popen", "os.system", "os.fork", "os.forkpty", "os.spawn", "os.posix_spawn",
+                       "os.startfile", "_winapi.CreateProcess"}:
+            opaque = True  # Child processes can load additional test sources.
+
+    sys.addaudithook(observe)
+    for module in sys.modules.copy().values():
+        if isinstance(module, ModuleType):
+            remember(vars(module).get("__file__"))
+
+    def save():
+        if not opaque and os.getpid() == pid:
+            (directory / "test-imports.json").write_text(json.dumps(sorted(loaded)), encoding="ascii")
+
+    return save
+
+
+if __name__ == "_blackhole_pytest_cases":
+    # Install before pytest loads the initial conftests. Only a serial worker publishes a receipt.
+    _save_test_imports = _observe_test_imports(Path(__file__).resolve().parent)
 
 
 def _normalize(detail, tree):
@@ -56,6 +102,8 @@ def _register_phases(config, directory, limit=0):
         if limit:
             raise pytest.UsageError("Blackhole case deadlines require serial pytest execution")
         return
+    if __name__ == "_blackhole_pytest_cases":
+        atexit.register(_save_test_imports)
     config.pluginmanager.register(_Cases(directory, limit))
 
 

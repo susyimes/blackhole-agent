@@ -56,9 +56,9 @@ def file_digest(path: Path) -> bytes:
     return digest.digest()
 
 
-def inputs_digest(entries: Iterable[tuple[bytes, bytes]]) -> str:
+def inputs_digest(entries: Iterable[tuple[bytes, bytes]], *, ordered: bool = False) -> str:
     digest = hashlib.sha256()
-    for name, content in sorted(entries):
+    for name, content in (entries if ordered else sorted(entries)):
         digest.update(name + b"\0" + len(content).to_bytes(2, "big") + content)
     return digest.hexdigest()
 

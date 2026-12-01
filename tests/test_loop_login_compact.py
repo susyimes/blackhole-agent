@@ -20,7 +20,6 @@ from blackhole_agent.loop_login_compact import (
     compact_login_audit_tombstones,
 )
 from blackhole_agent.loop_login_prune import (
-    DEFAULT_PRUNE_RETENTION_DAYS,
     prune_login_scrub_audit,
 )
 from blackhole_agent.loop_login_rollup import (
@@ -28,7 +27,6 @@ from blackhole_agent.loop_login_rollup import (
     LOOP_LOGIN_ROLLUP_ID,
 )
 from blackhole_agent.loop_login_tombstone import (
-    LOGIN_AUDIT_TOMBSTONE_EVENT,
     is_login_audit_tombstone,
 )
 from blackhole_agent.loop_login_task import (
@@ -42,31 +40,11 @@ from blackhole_agent.loop_login_task import (
 )
 from blackhole_agent.loop_login_sweep import sweep_login_tasks_missing_registration
 from blackhole_agent.mission_selection import assess_mission_selection
-from tests.loop_login_fixtures import RecordingScheduler, aged_iso, seed_orphaned_loop
+from tests.loop_login_fixtures import RecordingScheduler, fresh_dead_pid, seed_orphaned_loop, tombstone
 
 
 seed_orphaned = partial(seed_orphaned_loop, loop_id="login-compact-test")
-
-
-def fresh_dead_pid(start: int = 1_000_253) -> int:
-    pid = start
-    while unbound.pid_is_running(pid):
-        pid += 2
-    return pid
-
-
-def ancient_tombstone(task_name: str, *, pruned_days: int) -> dict:
-    return {
-        "schema_version": 1,
-        "event": LOGIN_AUDIT_TOMBSTONE_EVENT,
-        "tombstone": True,
-        "task_name": task_name,
-        "repo_path": "repo",
-        "reason": "registration_gone",
-        "aged_out_scrubbed_at": aged_iso(pruned_days + DEFAULT_PRUNE_RETENTION_DAYS),
-        "pruned_at": aged_iso(pruned_days),
-        "retention_days": DEFAULT_PRUNE_RETENTION_DAYS,
-    }
+ancient_tombstone = partial(tombstone, repo_path="repo")
 
 
 def test_builtin_proof_compacts_long_gone_tombstones_without_disturbing_live_owner():
@@ -168,7 +146,7 @@ def test_sweep_append_compacts_long_gone_tombstone_and_keeps_live_owner(tmp_path
 
     orphan = tmp_path / "orphan-repo"
     orphan.mkdir()
-    seed_orphaned(orphan, pid=fresh_dead_pid())
+    seed_orphaned(orphan, pid=fresh_dead_pid(1_000_253))
     surviving = tmp_path / "surviving-repo"
     surviving.mkdir()
     state_path = seed_orphaned(surviving, pid=os.getpid(), status="running_mission")

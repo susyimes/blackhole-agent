@@ -1,9 +1,9 @@
 """Run bounded pytest shards and resume passes against the same working inputs.
 
-Shared inputs cover tracked and nonignored files in Git, or project files in a
-standalone suite. Each shard also owns its top-level test files. Interpreter
-caches and this runner's ledger are outputs. Use --no-resume when tests depend
-on external state. See ``python -m blackhole_agent.suite_shards --help``.
+Shared inputs include tracked and nonignored files in Git, or project files in
+a standalone suite. Top-level tests are checked by name and by the bytes each
+shard used. Workers without import evidence depend on all top-level tests.
+Use --no-resume for external state.
 """
 
 from __future__ import annotations
@@ -63,7 +63,8 @@ def shard_digest(repo_root: Path, files: Sequence[Path], *, contents: Mapping[Pa
     for path in files:
         name = os.fsencode(path.absolute().relative_to(root).as_posix())
         entries.append((name, contents[path] if contents is not None else file_digest(path)))
-    return inputs_digest(entries)
+    # A different collection order can execute a different set of imports.
+    return inputs_digest(entries, ordered=True)
 
 
 _DURATION_LINE = re.compile(r"^\s*(\d+(?:\.\d+)?)s\s+(?:call|setup|teardown)\s+(\S+?)\s*$")
@@ -131,6 +132,16 @@ def _save_shard(path: Path, key: str, record: dict[str, Any]) -> None:
         ledger = _load_ledger(path)
         ledger["shards"][key] = record
         atomic_write_json(path, ledger)
+
+
+def _test_dependencies(directory: Path, hashes: dict[str, str]) -> dict[str, str]:
+    try:
+        names = json.loads((directory / "test-imports.json").read_bytes())
+        if isinstance(names, list):
+            return {name: hashes[name] for name in names}
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return hashes  # Missing or incomplete observation, e.g. xdist or a nested Python process.
 
 
 def _locked_pytest_spec() -> str:
@@ -338,9 +349,11 @@ def run_suite_shards(
 
     initial = snapshot()
     files = sorted(initial[1]) if initial is not None else list_test_files(root)
+    test_hashes = {os.path.normcase(path.name): digest.hex() for path, digest in initial[1].items()} if initial else {}
     shards = shard_files(files, shard_count, weights=weights)
     settings = {k: v for k, v in env.items() if k.startswith("PYTEST_") or k == "PYTHONPATH"}
-    identity = [initial[0] if initial else None, str(root), sys.platform, sys.version,
+    # Adding a module can satisfy an optional import that previously found nothing.
+    identity = [initial[0] if initial else None, sorted(test_hashes), str(root), sys.platform, sys.version,
                 pytest_runner, pytest_command, settings]
     if case_timeout is not None:
         identity.append(case_timeout)
@@ -359,9 +372,12 @@ def run_suite_shards(
             if weights:
                 entry["estimated_seconds"] = round(sum(weights.get(path.name, 0.0) for path in group), 3)
             previous = ledger["shards"].get(key)
+            dependencies = previous.get("test_dependencies") if isinstance(previous, dict) else None
             result = None
+            directory = Path(overlay) / f"shard-{index}"
             if (
-                resume and initial is not None and isinstance(previous, dict) and previous.get("context") == context
+                resume and initial is not None and isinstance(dependencies, dict)
+                and dependencies.items() <= test_hashes.items() and previous.get("context") == context
                 and previous.get("status") == "passed" and previous.get("exit_code") == 0
             ):
                 entry.update(status="passed", exit_code=0, resumed=True)
@@ -370,7 +386,7 @@ def run_suite_shards(
                     continue
             else:
                 result = _run_shard(root, group, timeout=shard_timeout, env=env, pytest_command=pytest_command,
-                                    case_timeout=case_timeout, directory=Path(overlay) / f"shard-{index}")
+                                    case_timeout=case_timeout, directory=directory)
                 entry.update(result)
             if initial is None:
                 continue
@@ -380,6 +396,8 @@ def run_suite_shards(
                 break
             if result is not None:
                 saved = dict(result, context=context)
+                if result["status"] == "passed":
+                    saved["test_dependencies"] = _test_dependencies(directory, test_hashes)
                 del saved["output_tail"]
                 try:
                     _save_shard(ledger_file, key, saved)
