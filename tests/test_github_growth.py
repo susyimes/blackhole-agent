@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Barrier, Event
 
 import pytest
+import requests
 from typer.testing import CliRunner
 
 import blackhole_agent.github_growth as github_growth
@@ -91,6 +92,27 @@ def event_payload(event_id: str, kind: str, title: str, *, created_at: str | Non
         "created_at": created_at,
         "payload": payload,
     }
+
+
+def issue_event(repo, event_id, number, title, body, *, actor="octocat"):
+    raw = event_payload(event_id, "IssuesEvent", title)
+    raw["actor"] = {"login": actor}
+    raw["payload"] = {"action": "opened", "issue": {
+        "title": title, "html_url": f"https://github.com/{repo}/issues/{number}", "body": body,
+    }}
+    return normalize_event(repo, raw)
+
+
+def push_event(event_id, message, *, repo="omnigent-ai/omnigent"):
+    return normalize_event(repo, event_payload(event_id, "PushEvent", message))
+
+
+def signal_fixture(event_id, kind, title, *, reason, action, confidence, repo="omnigent-ai/omnigent",
+                   link="", risk_flags=()):
+    return GrowthSignal(
+        event_id=event_id, repo=repo, kind=kind, title=title, url=f"https://github.com/{repo}{link}",
+        relevance_reason=reason, risk_flags=list(risk_flags), recommended_action=action, confidence=confidence,
+    )
 
 
 @dataclass
@@ -311,10 +333,7 @@ def test_github_events_client_searches_trending_repositories():
 
 
 def test_extract_growth_signals_flags_privacy_leakage_for_review():
-    event = normalize_event(
-        "example/repo",
-        event_payload("2", "PushEvent", "log auth token to validation report"),
-    )
+    event = push_event("2", "log auth token to validation report", repo="example/repo")
     signals = extract_growth_signals([event], topics=["security", "workflow"])
 
     assert len(signals) == 1
@@ -325,10 +344,7 @@ def test_extract_growth_signals_flags_privacy_leakage_for_review():
 
 
 def test_extract_growth_signals_does_not_flag_generic_security_token_language():
-    event = normalize_event(
-        "example/repo",
-        event_payload("2", "PushEvent", "security token handling tests"),
-    )
+    event = push_event("2", "security token handling tests", repo="example/repo")
     signals = extract_growth_signals([event], topics=["security", "workflow"])
 
     assert len(signals) == 1
@@ -337,10 +353,7 @@ def test_extract_growth_signals_does_not_flag_generic_security_token_language():
 
 
 def test_push_commit_patterns_keep_clusters_with_clear_test_evidence():
-    event = normalize_event(
-        "omnigent-ai/omnigent",
-        event_payload("test-cluster", "PushEvent", "test(e2e): add comments REST API integration tests"),
-    )
+    event = push_event("test-cluster", "test(e2e): add comments REST API integration tests")
 
     signals = extract_growth_signals([event], topics=["agent"])
     proposal = build_proposals(signals)[0]
@@ -360,14 +373,8 @@ def test_push_commit_patterns_keep_clusters_with_clear_test_evidence():
 
 def test_push_commit_patterns_mark_generic_workflow_clusters_as_validation_gap():
     events = [
-        normalize_event(
-            "omnigent-ai/omnigent",
-            event_payload("generic-workflow", "PushEvent", "workflow polish for session labels"),
-        ),
-        normalize_event(
-            "omnigent-ai/omnigent",
-            event_payload("covered-test", "PushEvent", "test(server/routes): add unit tests for route modules"),
-        ),
+        push_event("generic-workflow", "workflow polish for session labels"),
+        push_event("covered-test", "test(server/routes): add unit tests for route modules"),
     ]
 
     signals = extract_growth_signals(events, topics=["workflow", "test"])
@@ -383,15 +390,10 @@ def test_push_commit_patterns_mark_generic_workflow_clusters_as_validation_gap()
 
 
 def test_llm_interpreted_push_patterns_inherit_test_evidence_gap():
-    signal = GrowthSignal(
-        event_id="generic-workflow-push",
-        repo="omnigent-ai/omnigent",
-        kind="PushEvent",
-        title="workflow polish for session labels",
-        url="https://github.com/omnigent-ai/omnigent",
-        relevance_reason="push commit message names workflow polish without validation proof",
-        risk_flags=[],
-        recommended_action="cluster commit messages and keep only patterns with clear test evidence",
+    signal = signal_fixture(
+        "generic-workflow-push", "PushEvent", "workflow polish for session labels",
+        reason="push commit message names workflow polish without validation proof",
+        action="cluster commit messages and keep only patterns with clear test evidence",
         confidence=0.72,
     )
     proposals = github_growth.clamp_llm_candidates_to_proposals(
@@ -421,22 +423,10 @@ def test_llm_interpreted_push_patterns_inherit_test_evidence_gap():
 
 
 def test_extract_growth_signals_allows_remote_execution_sandboxes_for_local_validation():
-    event = normalize_event(
-        "example/repo",
-        {
-            "id": "k8s-runner",
-            "type": "IssuesEvent",
-            "actor": {"login": "octocat"},
-            "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "payload": {
-                "action": "opened",
-                "issue": {
-                    "title": "Feature request: Kubernetes sandbox launcher",
-                    "html_url": "https://github.com/example/repo/issues/39",
-                    "body": "Launch runner Pods with RBAC and a service account in a K8s cluster.",
-                },
-            },
-        },
+    event = issue_event(
+        "example/repo", "k8s-runner", 39,
+        "Feature request: Kubernetes sandbox launcher",
+        "Launch runner Pods with RBAC and a service account in a K8s cluster.",
     )
 
     signals = extract_growth_signals([event], topics=["workflow"])
@@ -449,25 +439,12 @@ def test_extract_growth_signals_allows_remote_execution_sandboxes_for_local_vali
 
 
 def test_tool_dispatch_gaps_can_become_local_validation_candidates(tmp_path):
-    event = normalize_event(
-        "omnigent-ai/omnigent",
-        {
-            "id": "web-search-gap",
-            "type": "IssuesEvent",
-            "actor": {"login": "wildcard"},
-            "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "payload": {
-                "action": "opened",
-                "issue": {
-                    "title": "web_search is non-functional on non-OpenAI models",
-                    "html_url": "https://github.com/omnigent-ai/omnigent/issues/53",
-                    "body": (
-                        "The web_search builtin reaches the runner dispatch table with no handler and returns "
-                        "Error: web_search not in local dispatch table for provider-backed models."
-                    ),
-                },
-            },
-        },
+    event = issue_event(
+        "omnigent-ai/omnigent", "web-search-gap", 53,
+        "web_search is non-functional on non-OpenAI models",
+        "The web_search builtin reaches the runner dispatch table with no handler and returns Error: "
+        "web_search not in local dispatch table for provider-backed models.",
+        actor="wildcard",
     )
 
     signals = extract_growth_signals([event], topics=["agent"])
@@ -493,22 +470,10 @@ def test_tool_dispatch_gaps_can_become_local_validation_candidates(tmp_path):
 
 
 def test_skill_and_tool_integration_signals_get_bounded_validation_route():
-    event = normalize_event(
-        "baskduf/FableCodex",
-        {
-            "id": "skill-route",
-            "type": "IssuesEvent",
-            "actor": {"login": "octocat"},
-            "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "payload": {
-                "action": "opened",
-                "issue": {
-                    "title": "Codex skills should route workflow gates to plugins",
-                    "html_url": "https://github.com/baskduf/FableCodex/issues/12",
-                    "body": "Skill routing should recognize workflow gates and tool integrations.",
-                },
-            },
-        },
+    event = issue_event(
+        "baskduf/FableCodex", "skill-route", 12,
+        "Codex skills should route workflow gates to plugins",
+        "Skill routing should recognize workflow gates and tool integrations.",
     )
 
     signals = extract_growth_signals([event], topics=["skill"])
@@ -525,10 +490,7 @@ def test_skill_and_tool_integration_signals_get_bounded_validation_route():
 
 
 def test_extract_growth_signals_allows_agent_governance_controls_for_local_validation():
-    event = normalize_event(
-        "example/repo",
-        event_payload("governance", "PushEvent", "agent policy gates for spend and tool access"),
-    )
+    event = push_event("governance", "agent policy gates for spend and tool access", repo="example/repo")
 
     signals = extract_growth_signals([event], topics=["agent"])
 
@@ -544,10 +506,7 @@ def test_extract_growth_signals_allows_agent_governance_controls_for_local_valid
 
 
 def test_governance_controls_can_apply_locally_and_name_validation_gate_in_codex_task(tmp_path):
-    event = normalize_event(
-        "omnigent-ai/omnigent",
-        event_payload("governance", "PushEvent", "policies pause before risky shell commands and cap spend"),
-    )
+    event = push_event("governance", "policies pause before risky shell commands and cap spend")
     signals = extract_growth_signals([event], topics=["agent"])
     proposal = build_proposals(signals)[0]
 
@@ -576,10 +535,7 @@ def test_governance_controls_can_apply_locally_and_name_validation_gate_in_codex
 
 
 def test_governance_digest_marks_local_validation_scope_as_autonomous():
-    event = normalize_event(
-        "omnigent-ai/omnigent",
-        event_payload("governance", "PushEvent", "policies pause before risky shell commands and cap spend"),
-    )
+    event = push_event("governance", "policies pause before risky shell commands and cap spend")
     signals = extract_growth_signals([event], topics=["agent"])
     proposal = build_proposals(signals)[0]
 
@@ -757,93 +713,50 @@ def digest_item(item_id, kind, url, *, summary, reason, confidence, risk_flags=(
     }
 
 
-def test_llm_proposal_review_rejects_unknown_evidence_ref():
-    evidence_package = build_proposal_evidence_package(
-        {
-            "digest_id": "github-growth-llm-review",
-            "generated_at": "2026-06-15T08:00:00Z",
-            "items": [
-                digest_item("event-1", "PullRequestEvent", "https://github.com/example/repo/pull/1",
-                            summary="example/repo: improve workflow",
-                            reason="matched topics: agent", confidence=0.8)
-            ],
-        }
-    )
-    raw_response = json.dumps(
-        {
-            "schema_version": 1,
-            "input_digest_id": "github-growth-llm-review",
-            "run_interpretation": "A candidate route exists.",
-            "self_model_reading": {"status": "blank_but_available"},
-            "proposals": [
-                {
-                    "proposal_id": "llm-missing-ref",
-                    "kind": "test",
-                    "summary": "Improve proposal generation.",
-                    "evidence_refs": ["missing-event"],
-                    "added_risk_flags": [],
-                    "validation_task": "Validate locally with focused tests.",
-                    "rationale": "The route needs tests.",
-                    "uncertainty": "",
-                    "self_effect": "Improves future proposal selection.",
-                    "action_lane": "controller_design",
-                }
-            ],
-            "rejected_items": [],
-        }
-    )
+def candidate_proposal(proposal_id, kind, refs, *, summary, validation_task="Validate locally with focused tests.",
+                       rationale="The route needs tests.", uncertainty="", self_effect="Improves future proposal selection.",
+                       action_lane="local_validation_candidate", **extra):
+    return {
+        "proposal_id": proposal_id, "kind": kind, "evidence_refs": refs, "added_risk_flags": [], "summary": summary,
+        "validation_task": validation_task, "rationale": rationale, "uncertainty": uncertainty,
+        "self_effect": self_effect, "action_lane": action_lane, **extra,
+    }
 
-    review = review_llm_proposal_response(raw_response, evidence_package, mode="llm")
 
+def proposal_reply(digest_id, interpretation, *proposals, reading="unchanged", rejected=()):
+    return json.dumps({
+        "schema_version": 1, "input_digest_id": digest_id, "run_interpretation": interpretation,
+        "self_model_reading": {"status": reading}, "proposals": proposals, "rejected_items": rejected,
+    })
+
+
+def rejected_evidence_errors(generated_at, proposal_id, refs, **fields):
+    item = digest_item("event-1", "PullRequestEvent", "https://github.com/example/repo/pull/1",
+                       summary="example/repo: improve workflow", reason="matched topics: agent", confidence=0.8)
+    digest = {"digest_id": "github-growth-llm-review", "generated_at": generated_at, "items": [item]}
+    raw_response = proposal_reply(
+        digest["digest_id"], "A candidate route exists.",
+        candidate_proposal(proposal_id, "test", refs, summary="Improve proposal generation.",
+                           action_lane="controller_design", **fields),
+        reading="blank_but_available",
+    )
+    review = review_llm_proposal_response(raw_response, build_proposal_evidence_package(digest), mode="llm")
     assert review.status == "rejected"
     assert review.accepted_count == 0
     assert review.rejected_count == 1
-    assert "unknown item ids" in review.rejected_candidates[0]["errors"][0]
+    return review.rejected_candidates[0]["errors"][0]
+
+
+def test_llm_proposal_review_rejects_unknown_evidence_ref():
+    assert "unknown item ids" in rejected_evidence_errors("2026-06-15T08:00:00Z", "llm-missing-ref", ["missing-event"])
 
 
 def test_llm_proposal_review_rejects_candidate_supplied_evidence_urls():
-    evidence_package = build_proposal_evidence_package(
-        {
-            "digest_id": "github-growth-llm-review",
-            "generated_at": "2026-06-15T09:37:47Z",
-            "items": [
-                digest_item("event-1", "PullRequestEvent", "https://github.com/example/repo/pull/1",
-                            summary="example/repo: improve workflow",
-                            reason="matched topics: agent", confidence=0.8)
-            ],
-        }
+    error = rejected_evidence_errors(
+        "2026-06-15T09:37:47Z", "llm-new-url", ["event-1"], evidence_urls=["https://github.com/unfrozen/repo"],
+        uncertainty="The supplied URL was not in the frozen package.",
     )
-    raw_response = json.dumps(
-        {
-            "schema_version": 1,
-            "input_digest_id": "github-growth-llm-review",
-            "run_interpretation": "A candidate route exists.",
-            "self_model_reading": {"status": "blank_but_available"},
-            "proposals": [
-                {
-                    "proposal_id": "llm-new-url",
-                    "kind": "test",
-                    "summary": "Improve proposal generation.",
-                    "evidence_refs": ["event-1"],
-                    "evidence_urls": ["https://github.com/unfrozen/repo"],
-                    "added_risk_flags": [],
-                    "validation_task": "Validate locally with focused tests.",
-                    "rationale": "The route needs tests.",
-                    "uncertainty": "The supplied URL was not in the frozen package.",
-                    "self_effect": "Improves future proposal selection.",
-                    "action_lane": "controller_design",
-                }
-            ],
-            "rejected_items": [],
-        }
-    )
-
-    review = review_llm_proposal_response(raw_response, evidence_package, mode="llm")
-
-    assert review.status == "rejected"
-    assert review.accepted_count == 0
-    assert review.rejected_count == 1
-    assert "evidence_urls must be derived from frozen evidence_refs" in review.rejected_candidates[0]["errors"][0]
+    assert "evidence_urls must be derived from frozen evidence_refs" in error
 
 
 def test_proposal_evidence_package_truncates_context_without_mutating_evidence_refs():
@@ -947,28 +860,17 @@ def test_proposal_evidence_package_truncates_context_without_mutating_evidence_r
     assert first["self_model"]["content"] == "z" * 10
     assert first["self_model"]["truncated"] is True
 
-    raw_response = json.dumps(
-        {
-            "schema_version": 1,
-            "input_digest_id": "github-growth-context-budget",
-            "run_interpretation": "Use the preserved citation.",
-            "self_model_reading": {"status": "bounded"},
-            "proposals": [
-                {
-                    "proposal_id": "preserved-ref",
-                    "kind": "test",
-                    "summary": "Add context budget tests.",
-                    "evidence_refs": ["event-1"],
-                    "added_risk_flags": [],
-                    "validation_task": "Validate locally with oversized synthetic context.",
-                    "rationale": "The evidence package must preserve citation identity.",
-                    "uncertainty": "Only synthetic size pressure is covered, and truncated items may hide additional details.",
-                    "self_effect": "Improves evidence preservation.",
-                    "action_lane": "local_validation_candidate",
-                }
-            ],
-            "rejected_items": [],
-        }
+    raw_response = proposal_reply(
+        "github-growth-context-budget", "Use the preserved citation.",
+        candidate_proposal(
+            "preserved-ref", "test", ["event-1"],
+            summary="Add context budget tests.",
+            validation_task="Validate locally with oversized synthetic context.",
+            rationale="The evidence package must preserve citation identity.",
+            uncertainty="Only synthetic size pressure is covered, and truncated items may hide additional details.",
+            self_effect="Improves evidence preservation.",
+        ),
+        reading="bounded",
     )
 
     review = review_llm_proposal_response(raw_response, first, mode="hybrid")
@@ -1031,40 +933,27 @@ def test_proposal_evidence_package_prioritizes_items_before_truncation():
         "https://github.com/omnigent-ai/omnigent/privacy",
     ]
 
-    raw_response = json.dumps(
-        {
-            "schema_version": 1,
-            "input_digest_id": "github-growth-context-priority",
-            "run_interpretation": "Prioritize risk and confidence under context pressure.",
-            "self_model_reading": {"status": "bounded"},
-            "proposals": [
-                {
-                    "proposal_id": "risk-review-preserved",
-                    "kind": "follow_up_issue",
-                    "summary": "Keep privacy-boundary routes reviewable.",
-                    "evidence_refs": ["review-boundary"],
-                    "added_risk_flags": [],
-                    "validation_task": "Validate locally that privacy-boundary routes remain review-gated.",
-                    "rationale": "Risk evidence should not be lost when item counts grow.",
-                    "uncertainty": "Synthetic digest only covers ranking behavior, and omitted items may hide additional details.",
-                    "self_effect": "Improves safety review under context pressure.",
-                    "action_lane": "risk_review_before_local_change",
-                },
-                {
-                    "proposal_id": "confidence-route",
-                    "kind": "code_patch",
-                    "summary": "Add context-budget routing checks.",
-                    "evidence_refs": ["top-confidence", "middle-confidence"],
-                    "added_risk_flags": [],
-                    "validation_task": "Replay oversized synthetic context locally.",
-                    "rationale": "High-confidence evidence should remain available for proposal generation.",
-                    "uncertainty": "Does not call an external model, and truncated items may hide additional details.",
-                    "self_effect": "Keeps proposal count stable under truncation.",
-                    "action_lane": "local_validation_candidate",
-                },
-            ],
-            "rejected_items": ["low-earliest"],
-        }
+    raw_response = proposal_reply(
+        "github-growth-context-priority", "Prioritize risk and confidence under context pressure.",
+        candidate_proposal(
+            "risk-review-preserved", "follow_up_issue", ["review-boundary"],
+            summary="Keep privacy-boundary routes reviewable.",
+            validation_task="Validate locally that privacy-boundary routes remain review-gated.",
+            rationale="Risk evidence should not be lost when item counts grow.",
+            uncertainty="Synthetic digest only covers ranking behavior, and omitted items may hide additional details.",
+            self_effect="Improves safety review under context pressure.",
+            action_lane="risk_review_before_local_change",
+        ),
+        candidate_proposal(
+            "confidence-route", "code_patch", ["top-confidence", "middle-confidence"],
+            summary="Add context-budget routing checks.",
+            validation_task="Replay oversized synthetic context locally.",
+            rationale="High-confidence evidence should remain available for proposal generation.",
+            uncertainty="Does not call an external model, and truncated items may hide additional details.",
+            self_effect="Keeps proposal count stable under truncation.",
+        ),
+        reading="bounded",
+        rejected=["low-earliest"],
     )
 
     review = review_llm_proposal_response(raw_response, first, mode="hybrid")
@@ -1115,28 +1004,17 @@ def test_proposal_evidence_package_boosts_repeated_review_activity_without_overw
     ]
     assert evidence_package["context_budget"]["truncated_item_ids"] == ["repo-trend", "generic-push"]
 
-    raw_response = json.dumps(
-        {
-            "schema_version": 1,
-            "input_digest_id": "github-growth-review-signal-ranking",
-            "run_interpretation": "Use repeated upstream review activity as bounded confidence evidence.",
-            "self_model_reading": {"status": "unchanged"},
-            "proposals": [
-                {
-                    "proposal_id": "review-signal-test-route",
-                    "kind": "test",
-                    "summary": "Add ranking coverage for repeated review activity.",
-                    "evidence_refs": ["review-comment", "review-event"],
-                    "added_risk_flags": [],
-                    "validation_task": "Replay synthetic review activity ranking locally.",
-                    "rationale": "Repeated PR review comments are useful confidence signals for validation routes.",
-                    "uncertainty": "Synthetic fixture only covers bounded ranking behavior, and truncated items may hide additional details.",
-                    "self_effect": "Improves trend intelligence proposal selection.",
-                    "action_lane": "local_validation_candidate",
-                }
-            ],
-            "rejected_items": ["repo-trend", "generic-push"],
-        }
+    raw_response = proposal_reply(
+        "github-growth-review-signal-ranking", "Use repeated upstream review activity as bounded confidence evidence.",
+        candidate_proposal(
+            "review-signal-test-route", "test", ["review-comment", "review-event"],
+            summary="Add ranking coverage for repeated review activity.",
+            validation_task="Replay synthetic review activity ranking locally.",
+            rationale="Repeated PR review comments are useful confidence signals for validation routes.",
+            uncertainty="Synthetic fixture only covers bounded ranking behavior, and truncated items may hide additional details.",
+            self_effect="Improves trend intelligence proposal selection.",
+        ),
+        rejected=["repo-trend", "generic-push"],
     )
 
     review = review_llm_proposal_response(raw_response, evidence_package, mode="hybrid")
@@ -1239,28 +1117,18 @@ def test_proposal_evidence_package_disambiguates_duplicate_item_ids_under_contex
         (2, "duplicate-signal__item_3", "selected", 1),
     ]
 
-    raw_response = json.dumps(
-        {
-            "schema_version": 1,
-            "input_digest_id": "github-growth-duplicate-context-ids",
-            "run_interpretation": "Use the risk duplicate as the review boundary.",
-            "self_model_reading": {"status": "unchanged"},
-            "proposals": [
-                {
-                    "proposal_id": "duplicate-ref-route",
-                    "kind": "follow_up_issue",
-                    "summary": "Keep privacy-boundary duplicate evidence reviewable.",
-                    "evidence_refs": ["duplicate-signal__item_3"],
-                    "added_risk_flags": [],
-                    "validation_task": "Validate locally that duplicate context ids remain unambiguous.",
-                    "rationale": "Duplicate upstream ids should not collapse proposal evidence.",
-                    "uncertainty": "Synthetic duplicate ids only cover local evidence packaging, and truncated duplicates may hide additional details.",
-                    "self_effect": "Improves replayability of future trend-derived proposals.",
-                    "action_lane": "risk_review_before_local_change",
-                }
-            ],
-            "rejected_items": ["duplicate-signal__item_1"],
-        }
+    raw_response = proposal_reply(
+        "github-growth-duplicate-context-ids", "Use the risk duplicate as the review boundary.",
+        candidate_proposal(
+            "duplicate-ref-route", "follow_up_issue", ["duplicate-signal__item_3"],
+            summary="Keep privacy-boundary duplicate evidence reviewable.",
+            validation_task="Validate locally that duplicate context ids remain unambiguous.",
+            rationale="Duplicate upstream ids should not collapse proposal evidence.",
+            uncertainty="Synthetic duplicate ids only cover local evidence packaging, and truncated duplicates may hide additional details.",
+            self_effect="Improves replayability of future trend-derived proposals.",
+            action_lane="risk_review_before_local_change",
+        ),
+        rejected=["duplicate-signal__item_1"],
     )
 
     review = review_llm_proposal_response(raw_response, evidence_package, mode="hybrid")
@@ -1324,52 +1192,34 @@ def test_pr_event_digest_pressure_records_uncertainty_and_rejects_duplicate_prop
     assert preflight["evidence_truncation_uncertainty"] == uncertainty
     assert "github.com" not in json.dumps(uncertainty, sort_keys=True)
 
-    raw_response = json.dumps(
-        {
-            "schema_version": 1,
-            "input_digest_id": "github-growth-pr-event-pressure",
-            "run_interpretation": "Many generic PR events were truncated, so only selected refs are usable.",
-            "self_model_reading": {"status": "unchanged"},
-            "proposals": [
-                {
-                    "proposal_id": "pr-pressure-context",
-                    "kind": "no_action",
-                    "summary": "Treat repeated generic PR events as aggregate uncertainty only.",
-                    "evidence_refs": ["pr-1", "pr-2"],
-                    "added_risk_flags": [],
-                    "validation_task": "Record the selected generic PR refs as low-detail context without local behavior change.",
-                    "rationale": "The selected events show repeated generic PR activity but no PR-specific implementation detail.",
-                    "uncertainty": "Most PR items were truncated and titles were generic, so PR-specific details are unknown.",
-                    "self_effect": "Keeps proposal generation from overclaiming high-volume PR streams.",
-                    "action_lane": "aggregate_uncertainty_context",
-                },
-                {
-                    "proposal_id": "pr-pressure-route",
-                    "kind": "code_patch",
-                    "summary": "Improve PR-event digest resilience under truncation.",
-                    "evidence_refs": ["pr-1", "pr-2"],
-                    "added_risk_flags": [],
-                    "validation_task": "Replay a synthetic high-volume PR-event digest locally.",
-                    "rationale": "The selected events show repeated generic PR activity.",
-                    "uncertainty": "Most PR items were truncated and titles were generic, so PR-specific details are unknown.",
-                    "self_effect": "Would incorrectly promote generic PR metadata into a behavior patch.",
-                    "action_lane": "local_validation_candidate",
-                },
-                {
-                    "proposal_id": "pr-truncated-ref",
-                    "kind": "documentation",
-                    "summary": "Invalidly cites a truncated item.",
-                    "evidence_refs": ["pr-9"],
-                    "added_risk_flags": [],
-                    "validation_task": "Document selected-item-only citation.",
-                    "rationale": "This should fail because pr-9 was outside the frozen items list.",
-                    "uncertainty": "Truncated refs cannot be used as evidence.",
-                    "self_effect": "Would weaken replayability.",
-                    "action_lane": "local_validation_candidate",
-                },
-            ],
-            "rejected_items": ["pr-4", "pr-5", "pr-6", "pr-7", "pr-8", "pr-9", "pr-10"],
-        }
+    raw_response = proposal_reply(
+        "github-growth-pr-event-pressure", "Many generic PR events were truncated, so only selected refs are usable.",
+        candidate_proposal(
+            "pr-pressure-context", "no_action", ["pr-1", "pr-2"],
+            summary="Treat repeated generic PR events as aggregate uncertainty only.",
+            validation_task="Record the selected generic PR refs as low-detail context without local behavior change.",
+            rationale="The selected events show repeated generic PR activity but no PR-specific implementation detail.",
+            uncertainty="Most PR items were truncated and titles were generic, so PR-specific details are unknown.",
+            self_effect="Keeps proposal generation from overclaiming high-volume PR streams.",
+            action_lane="aggregate_uncertainty_context",
+        ),
+        candidate_proposal(
+            "pr-pressure-route", "code_patch", ["pr-1", "pr-2"],
+            summary="Improve PR-event digest resilience under truncation.",
+            validation_task="Replay a synthetic high-volume PR-event digest locally.",
+            rationale="The selected events show repeated generic PR activity.",
+            uncertainty="Most PR items were truncated and titles were generic, so PR-specific details are unknown.",
+            self_effect="Would incorrectly promote generic PR metadata into a behavior patch.",
+        ),
+        candidate_proposal(
+            "pr-truncated-ref", "documentation", ["pr-9"],
+            summary="Invalidly cites a truncated item.",
+            validation_task="Document selected-item-only citation.",
+            rationale="This should fail because pr-9 was outside the frozen items list.",
+            uncertainty="Truncated refs cannot be used as evidence.",
+            self_effect="Would weaken replayability.",
+        ),
+        rejected=["pr-4", "pr-5", "pr-6", "pr-7", "pr-8", "pr-9", "pr-10"],
     )
 
     review = review_llm_proposal_response(raw_response, evidence_package, mode="hybrid")
@@ -1519,37 +1369,26 @@ def test_generic_pr_opened_and_labeled_metadata_is_clustered_and_downweighted():
 
 def test_digest_groups_low_detail_upstream_movement_by_available_triage_fields():
     signals = [
-        GrowthSignal(
-            event_id="generic-pr",
-            repo="omnigent-ai/omnigent",
-            kind="PullRequestEvent",
-            title="opened pull request: untitled pull request",
-            url="https://github.com/omnigent-ai/omnigent/pull/500",
-            relevance_reason="generic PullRequestEvent item with missing PR details",
-            risk_flags=[],
-            recommended_action="compare the pull request approach with local agent behavior before drafting a change",
+        signal_fixture(
+            "generic-pr", "PullRequestEvent", "opened pull request: untitled pull request",
+            link="/pull/500",
+            reason="generic PullRequestEvent item with missing PR details",
+            action="compare the pull request approach with local agent behavior before drafting a change",
             confidence=0.9,
         ),
-        GrowthSignal(
-            event_id="review-anchor",
-            repo="omnigent-ai/omnigent",
-            kind="PullRequestReviewEvent",
-            title="submitted pull request review (commented): untitled pull request",
-            url="https://github.com/omnigent-ai/omnigent/pull/500#pullrequestreview-4529338631",
-            relevance_reason="review anchor exposed without inspected finding details",
-            risk_flags=[],
-            recommended_action="treat repeated pull request review activity as supporting evidence for local validation or test changes",
+        signal_fixture(
+            "review-anchor", "PullRequestReviewEvent",
+            "submitted pull request review (commented): untitled pull request",
+            link="/pull/500#pullrequestreview-4529338631",
+            reason="review anchor exposed without inspected finding details",
+            action="treat repeated pull request review activity as supporting evidence for local validation or test changes",
             confidence=0.8,
         ),
-        GrowthSignal(
-            event_id="e2e-push",
-            repo="omnigent-ai/omnigent",
-            kind="PushEvent",
-            title="push to copilot/fix-e2e-claude-sdk-sandbox-tests: test(e2e): isolate policy allow response",
-            url="https://github.com/omnigent-ai/omnigent",
-            relevance_reason="push commit message names e2e test coverage",
-            risk_flags=[],
-            recommended_action="cluster commit messages and keep only patterns with clear test evidence",
+        signal_fixture(
+            "e2e-push", "PushEvent",
+            "push to copilot/fix-e2e-claude-sdk-sandbox-tests: test(e2e): isolate policy allow response",
+            reason="push commit message names e2e test coverage",
+            action="cluster commit messages and keep only patterns with clear test evidence",
             confidence=0.72,
         ),
     ]
@@ -1705,31 +1544,18 @@ def test_upstream_evidence_capability_step_prefers_pr_compare_and_retains_privac
 
 def test_build_digest_attaches_upstream_evidence_capability_step_for_current_window():
     signals = [
-        GrowthSignal(
-            event_id="11604932169",
-            repo="SmileLikeYe/agent-chief",
-            kind="ReleaseEvent",
-            title="published release: v0.4.0",
-            url="https://github.com/SmileLikeYe/agent-chief/releases/tag/v0.4.0",
-            relevance_reason="privacy-sensitive release notes stay review-gated",
-            risk_flags=["privacy-leakage"],
-            recommended_action=(
-                "record the privacy-leakage boundary and keep sensitive data out of artifacts "
-                "and runtime changes"
-            ),
-            confidence=0.91,
+        signal_fixture(
+            "11604932169", "ReleaseEvent", "published release: v0.4.0",
+            repo="SmileLikeYe/agent-chief", link="/releases/tag/v0.4.0",
+            reason="privacy-sensitive release notes stay review-gated",
+            action="record the privacy-leakage boundary and keep sensitive data out of artifacts and runtime changes",
+            confidence=0.91, risk_flags=["privacy-leakage"],
         ),
-        GrowthSignal(
-            event_id="11678823206",
+        signal_fixture(
+            "11678823206", "PullRequestEvent", "opened pull request: untitled pull request",
             repo="Tencent-Hunyuan/Hy3",
-            kind="PullRequestEvent",
-            title="opened pull request: untitled pull request",
-            url="https://github.com/Tencent-Hunyuan/Hy3",
-            relevance_reason="generic PullRequestEvent item with missing PR details",
-            risk_flags=[],
-            recommended_action=(
-                "compare the pull request approach with local agent behavior before drafting a change"
-            ),
+            reason="generic PullRequestEvent item with missing PR details",
+            action="compare the pull request approach with local agent behavior before drafting a change",
             confidence=0.88,
         ),
     ]
@@ -1814,38 +1640,25 @@ def test_self_evolution_plan_carries_upstream_evidence_capability_step(tmp_path:
 
 def test_build_digest_redirects_skill_route_pipeline_when_compounder_is_ready():
     signals = [
-        GrowthSignal(
-            event_id="trend:lingbol088-spec/reverse-flow-skill-2",
+        signal_fixture(
+            "trend:lingbol088-spec/reverse-flow-skill-2", "RepositoryTrend",
+            "reverse-flow-skill Codex workflow skill route discovery",
             repo="lingbol088-spec/reverse-flow-skill",
-            kind="RepositoryTrend",
-            title="reverse-flow-skill Codex workflow skill route discovery",
-            url="https://github.com/lingbol088-spec/reverse-flow-skill",
-            relevance_reason="codex_workflow_gate skill_route_discovery_first candidate",
-            risk_flags=[],
-            recommended_action="map to local test lane after skill_route_discovery comparison",
-            confidence=0.91,
+            reason="codex_workflow_gate skill_route_discovery_first candidate",
+            action="map to local test lane after skill_route_discovery comparison", confidence=0.91,
         ),
-        GrowthSignal(
-            event_id="trend:Pluviobyte/rnskill-2",
+        signal_fixture(
+            "trend:Pluviobyte/rnskill-2", "RepositoryTrend", "rnskill generic skill workflow collection",
             repo="Pluviobyte/rnskill",
-            kind="RepositoryTrend",
-            title="rnskill generic skill workflow collection",
-            url="https://github.com/Pluviobyte/rnskill",
-            relevance_reason="generic_skill_workflow skill.md collection",
-            risk_flags=[],
-            recommended_action="map to documentation lane for skill_route_discovery",
-            confidence=0.88,
+            reason="generic_skill_workflow skill.md collection",
+            action="map to documentation lane for skill_route_discovery", confidence=0.88,
         ),
-        GrowthSignal(
-            event_id="trend:SmileLikeYe/agent-chief-2",
+        signal_fixture(
+            "trend:SmileLikeYe/agent-chief-2", "ReleaseEvent", "published release: privacy-sensitive notes",
             repo="SmileLikeYe/agent-chief",
-            kind="ReleaseEvent",
-            title="published release: privacy-sensitive notes",
-            url="https://github.com/SmileLikeYe/agent-chief",
-            relevance_reason="privacy-leakage boundary remains review-only",
-            risk_flags=["privacy-leakage"],
-            recommended_action="retain privacy review boundary without local apply",
-            confidence=0.9,
+            reason="privacy-leakage boundary remains review-only",
+            action="retain privacy review boundary without local apply",
+            confidence=0.9, risk_flags=["privacy-leakage"],
         ),
     ]
 
@@ -2503,6 +2316,31 @@ def test_run_intake_once_updates_state_for_all_paginated_events(tmp_path):
     assert "100" in state["seen_event_ids"]
 
 
+def test_event_page_cache_evicts_by_count_and_bytes(tmp_path, monkeypatch):
+    from blackhole_agent import github_event_pages as pages
+
+    def publish(number, extra=""):
+        request = requests.Request("GET", f"https://example.test/events?page={number}").prepare()
+        page = pages.EventPage.load(tmp_path, request)
+        rows = [{"id": number, "note": extra}]
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["ETag"] = f'"{number}-{len(extra)}"'
+        response._content = json.dumps(rows).encode()
+        assert page.decode(response) == rows
+        return page.path
+
+    monkeypatch.setattr(pages, "_PAGE_LIMIT", 2)
+    first, second = publish(1), publish(2)
+    os.utime(first, (10, 10))
+    third = publish(3)
+    assert set(tmp_path.iterdir()) == {second, third}
+    monkeypatch.setattr(pages, "_BYTE_BUDGET", third.stat().st_size)
+    fourth = publish(4)
+    assert list(tmp_path.iterdir()) == [fourth]
+    assert not publish(4, "oversized").exists()
+
+
 @pytest.mark.parametrize("saved_stars, delta", [(100, 25), (125, 0)])
 def test_run_intake_once_discovers_trends_when_repos_are_omitted(tmp_path, monkeypatch, saved_stars, delta):
     state_path = tmp_path / "state.json"
@@ -2655,27 +2493,17 @@ def test_recovery_finishes_at_original_destinations_after_reconfiguration(tmp_pa
 
 def test_memory_bias_prioritizes_previously_useful_sources():
     signals = [
-        GrowthSignal(
-            event_id="a",
+        signal_fixture(
+            "a", "RepositoryTrend", "trending repository: example/cold",
             repo="example/cold",
-            kind="RepositoryTrend",
-            title="trending repository: example/cold",
-            url="https://github.com/example/cold",
-            relevance_reason="matched topics: workflow",
-            risk_flags=[],
-            recommended_action="test cold",
-            confidence=0.82,
+            reason="matched topics: workflow",
+            action="test cold", confidence=0.82,
         ),
-        GrowthSignal(
-            event_id="b",
+        signal_fixture(
+            "b", "RepositoryTrend", "trending repository: example/hot",
             repo="example/hot",
-            kind="RepositoryTrend",
-            title="trending repository: example/hot",
-            url="https://github.com/example/hot",
-            relevance_reason="matched topics: agent",
-            risk_flags=[],
-            recommended_action="test hot",
-            confidence=0.82,
+            reason="matched topics: agent",
+            action="test hot", confidence=0.82,
         ),
     ]
     memory = GrowthMemory(
@@ -2782,60 +2610,37 @@ def test_completed_theme_window_rolls_to_next_capability_slice():
 
 def test_heuristic_ranking_boosts_repeated_review_activity_after_safety_and_direct_routes():
     signals = [
-        GrowthSignal(
-            event_id="trend",
-            repo="omnigent-ai/omnigent",
-            kind="RepositoryTrend",
-            title="trending repository: omnigent-ai/omnigent",
-            url="https://github.com/omnigent-ai/omnigent",
-            relevance_reason="repository trend has broad harness relevance",
-            risk_flags=[],
-            recommended_action="review repository trend",
-            confidence=0.82,
+        signal_fixture(
+            "trend", "RepositoryTrend", "trending repository: omnigent-ai/omnigent",
+            reason="repository trend has broad harness relevance",
+            action="review repository trend", confidence=0.82,
         ),
-        GrowthSignal(
-            event_id="direct-pr",
-            repo="omnigent-ai/omnigent",
-            kind="PullRequestEvent",
-            title="opened pull request: add validation harness checks",
-            url="https://github.com/omnigent-ai/omnigent/pull/77",
-            relevance_reason="direct code patch candidate",
-            risk_flags=[],
-            recommended_action="compare the pull request approach with local agent behavior before drafting a change",
+        signal_fixture(
+            "direct-pr", "PullRequestEvent", "opened pull request: add validation harness checks",
+            link="/pull/77",
+            reason="direct code patch candidate",
+            action="compare the pull request approach with local agent behavior before drafting a change",
             confidence=0.62,
         ),
-        GrowthSignal(
-            event_id="review-event",
-            repo="omnigent-ai/omnigent",
-            kind="PullRequestReviewEvent",
-            title="submitted pull request review: add validation harness checks",
-            url="https://github.com/omnigent-ai/omnigent/pull/77#pullrequestreview-1",
-            relevance_reason="review activity supports validation route",
-            risk_flags=[],
-            recommended_action="capture review signal",
-            confidence=0.62,
+        signal_fixture(
+            "review-event", "PullRequestReviewEvent",
+            "submitted pull request review: add validation harness checks",
+            link="/pull/77#pullrequestreview-1",
+            reason="review activity supports validation route",
+            action="capture review signal", confidence=0.62,
         ),
-        GrowthSignal(
-            event_id="review-comment",
-            repo="omnigent-ai/omnigent",
-            kind="PullRequestReviewCommentEvent",
-            title="created pull request review comment: add validation harness checks",
-            url="https://github.com/omnigent-ai/omnigent/pull/77#discussion_r1",
-            relevance_reason="review comment supports test route",
-            risk_flags=[],
-            recommended_action="capture review signal",
-            confidence=0.61,
+        signal_fixture(
+            "review-comment", "PullRequestReviewCommentEvent",
+            "created pull request review comment: add validation harness checks",
+            link="/pull/77#discussion_r1",
+            reason="review comment supports test route",
+            action="capture review signal", confidence=0.61,
         ),
-        GrowthSignal(
-            event_id="risk",
-            repo="omnigent-ai/omnigent",
-            kind="IssueCommentEvent",
-            title="token boundary review",
-            url="https://github.com/omnigent-ai/omnigent/issues/5",
-            relevance_reason="risk-gated evidence must stay selected",
-            risk_flags=["privacy-leakage"],
-            recommended_action="record the privacy-leakage boundary",
-            confidence=0.1,
+        signal_fixture(
+            "risk", "IssueCommentEvent", "token boundary review",
+            link="/issues/5",
+            reason="risk-gated evidence must stay selected",
+            action="record the privacy-leakage boundary", confidence=0.1, risk_flags=["privacy-leakage"],
         ),
     ]
 
@@ -3115,10 +2920,7 @@ def test_prepare_branch_and_run_codex_invoke_expected_commands(tmp_path):
 
 
 def test_self_evolution_manifest_records_local_governance_controls(tmp_path):
-    event = normalize_event(
-        "omnigent-ai/omnigent",
-        event_payload("governance", "PushEvent", "policies pause before risky shell commands and cap spend"),
-    )
+    event = push_event("governance", "policies pause before risky shell commands and cap spend")
     proposal = build_proposals(extract_growth_signals([event], topics=["agent"]))[0]
     plan = build_self_evolution_plan(
         {
@@ -3520,10 +3322,7 @@ def test_validation_report_completion_status_rejects_conflicting_decisions() -> 
 
 
 def test_self_evolution_manifest_records_privacy_leakage_safety_boundary(tmp_path):
-    event = normalize_event(
-        "example/repo",
-        event_payload("privacy", "PushEvent", "log auth token to validation report"),
-    )
+    event = push_event("privacy", "log auth token to validation report", repo="example/repo")
     proposal = build_proposals(extract_growth_signals([event], topics=["security", "agent"]))[0]
     assert proposal_manifest_control(proposal)["safety_boundary_requirement"] == (
         "Only offensive behavior, abuse, unauthorized access, or privacy leakage is review-only; "

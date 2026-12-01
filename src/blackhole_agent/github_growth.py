@@ -20,6 +20,7 @@ from rich.console import Console
 
 from blackhole_agent.experience_fuel import harvest_experience, merge_experience_into_proposals
 from blackhole_agent.file_guard import atomic_write_text, file_guard, json_text
+from blackhole_agent.github_event_pages import UnmatchedEventPage, discard_partial_page_writes, get_event_page
 from blackhole_agent.github_quota import GitHubQuota
 from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt
 from blackhole_agent.intake_publication import next_digest_archive, publish_intake_batch, recover_intake_batch
@@ -651,7 +652,7 @@ class GitHubRateLimited(GitHubUnavailable):
         super().__init__(f"{message}. Retry at {until}.", request)
 
 
-_RETRYABLE_GITHUB_ERRORS = (GitHubUnavailable, *_TRANSPORT_ERRORS)
+_RETRYABLE_GITHUB_ERRORS = (GitHubUnavailable, UnmatchedEventPage, *_TRANSPORT_ERRORS)
 
 
 class GitHubEventsClient:
@@ -669,6 +670,7 @@ class GitHubEventsClient:
         self._api_base_url = api_base_url.rstrip("/")
         self._timeout = timeout
         self._quota = GitHubQuota()
+        self._page_directory: Path | None = None
         self._headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "blackhole-agent-github-growth",
@@ -678,13 +680,20 @@ class GitHubEventsClient:
             self._headers["Authorization"] = f"Bearer {token}"
 
     def _for_intake(self, cursor: Path, memory: Path, output: Path) -> "GitHubEventsClient":
-        """Bind quota storage for one poll under its cursor lock."""
+        """Bind per-cursor transport state under the intake lock."""
         scope = stable_hash({"cursor": os.path.normcase(cursor.name), "endpoint": self._api_base_url})
         path = cursor.parent / f".github-quota-{scope[:24]}.json"
-        if any(destination.resolve().is_relative_to(path.resolve()) for destination in (memory, output)):
-            raise ValueError(f"Intake output overlaps the GitHub quota file at {path}")
+        pages = cursor.parent / f".github-pages-{scope[:24]}"
+        for reserved in (path, pages):
+            if any(destination.resolve().is_relative_to(reserved.resolve()) for destination in (cursor, memory, output)):
+                raise ValueError(f"Intake output overlaps GitHub transport storage at {reserved}")
         client = copy(self)
         client._quota = GitHubQuota(path)
+        # Injected transports keep their own request and authentication semantics.
+        if (getattr(self._session.get, "__func__", None) is requests.Session.get
+                and getattr(self._session.request, "__func__", None) is requests.Session.request):
+            client._page_directory = pages
+            discard_partial_page_writes(pages)
         return client
 
     def _search_scope(self, request: requests.PreparedRequest | None, config: GitHubTrendConfig, query: str) -> str:
@@ -711,7 +720,11 @@ class GitHubEventsClient:
             if resource == "search" and (prepare := getattr(self._session, "prepare_request", None)):
                 request = prepare(requests.Request("GET", url, headers=self._headers, params=params))
             raise GitHubRateLimited(f"{failure}: deferred", request, retry_at)
-        response = self._session.get(url, headers=self._headers, params=params, timeout=self._timeout, stream=True)
+        page = None
+        if resource == "core" and self._page_directory is not None:
+            response, page = get_event_page(self._session, url, params, self._headers, self._timeout, self._page_directory)
+        else:
+            response = self._session.get(url, headers=self._headers, params=params, timeout=self._timeout, stream=True)
         try:
             status = response.status_code
             headers = getattr(response, "headers", {})
@@ -725,7 +738,7 @@ class GitHubEventsClient:
                 if status == 408 or 500 <= status < 600:
                     raise GitHubUnavailable(message, request)
                 raise RuntimeError(message)
-            return response, response.json()
+            return response, page.decode(response) if page is not None else response.json()
         except _TRANSPORT_ERRORS as error:
             # Requests can lose the associated request when the body is interrupted after headers.
             if error.request is None:
