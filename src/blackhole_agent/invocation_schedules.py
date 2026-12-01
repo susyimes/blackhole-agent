@@ -1,7 +1,7 @@
 """Durable interval jobs for the opt-in HTTP schedules API.
 
-One elected owner starts due jobs in deadline order and retries failed outcome writes.
-A successor pauses reserved fires whose outcomes are still uncertain.
+One elected owner starts due jobs in deadline order and journals outcomes before
+settling them in SQLite. A successor pauses only fires with uncertain outcomes.
 """
 
 from __future__ import annotations
@@ -14,12 +14,12 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from blackhole_agent.file_guard import try_file_guard
+from blackhole_agent.file_guard import atomic_write_text, try_file_guard
 from blackhole_agent.invocation_admission import ADMISSION, AdmissionLimited, AdmissionSequence
 from blackhole_agent.invocation_receipts import payload_digest, validate_key
 
@@ -92,7 +92,7 @@ def public_schedule_record(record: Mapping[str, Any]) -> dict[str, Any]:
         "created_at": record.get("created_at"),
         "every_seconds": int(record.get("every_seconds") or 0),
         "input": dict(record.get("input") or {}),
-        "interruption_id": record.get("interruption_id"),
+        "interruption_id": record.get("interruption_id") if record.get("last_status") == "interrupted" else None,
         "last_error": record.get("last_error"),
         "last_invocation_id": record.get("last_invocation_id"),
         "last_output": record.get("last_output"),
@@ -124,7 +124,8 @@ class SchedulePlane:
         self._dispatch_lock = threading.Lock()
         self._guard: ExitStack | None = None
         self._in_flight: set[str] = set()
-        self._deferred: dict[str, tuple[Any, ...]] = {}
+        self._outcome_dir = self.db_path.with_suffix(".outcomes")
+        self._deferred: dict[str, list[Any]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         if self.enabled:
@@ -294,8 +295,8 @@ class SchedulePlane:
             if self._stop.is_set() or not self._acquire_ownership():
                 return 0
             with self._lock:
-                for schedule_id in tuple(self._deferred):
-                    self._write_outcome(schedule_id)
+                for fire_id in tuple(self._deferred):
+                    self._write_outcome(fire_id)
             moment = time.time() if now is None else float(now)
             started = 0
             for schedule_id in self._due(moment):
@@ -307,7 +308,7 @@ class SchedulePlane:
 
     def _start_due(self, schedule_id: str, now: float | None) -> bool:
         with self._lock:
-            if schedule_id in self._in_flight or schedule_id in self._deferred:
+            if schedule_id in self._in_flight:
                 return False
         with ExitStack() as pending:
             slot = ADMISSION.sequence(self.root)
@@ -325,7 +326,7 @@ class SchedulePlane:
             except Exception:
                 with self._lock:
                     self._in_flight.discard(schedule_id)
-                self._finish(schedule_id, status="failed", error="schedule_worker_start_failed")
+                self._finish(claimed["interruption_id"], status="failed", error="schedule_worker_start_failed")
                 raise
             pending.pop_all()  # The started worker now owns the slot.
         return True
@@ -341,8 +342,7 @@ class SchedulePlane:
         if self._guard is None:
             return False
         try:
-            # Only a newly elected owner may recover durable running rows.
-            self._mark_interrupted()
+            self._recover_outcomes()
         except BaseException:
             self._release_ownership()
             raise
@@ -358,7 +358,6 @@ class SchedulePlane:
     def _release_if_idle(self) -> None:
         with self._lock:
             if not self._in_flight:
-                # The next owner must treat any still-unwritten outcomes as uncertain.
                 self._deferred.clear()
                 self._release_ownership()
 
@@ -372,6 +371,7 @@ class SchedulePlane:
 
     def _run_tool(self, record: dict[str, Any], slot: AdmissionSequence) -> None:
         schedule_id = record["schedule_id"]
+        fire_id = record["interruption_id"]
         committing = False
 
         def commit(result: dict[str, Any]) -> None:
@@ -380,7 +380,7 @@ class SchedulePlane:
             output = result.get("output") if isinstance(result, Mapping) else None
             invocation_id = result.get("invocation_id") if isinstance(result, Mapping) else None
             self._finish(
-                schedule_id, status="completed", output=dict(output) if isinstance(output, Mapping) else output,
+                fire_id, status="completed", output=dict(output) if isinstance(output, Mapping) else output,
                 invocation_id=invocation_id if isinstance(invocation_id, str) else None,
             )
 
@@ -398,7 +398,7 @@ class SchedulePlane:
                 if committing:
                     raise  # A persistence error cannot certify a failed tool invocation.
                 error = str(getattr(exc, "error", None) or f"{type(exc).__name__}: {exc}")
-                self._finish(schedule_id, status="failed", error=error[:400])
+                self._finish(fire_id, status="failed", error=error[:400])
         finally:
             with self._lock:
                 self._in_flight.discard(schedule_id)
@@ -408,7 +408,7 @@ class SchedulePlane:
 
     def _finish(
         self,
-        schedule_id: str,
+        fire_id: str,
         *,
         status: str,
         error: str | None = None,
@@ -417,20 +417,27 @@ class SchedulePlane:
     ) -> None:
         output_text = None if output is None else json.dumps(output, sort_keys=True, separators=(",", ":"))
         with self._lock:
-            self._deferred[schedule_id] = (status, error, output_text, invocation_id, time.time(), schedule_id)
-            self._write_outcome(schedule_id)
+            self._deferred[fire_id] = [status, error, output_text, invocation_id, time.time()]
+            self._write_outcome(fire_id)
 
-    def _write_outcome(self, schedule_id: str) -> None:
+    def _write_outcome(self, fire_id: str) -> None:
+        path = self._outcome_dir / f"{fire_id}.json"
+        outcome = self._deferred[fire_id]
+        with suppress(OSError):
+            if not path.is_file():
+                atomic_write_text(path, json.dumps(outcome))
         try:
             with self._database() as connection:
                 connection.execute(
                     "UPDATE schedules SET last_status = ?, last_error = ?, last_output = ?, "
-                    "last_invocation_id = ?, last_run_at = ?, run_count = run_count + 1 "
-                    "WHERE schedule_id = ? AND last_status = 'running'", self._deferred[schedule_id],
+                    "last_invocation_id = ?, last_run_at = ?, run_count = run_count + 1, interruption_id = NULL "
+                    "WHERE interruption_id = ? AND last_status = 'running'", (*outcome, fire_id),
                 )
         except (sqlite3.Error, OSError):
-            return  # The live owner retries this write without invoking the tool again.
-        del self._deferred[schedule_id]
+            return
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+        del self._deferred[fire_id]
 
     def _due(self, now: float) -> list[str]:
         with self._lock, self._database() as connection:
@@ -459,19 +466,31 @@ class SchedulePlane:
             ).fetchone()
             if row is None:
                 return None
+            # While running, the interruption token identifies this reservation.
+            fire_id = uuid.uuid4().hex
             connection.execute(
-                "UPDATE schedules SET last_status = 'running', next_fire_at = ? WHERE schedule_id = ?",
-                (now + int(row["every_seconds"]), schedule_id),
+                "UPDATE schedules SET last_status = 'running', next_fire_at = ?, interruption_id = ? "
+                "WHERE schedule_id = ?", (now + int(row["every_seconds"]), fire_id, schedule_id),
             )
-            return self._row_to_record(row)
+            return {**self._row_to_record(row), "interruption_id": fire_id}
 
-    def _mark_interrupted(self) -> None:
-        with self._lock, self._database() as connection:
-            connection.execute(
-                "UPDATE schedules SET last_status = 'interrupted', last_error = ?, "
-                "interruption_id = lower(hex(randomblob(16))) WHERE last_status = 'running'",
-                (UNCERTAIN_OUTCOME,),
-            )
+    def _recover_outcomes(self) -> None:
+        with self._lock:
+            for path in self._outcome_dir.glob("*.json"):
+                with suppress(ValueError):
+                    outcome = json.loads(path.read_text(encoding="utf-8"))
+                    if (isinstance(outcome, list) and len(outcome) == 5 and outcome[0] in ("completed", "failed")
+                            and all(value is None or isinstance(value, str) for value in outcome[1:4])
+                            and isinstance(outcome[4], (int, float))):
+                        self._deferred[path.stem] = outcome
+            known = ", ".join("?" for _ in self._deferred)
+            with self._database() as connection:
+                connection.execute(
+                    "UPDATE schedules SET last_status = 'interrupted', last_error = ?, "
+                    "interruption_id = lower(hex(randomblob(16))) WHERE last_status = 'running' "
+                    f"AND coalesce(interruption_id, '') NOT IN ({known})",
+                    (UNCERTAIN_OUTCOME, *self._deferred),
+                )
 
     def _database(self) -> AbstractContextManager[sqlite3.Connection]:
         return _schedule_database(self.db_path)

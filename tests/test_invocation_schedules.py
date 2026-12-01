@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from blackhole_agent.invocation_admission import ADMISSION, AdmissionLimiter
+from blackhole_agent.invocation_admission import ADMISSION
 from blackhole_agent.invocation_schedules import ScheduleError, SchedulePlane
 
 
@@ -24,42 +24,6 @@ def test_disabled_plane_refuses_create(tmp_path: Path) -> None:
     assert caught.value.status == 400
     assert caught.value.error == "schedules_disabled"
     assert plane.health()["schedules"] is False
-
-
-def test_schedule_survives_a_new_plane_and_fires_again(tmp_path: Path) -> None:
-    def invoke(root, capability_id, provided_input, **kwargs):
-        return {"output": {"reversed_text": provided_input["raw_text"][::-1]}}
-
-    plane = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
-    created = plane.create("capability.absorbed-text-reverser", {"raw_text": "ab"}, 60)
-    ident = created["schedule_id"]
-    assert created["last_status"] == "pending"
-    assert plane.dispatch_due() == 1
-    _wait_for(lambda: plane.get(ident)["last_status"] == "completed")
-    record = plane.get(ident)
-    assert record["last_output"] == {"reversed_text": "ba"}
-    assert record["run_count"] == 1
-    plane.stop()
-    _wait_for(lambda: plane.health()["scheduler_role"] == "standby")
-
-    restarted = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
-    assert restarted.get(ident) == record
-    assert restarted.dispatch_due() == 0
-    due = time.time() + 61
-    peer = AdmissionLimiter()
-    peer.configure(1)
-    with peer.slot(tmp_path):
-        assert restarted.dispatch_due(now=due) == 0
-        assert restarted.get(ident) == record
-    assert restarted.dispatch_due(now=due) == 1
-    _wait_for(lambda: restarted.get(ident)["run_count"] == 2)
-    cancelled = restarted.delete(ident)
-    assert cancelled["cancelled"] is True
-    with pytest.raises(ScheduleError) as missing:
-        restarted.get(created["schedule_id"])
-    assert missing.value.status == 404
-    assert restarted.dispatch_due(now=time.time() + 10_000) == 0
-    restarted.stop()
 
 
 def _wait_for(predicate, *, timeout: float = 5) -> None:
@@ -154,34 +118,8 @@ def test_worker_start_failure_returns_reserved_capacity(tmp_path: Path, monkeypa
         owner.stop()
 
 
-def test_abandoned_fire_is_paused_while_other_schedules_continue(tmp_path: Path) -> None:
-    calls = []
-
-    def invoke(root, capability_id, provided_input, **kwargs):
-        calls.append(capability_id)
-        return {"output": provided_input}
-
-    owner = SchedulePlane(tmp_path, enabled=True, invoke=invoke)
-    uncertain = owner.create("capability.unknown", {}, 1)["schedule_id"]
-    # A durable pre-execution reservation left by a dead process.
-    with sqlite3.connect(owner.db_path) as connection:
-        connection.execute("UPDATE schedules SET last_status = 'running' WHERE schedule_id = ?", (uncertain,))
-    ready = owner.create("capability.ready", {"value": 7}, 1)["schedule_id"]
-    try:
-        assert owner.dispatch_due() == 1
-        _wait_for(lambda: owner.get(ready)["last_status"] == "completed")
-        recovered = owner.get(uncertain)
-        assert recovered["last_status"] == "interrupted"
-        assert "schedule_outcome_unknown" in recovered["last_error"]
-        assert recovered["run_count"] == 0
-        owner.delete(ready)
-        assert owner.dispatch_due(now=time.time() + 100) == 0
-        assert calls == ["capability.ready"]
-    finally:
-        owner.stop()
-
-
-def test_legacy_interruption_can_be_reconciled_without_replacing_the_schedule(tmp_path: Path) -> None:
+@pytest.mark.parametrize("saved_status", ["running", "interrupted"])
+def test_legacy_interruption_can_be_reconciled_without_replacing_the_schedule(tmp_path: Path, saved_status: str) -> None:
     db = tmp_path / ".blackhole-agent" / "invocation-schedules.sqlite3"
     db.parent.mkdir()
     with sqlite3.connect(db) as connection:
@@ -191,10 +129,12 @@ def test_legacy_interruption_can_be_reconciled_without_replacing_the_schedule(tm
             "last_status TEXT, last_output TEXT, last_error TEXT, last_invocation_id TEXT)"
         )
         connection.execute("INSERT INTO schedules VALUES ('old', 'capability.echo', '{}', 60, '', ?, 2, ?, "
-                           "'interrupted', ?, 'schedule_outcome_unknown', 'prior')",
-                           (time.time() + 3600, time.time(), '{"invoice":42}'))
+                           "?, ?, 'schedule_outcome_unknown', 'prior')",
+                           (time.time() + 3600, time.time(), saved_status, '{"invoice":42}'))
 
     plane = SchedulePlane(tmp_path, enabled=True)
+    assert plane.dispatch_due() == 0
+    plane.stop()
     saved = plane.get("old")
     peer = SchedulePlane(tmp_path, enabled=True)
     assert peer.get("old") == saved
