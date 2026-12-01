@@ -44,6 +44,7 @@ from blackhole_agent.kernel_health import (
     save_kernel_health,
     trip_kernel,
 )
+from blackhole_agent.kernels.codex_usage import codex_usage_limit
 from blackhole_agent.process_capture import ProcessCleanupError
 
 PROCESS_CLEANUP_RECEIPT = "process-cleanup-block.json"
@@ -245,6 +246,7 @@ class KernelFailureClass:
     retryable: bool
     evidence: str
     requires_login: bool = False
+    retry_at: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -260,6 +262,7 @@ class KernelSalvage:
     evidence: str
     artifact_path: str
     requires_login: bool = False
+    retry_at: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -340,11 +343,17 @@ def classify_kernel_failure(
     session_id: str = "",
     command: Any = None,
     kernel: str = "",
+    now: datetime | None = None,
 ) -> KernelFailureClass:
     blob = _haystack(stdout_tail, stderr_tail, last_message, error)
     evidence = (error or stderr_tail or stdout_tail or last_message or "")[:400]
     code = int(returncode or 0)
     failed = bool(code or timed_out)
+
+    if kernel == "codex" and code and not timed_out:
+        notice, retry_at = codex_usage_limit(stdout_tail, stderr_tail, now=now)
+        if notice:
+            return KernelFailureClass("quota_exhausted", False, notice[:400], retry_at=retry_at)
 
     # Scope the login refusal to the failing Cursor process's own diagnostic line.
     if kernel == "cursor" and code and not timed_out and any(
@@ -402,12 +411,14 @@ def classify_kernel_failure(
     return KernelFailureClass("cli_error", True, evidence)
 
 
-def classify_run_artifact(artifact: dict[str, Any], *, error: str = "", kernel: str = "") -> KernelFailureClass:
+def classify_run_artifact(
+    artifact: dict[str, Any], *, error: str = "", kernel: str = "", now: datetime | None = None,
+) -> KernelFailureClass:
     preflight = artifact.get("provider_preflight")
     if not kernel and isinstance(preflight, Mapping):
         kernel = str(preflight.get("provider") or "")
     return classify_kernel_failure(
-        kernel=kernel,
+        kernel=kernel, now=now,
         returncode=int(artifact.get("returncode") or 0),
         timed_out=bool(artifact.get("timed_out")),
         stdout_tail=str(artifact.get("stdout_tail") or ""),
@@ -626,7 +637,7 @@ def salvage_kernel_failure(
             evidence=error_text[:400],
             artifact_path=str(artifact.get("_artifact_path") or ""),
         )
-    failure = classify_run_artifact(artifact, error=error_text, kernel=current_kernel)
+    failure = classify_run_artifact(artifact, error=error_text, kernel=current_kernel, now=now)
     installed = (
         set(installed_kernels)
         if installed_kernels is not None
@@ -650,6 +661,7 @@ def salvage_kernel_failure(
         evidence=failure.evidence,
         artifact_path=str(artifact.get("_artifact_path") or ""),
         requires_login=failure.requires_login,
+        retry_at=failure.retry_at,
     )
 
 
@@ -1017,7 +1029,7 @@ def execute_kernel_turn_with_salvage(
                 if (provider != LOCAL_KERNEL and salvaged.class_id in FAILOVER_CLASSES
                         and breaker_status(store.kernels.get(circuit), now=now) in {"closed", "half_open"}):
                     trip_kernel(store, circuit, salvaged.class_id, salvaged.evidence,
-                                requires_login=salvaged.requires_login, now=now)
+                                requires_login=salvaged.requires_login, retry_at=salvaged.retry_at, now=now)
                 # A different turn may have taken our next provider out of service during dispatch.
                 persist()
                 if salvaged.source == "message":

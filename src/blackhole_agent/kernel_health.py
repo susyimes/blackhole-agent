@@ -425,6 +425,7 @@ def trip_kernel(
     evidence: str = "",
     *,
     requires_login: bool = False,
+    retry_at: int | None = None,
     now: datetime | None = None,
 ) -> KernelBreaker:
     if kernel == LOCAL_KERNEL:
@@ -437,9 +438,11 @@ def trip_kernel(
     current.class_id = class_id
     current.tripped_at = _iso(moment)
     # An explicit sign-in refusal has no time-based recovery. retry-login releases this trip.
-    current.cooldown_until = "" if requires_login else _iso(
-        moment + timedelta(seconds=cooldown_seconds(class_id, current.trip_count))
-    )
+    if retry_at is None:
+        deadline = moment + timedelta(seconds=cooldown_seconds(class_id, current.trip_count))
+    else:
+        deadline = datetime.fromtimestamp(retry_at, timezone.utc)
+    current.cooldown_until = "" if requires_login else _iso(deadline)
     current.last_evidence = (evidence or "")[:400]
     health.kernels[kernel] = current
     health.updated_at = _iso(moment)

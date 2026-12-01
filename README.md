@@ -581,9 +581,12 @@ in the output directory across scheduler wakes and checkouts. The cooldown appli
 the selected kernel, model and Codex profile. GitHub polling, heuristic proposals and
 plan generation continue. During cooldown, a mutation request exits with code 75
 before branch creation and prints the retry time. A mutation that already started and encountered the
-refusal keeps its original failure and rollback evidence. After the first six-hour
-cooldown, one caller may try the route again. Overlapping callers receive code 75
-when requesting that mutation. Further refusals extend the wait up to 24 hours.
+refusal keeps its original failure and rollback evidence. When Codex gives a reset
+time such as `try again at 5:12 AM`, growth and Unbound each save that deadline
+in UTC using the CLI host's local clock. Unbound can serve work through a peer
+until then. A billing refusal without a recognized reset time starts with a
+six-hour cooldown and backs off to 24 hours on repeated refusals. At expiry one
+caller can try the route. Overlapping growth mutation requests receive code 75.
 
 ## Memory Layer
 

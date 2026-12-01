@@ -10,6 +10,7 @@ from blackhole_agent.file_guard import try_file_guard
 from blackhole_agent.kernel_health import (
     breaker_status, load_health_file, mark_kernel_success, persist_health_file, trip_kernel,
 )
+from blackhole_agent.kernels.codex_usage import codex_usage_limit
 from blackhole_agent.kernels.run_receipt import CliRunResult, KernelExitError
 from blackhole_agent.proposal_synthesis import stable_hash
 
@@ -59,9 +60,13 @@ def growth_provider_attempt(output: Path, kernel: str, model: str | None, profil
         try:
             yield
         except KernelExitError as error:
-            if _billing_refusal(error.result):
-                receipt = error.result.result_path.relative_to(output).as_posix()
-                trip_kernel(health, kernel, "quota_exhausted", receipt)
+            result = error.result
+            notice, retry_at = "", None
+            if kernel == "codex":
+                notice, retry_at = codex_usage_limit(result.stdout_tail, result.stderr_tail)
+            if notice or _billing_refusal(result):
+                receipt = result.result_path.relative_to(output).as_posix()
+                trip_kernel(health, kernel, "quota_exhausted", receipt, retry_at=retry_at)
                 persist_health_file(path, health)
             raise
         else:

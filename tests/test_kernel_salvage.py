@@ -405,6 +405,43 @@ def test_cursor_login_refusal_belongs_to_the_failing_attempt():
         assert classify_run_artifact({**receipt, **variation}).class_id != "auth_failed"
 
 
+def test_codex_limit_uses_the_host_clock_at_refusal():
+    from datetime import datetime, timezone
+
+    local = datetime(2026, 6, 19, 11, 59, 40)
+    for clock, expected in (
+        ("12:00 PM", datetime(2026, 6, 19, 12)),
+        ("12:00 AM", datetime(2026, 6, 20)),
+        ("11:59 AM", datetime(2026, 6, 19, 12)),
+        ("13:20 PM", None),
+        ("05:99 AM", None),
+        ("a later date", None),
+    ):
+        notice = f"You've hit your usage limit. Please try again at {clock}."
+        refusal = classify_kernel_failure(
+            kernel="codex", returncode=1, stdout_tail='{"type":"error","message":"Reconnecting"}',
+            stderr_tail="WARN previous tool timed out\nERROR: " + notice, now=local.astimezone(timezone.utc),
+        )
+        assert refusal.class_id == "quota_exhausted" and refusal.evidence == notice
+        assert refusal.retry_at == (int(expected.timestamp()) if expected else None)
+
+
+def test_only_the_current_codex_diagnostic_sets_an_explicit_retry_time():
+    notice = "You've hit your usage limit. Please try again at 5:12 AM."
+    terminal = json.dumps({"type": "turn.failed", "error": {"message": notice}})
+    receipt = {"returncode": 1, "provider_preflight": {"provider": "codex"}, "stdout_tail": terminal}
+    assert classify_run_artifact(receipt).retry_at is not None
+    for variation in (
+        {"returncode": 0}, {"timed_out": True}, {"provider_preflight": {"provider": "kimi"}},
+        {"stdout_tail": json.dumps({"type": "item.completed", "item": {"text": notice}})},
+        {"stdout_tail": terminal + '\n{"type":"turn.started"}'},
+        {"stdout_tail": json.dumps({"type": "error", "message": notice}), "stderr_tail": "ERROR: invalid input"},
+        {"stdout_tail": "", "stderr_tail": "tool example: ERROR: " + notice},
+        {"stdout_tail": "", "last_message": notice},
+    ):
+        assert classify_run_artifact({**receipt, **variation}).retry_at is None
+
+
 def test_busy_or_refused_return_keeps_an_existing_lower_priority_peer_session(tmp_path):
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
@@ -446,107 +483,30 @@ def test_busy_or_refused_return_keeps_an_existing_lower_priority_peer_session(tm
                      ("cursor", "selected", ""), ("kimi", None, "peer-session")]
 
 
+def _assert_diagnosis(receipt, class_id, retryable, *, error=""):
+    failure = classify_run_artifact(receipt, error=error)
+    assert (failure.class_id, failure.retryable) == (class_id, retryable)
+
+
 def test_grok_response_stream_is_not_retryable():
-    decode = classify_run_artifact(
-        {
-            "returncode": 1,
-            "stderr_tail": (
-                'ERROR error=Internal error: "reqwest error stream: Transport error: '
-                'error decoding response body"'
-            ),
-            "stdout_tail": (
-                '{"type":"error","message":"Internal error: reqwest error stream: '
-                'Transport error: error decoding response body"}'
-            ),
-            "last_message": "",
-            "command": ["grok.EXE", "--session-id", "ee2bb879-65e7-4691-93ce-892d36f159c8"],
-        },
-        error="Grok CLI failed with exit code 1",
-    )
-    assert decode.class_id == "response_stream_failed"
-    assert decode.retryable is False
+    from tests.acceptance import test_grok_response_stream_failed as stream
+    from tests.acceptance.test_grok_stream_hidden_by_mcp_timeout import MCP_TIMEOUT_LINE
 
-    sending = classify_kernel_failure(
-        returncode=1,
-        stderr_tail=(
-            "ERROR error=Internal error: "
-            '"reqwest error stream: error sending request for url '
-            '(https://cli-chat-proxy.grok.com/v1/responses)"'
-        ),
-        error="Grok CLI failed with exit code 1",
-    )
-    assert sending.class_id == "response_stream_failed"
-    assert sending.retryable is False
+    error = "Grok CLI failed with exit code 1"
+    _assert_diagnosis(stream.HARVESTED_DECODE, "response_stream_failed", False, error=error)
+    for stderr in (stream.SEND_STDERR, MCP_TIMEOUT_LINE + "\n" + stream.SEND_STDERR):
+        _assert_diagnosis({"returncode": 1, "stderr_tail": stderr}, "response_stream_failed", False, error=error)
 
-    salvaged = salvage_kernel_failure(
-        error="Grok CLI failed with exit code 1",
-        current_kernel="grok",
-        artifact={
-            "returncode": 1,
-            "stderr_tail": (
-                'ERROR error=Internal error: "reqwest error stream: '
-                'error decoding response body"'
-            ),
-            "last_message": "",
-        },
-        installed_kernels={"grok", "codex"},
-    )
-    assert salvaged.class_id == "response_stream_failed"
-    assert salvaged.failover_kernel == "codex"
-    assert salvaged.decision["status"] == "continue"
-
-    telemetry = classify_kernel_failure(
-        returncode=1,
-        stderr_tail=(
-            'ERROR name="BatchSpanProcessor.ExportError" '
-            'error="Operation failed: HTTP export failed: network error"'
-        ),
-        error="Grok CLI failed with exit code 1",
-    )
-    assert telemetry.class_id == "cli_error"
-    assert telemetry.retryable is True
-
-    settings_fetch = classify_kernel_failure(
-        returncode=1,
-        stderr_tail=(
-            "WARN Settings fetch network error: error sending request for url "
-            "(https://cli-chat-proxy.grok.com/v1/settings) attempt=2\n"
-            "ERROR Settings fetch failed after 3 attempts"
-        ),
-        error="Grok CLI failed with exit code 1",
-    )
-    assert settings_fetch.class_id == "cli_error"
-    assert settings_fetch.retryable is True
-
-    zero_exit = classify_kernel_failure(
-        returncode=0,
-        stderr_tail='ERROR error=Internal error: "reqwest error stream: error decoding response body"',
-        last_message="finished",
-    )
-    assert zero_exit.class_id != "response_stream_failed"
-
-    hidden_by_mcp_timeout = classify_kernel_failure(
-        returncode=1,
-        timed_out=False,
-        stderr_tail=(
-            "WARN MCP server init failed server=gmail error=MCP server 'gmail' timed out after 90s\n"
-            "ERROR error=Internal error: "
-            '"reqwest error stream: error sending request for url '
-            '(https://cli-chat-proxy.grok.com/v1/responses)"\n'
-        ),
-        error="Grok CLI failed with exit code 1",
-    )
-    assert hidden_by_mcp_timeout.class_id == "response_stream_failed"
-    assert hidden_by_mcp_timeout.retryable is False
-
-    bare_mcp_timeout = classify_kernel_failure(
-        returncode=1,
-        timed_out=False,
-        stderr_tail="WARN MCP server init failed server=gmail error=MCP server 'gmail' timed out after 90s\n",
-        error="Grok CLI failed with exit code 1",
-    )
-    assert bare_mcp_timeout.class_id == "timeout"
-    assert bare_mcp_timeout.retryable is True
+    decode = 'ERROR error=Internal error: "reqwest error stream: error decoding response body"'
+    _assert_provider_refusal("grok", "codex", "response_stream_failed", stderr_tail=decode)
+    assert _classify_exit(0, stderr_tail=decode, last_message="finished").class_id != "response_stream_failed"
+    for stderr in (
+        'ERROR name="BatchSpanProcessor.ExportError" error="Operation failed: HTTP export failed: network error"',
+        "WARN Settings fetch network error: error sending request for url "
+        "(https://cli-chat-proxy.grok.com/v1/settings) attempt=2\nERROR Settings fetch failed after 3 attempts",
+    ):
+        _assert_diagnosis({"returncode": 1, "stderr_tail": stderr}, "cli_error", True, error=error)
+    _assert_diagnosis({"returncode": 1, "stderr_tail": MCP_TIMEOUT_LINE}, "timeout", True, error=error)
 
 
 def test_nested_evidence_cannot_decide_completion():
@@ -567,263 +527,71 @@ def _assert_plain_timeout(stderr, error, *, returncode=124, timed_out=True):
 
 
 def test_grok_inference_idle_timeout_is_not_a_tool_timeout():
-    harvested = _classify_exit(
-        124, timed_out=True,
-        stderr_tail=(
-            "WARN grep timed out timeout_secs=20\n"
-            'ERROR error=Internal error: "inference idle timeout after 3600s with no chunks"\n'
-            "WARN auth: file lock timed out, waiting for sibling to finish\n"
-        ),
-        stdout_tail=(
-            '{"type":"error","message":"inference idle timeout after 3600s with no chunks"}'
-        ),
-        last_message=(
-            'Internal error: {\n  "message": "inference idle timeout after 3600s with no chunks"\n}'
-        ),
-        command=["grok.EXE", "--session-id", "a3f87572-fb23-4403-9500-d6ad0149baa9"],
-        error="Grok CLI timed out after 7200 seconds",
-    )
-    assert harvested.class_id == INFERENCE_IDLE_TIMEOUT
-    assert harvested.retryable is False
+    from tests.acceptance import test_grok_inference_idle_resume as incident
 
-    _assert_plain_timeout(
-        "WARN grep timed out timeout_secs=20\nWARN auth: file lock timed out\n", "Grok CLI timed out after 7200 seconds",
-    )
-
-    zero_exit = _classify_exit(
-        0,
-        stderr_tail='ERROR error=Internal error: "inference idle timeout after 3600s with no chunks"',
-        last_message="finished",
-    )
-    assert zero_exit.class_id != INFERENCE_IDLE_TIMEOUT
+    _assert_diagnosis(incident.HARVESTED_IDLE, INFERENCE_IDLE_TIMEOUT, False, error=incident.GROK_ERROR)
+    _assert_diagnosis(incident.BARE_TIMEOUT, "timeout", True, error=incident.GROK_ERROR)
+    message = 'ERROR error=Internal error: "inference idle timeout after 3600s with no chunks"'
+    assert _classify_exit(0, stderr_tail=message, last_message="finished").class_id != INFERENCE_IDLE_TIMEOUT
 
 
 def test_grok_doom_loop_is_not_a_tool_timeout():
-    session = "49babe86-c4a7-44ad-a8ce-0608c2acd2c8"
-    harvested = _classify_exit(
-        124, timed_out=True,
-        stderr_tail=(
-            "WARN grep timed out timeout_secs=20\n"
-            "WARN doom-loop recovery: retaining the failed response and retrying with guidance "
-            "reason=doom loop detected: tail_repetition:64@thinking attempt=1 "
-            'max_retries=2 outcome="resampled_with_reminder"\n'
-        ),
-        last_message="Still inspecting the repository.",
-        command=["grok.EXE", "--session-id", session],
-        error="Grok CLI timed out after 7200 seconds",
-    )
-    assert harvested.class_id == DOOM_LOOP_REPETITION
-    assert harvested.retryable is False
+    from tests.acceptance import test_grok_doom_loop_resume as incident
 
-    _assert_plain_timeout(
-        "WARN grep timed out timeout_secs=20\n", "Grok CLI timed out after 7200 seconds",
-    )
-
-    zero_exit = _classify_exit(
-        0,
-        stderr_tail=(
-            "WARN doom-loop recovery: resample budget spent "
-            "reason=doom loop detected: tail_repetition:64@thinking\n"
-        ),
-        last_message="finished",
-    )
-    assert zero_exit.class_id != DOOM_LOOP_REPETITION
+    _assert_diagnosis(incident.HARVESTED_DOOM, DOOM_LOOP_REPETITION, False, error=incident.GROK_ERROR)
+    _assert_plain_timeout("WARN grep timed out timeout_secs=20\n", incident.GROK_ERROR)
+    warning = "WARN doom-loop recovery: resample budget spent reason=doom loop detected: tail_repetition:64@thinking"
+    assert _classify_exit(0, stderr_tail=warning, last_message="finished").class_id != DOOM_LOOP_REPETITION
 
 
 def test_kimi_background_task_wait_is_not_a_tool_timeout():
-    harvested = _classify_exit(
-        124, timed_out=True,
-        stderr_tail=(
-            "WARN grep timed out timeout_secs=20\n"
-            "Waiting 14s / 10m · 1 background task still running\n"
-        ),
-        last_message="Confirmed the failures reproduce at HEAD.",
-        command=["node.EXE", "main.mjs", "--prompt", "task.md"],
-        error="Kimi CLI timed out after 7200 seconds",
-    )
-    assert harvested.class_id == BACKGROUND_TASK_WAIT
-    assert harvested.retryable is False
+    from tests.acceptance import test_background_task_wait_resume as incident
 
-    _assert_plain_timeout(
-        "WARN grep timed out timeout_secs=20\n", "Kimi CLI timed out after 7200 seconds",
-    )
-
-    zero_exit = _classify_exit(
-        0,
-        stderr_tail="Waiting 1s / 10m · 1 background task still running\n",
-        last_message="The milestone gate rejected the claim.",
-    )
-    assert zero_exit.class_id != BACKGROUND_TASK_WAIT
+    _assert_diagnosis(incident.HARVESTED_WAIT, BACKGROUND_TASK_WAIT, False, error=incident.KIMI_ERROR)
+    _assert_plain_timeout("WARN grep timed out timeout_secs=20\n", incident.KIMI_ERROR)
+    assert classify_run_artifact(incident.ZERO_EXIT).class_id != BACKGROUND_TASK_WAIT
 
 
 def test_windows_all_ones_exit_with_a_session_is_not_a_cli_error():
-    session = "b3c94acc-389f-43e5-ad01-34ad7502e679"
-    harvested = _classify_exit(
-        4294967295,
-        stderr_tail=(
-            "auto worktree gc failed: neither $GROK_HOME nor $HOME is set\n"
-            "extract_initial_tokens warning\n"
-        ),
-        command=["grok.EXE", "--resume", session, "--prompt", "task.md"],
-        error="Grok CLI failed with exit code 4294967295",
-    )
-    assert harvested.class_id == ABNORMAL_PROCESS_EXIT
-    assert harvested.retryable is False
+    from tests.acceptance import test_abnormal_process_exit_resume as incident
 
-    signed = _classify_exit(
-        -1,
-        session_id=session,
-        command=["grok.EXE", "--prompt", "task.md"],
-        error="Grok CLI failed with exit code 4294967295",
-    )
-    assert signed.class_id == ABNORMAL_PROCESS_EXIT
-    assert signed.retryable is False
-
-    exit_one = _classify_exit(
-        1,
-        session_id=session,
-        command=["grok.EXE", "--resume", session],
-        error="Grok CLI failed with exit code 1",
-    )
-    assert exit_one.class_id == "cli_error"
-    assert exit_one.retryable is True
-
-    timed = _classify_exit(
-        124, timed_out=True,
-        session_id=session,
-        command=["grok.EXE", "--resume", session],
-        error="Grok CLI timed out after 7200 seconds",
-    )
-    assert timed.class_id == "timeout"
-    assert timed.retryable is True
-
-    zero_exit = _classify_exit(
-        0,
-        last_message="finished",
-        session_id=session,
-        command=["grok.EXE", "--resume", session],
-    )
-    assert zero_exit.class_id != ABNORMAL_PROCESS_EXIT
-
-    no_session = _classify_exit(
-        4294967295,
-        stdout_tail="tool output that is not a session",
-        command=["kimi", "--prompt", "task.md"],
-        error="Kimi CLI failed with exit code 4294967295",
-    )
-    assert no_session.class_id == "cli_error"
-    assert no_session.retryable is True
+    _assert_diagnosis(incident.HARVESTED_DEATH, ABNORMAL_PROCESS_EXIT, False, error=incident.GROK_ERROR)
+    signed = {"returncode": -1, "session_id": incident.SESSION, "command": ["grok.EXE", "--prompt", "task.md"]}
+    _assert_diagnosis(signed, ABNORMAL_PROCESS_EXIT, False, error=incident.GROK_ERROR)
+    _assert_diagnosis(incident.EXIT_ONE, "cli_error", True, error="Grok CLI failed with exit code 1")
+    _assert_diagnosis(incident.TIMEOUT_EXIT, "timeout", True, error="Grok CLI timed out after 7200 seconds")
+    assert classify_run_artifact(incident.ZERO_EXIT).class_id != ABNORMAL_PROCESS_EXIT
+    _assert_diagnosis(incident.NO_SESSION, "cli_error", True, error="Kimi CLI failed with exit code 4294967295")
 
 
 def test_kimi_tool_result_all_ones_exit_is_not_a_cli_retry():
-    harvested = _classify_exit(
-        4294967295,
-        stdout_tail=(
-            '{"role":"tool","tool_call_id":"tool_1FCbhacfvBuQt0pEYfZwgckE",'
-            '"content":"structural identity alliance vs pact: 1028/2306 = 44.6%"}'
-        ),
-        stderr_tail="def builtin_federation_plane() -> dict[str, Any]:",
-        command=[
-            "node.EXE",
-            "main.mjs",
-            "--output-format",
-            "stream-json",
-            "--prompt",
-            "task.md",
-        ],
-        error="Kimi CLI failed with exit code 4294967295",
-    )
-    assert harvested.class_id == SESSIONLESS_PROCESS_ABORT
-    assert harvested.retryable is False
+    from tests.acceptance import test_sessionless_process_abort as incident
 
-    spaced = _classify_exit(
-        -1,
-        stdout_tail='{"role": "tool", "content": "partial"}',
-        command=["node.EXE", "main.mjs", "--prompt", "task.md"],
-        error="Kimi CLI failed with exit code 4294967295",
-    )
-    assert spaced.class_id == SESSIONLESS_PROCESS_ABORT
-
-    mentioned = _classify_exit(
-        4294967295,
-        stdout_tail="tool output that is not a session",
-        command=["kimi", "--prompt", "task.md"],
-        error="Kimi CLI failed with exit code 4294967295",
-    )
-    assert mentioned.class_id == "cli_error"
-    assert mentioned.retryable is True
-
-    resumed = _classify_exit(
-        4294967295,
-        stdout_tail='{"role":"tool","content":"partial"}',
-        command=["grok.EXE", "--resume", "b3c94acc-389f-43e5-ad01-34ad7502e679"],
-        error="Grok CLI failed with exit code 4294967295",
-    )
-    assert resumed.class_id == ABNORMAL_PROCESS_EXIT
-
-    exit_one = _classify_exit(
-        1,
-        stdout_tail='{"role":"tool","content":"partial"}',
-        command=["node.EXE", "main.mjs", "--prompt", "task.md"],
-        error="Kimi CLI failed with exit code 1",
-    )
-    assert exit_one.class_id == "cli_error"
-    assert exit_one.retryable is True
+    _assert_diagnosis(incident.HARVESTED_DEATH, SESSIONLESS_PROCESS_ABORT, False, error=incident.KIMI_ERROR)
+    _assert_diagnosis(incident.MENTION_ONLY, "cli_error", True, error=incident.KIMI_ERROR)
+    spaced = {**incident.EXIT_ONE, "returncode": -1, "stdout_tail": '{"role": "tool", "content": "partial"}'}
+    _assert_diagnosis(spaced, SESSIONLESS_PROCESS_ABORT, False, error=incident.KIMI_ERROR)
+    tool = '{"role":"tool","content":"partial"}'
+    _assert_diagnosis({**incident.RESUMED_GROK, "stdout_tail": tool}, ABNORMAL_PROCESS_EXIT, False,
+                      error="Grok CLI failed with exit code 4294967295")
+    _assert_diagnosis({**incident.EXIT_ONE, "stdout_tail": tool}, "cli_error", True,
+                      error="Kimi CLI failed with exit code 1")
 
 
 def test_grok_dead_session_actor_is_not_a_file_lock_timeout():
-    session = "858749f4-3c21-4375-955c-65c08166b900"
-    harvested = _classify_exit(
-        124, timed_out=True,
-        stderr_tail=(
-            "WARN auth: file lock timed out, waiting for sibling to finish\n"
-            "WARN Resident session actor exited unexpectedly; reaping as DeadFailed "
-            f"session_id={session}\n"
-        ),
-        stdout_tail='{"num_turns": 26}',
-        last_message="keep going",
-        command=["grok.EXE", "--session-id", session],
-        error="Grok CLI timed out after 7200 seconds",
-    )
-    assert harvested.class_id == SESSION_ACTOR_DEAD
-    assert harvested.retryable is False
+    from tests.acceptance import test_grok_dead_session_actor as incident
 
-    _assert_plain_timeout(
-        "WARN auth: file lock timed out, waiting for sibling to finish\n", "Grok CLI timed out after 7200 seconds",
-    )
-
-    zero_exit = _classify_exit(
-        0,
-        stderr_tail=(
-            "WARN Resident session actor exited unexpectedly; reaping as DeadFailed "
-            f"session_id={session}\n"
-        ),
-        last_message="finished",
-    )
-    assert zero_exit.class_id != SESSION_ACTOR_DEAD
+    _assert_diagnosis(incident.HARVESTED_DEAD, SESSION_ACTOR_DEAD, False, error=incident.GROK_ERROR)
+    _assert_diagnosis(incident.FILE_LOCK_TIMEOUT, "timeout", True, error=incident.GROK_ERROR)
+    warning = f"WARN Resident session actor exited unexpectedly; reaping as DeadFailed session_id={incident.SESSION}"
+    assert _classify_exit(0, stderr_tail=warning, last_message="finished").class_id != SESSION_ACTOR_DEAD
 
 
 def test_grok_token_generation_500_is_not_a_tool_timeout():
-    harvested = _classify_exit(
-        1,
-        stderr_tail=(
-            "WARN grep timed out timeout_secs=20\n"
-            "ERROR error=Internal error: API error (status 500 Internal Server Error): "
-            "error: Internal error during token generation\n"
-        ),
-        stdout_tail=(
-            '{"type":"error","message":"API error (status 500 Internal Server Error): '
-            'error: Internal error during token generation"}'
-        ),
-        command=["grok.EXE", "--session-id", "9c8f416d-2184-4380-8ff1-0427cc159e94"],
-        error="Grok CLI failed with exit code 1",
-    )
-    assert harvested.class_id == TOKEN_GENERATION_FAILED
-    assert harvested.retryable is False
+    from tests.acceptance import test_grok_token_generation_resume as incident
 
-    _assert_plain_timeout(
-        "WARN grep timed out timeout_secs=20", "Grok CLI timed out after 600 seconds",
-    )
+    _assert_diagnosis(incident.HARVESTED_GENERATION, TOKEN_GENERATION_FAILED, False, error=incident.GROK_ERROR)
+    _assert_plain_timeout("WARN grep timed out timeout_secs=20", "Grok CLI timed out after 600 seconds")
 
 
 def test_grok_max_tokens_truncation_hidden_by_grep_timeout():
