@@ -290,8 +290,16 @@
   port can complete the flow; `POST /invoke` keeps the same-origin CSRF
   guard.
 - `--webhook-secret` and `--webhook-hook NAME=id` enable signed
-  `POST /hooks/{name}` jobs. Replicas dispatch accepted jobs with matching
-  hook bindings. Poll `GET /hooks/{run_id}` for results or interruption.
+  `POST /hooks/{name}` jobs. HTTP 202 reserves a run ID. If all tool slots
+  are busy, the job stays accepted until a replica with the same hook binding
+  has capacity. Poll `GET /hooks/{run_id}` for its result or interruption.
+  Each replica applies `BLACKHOLE_WEBHOOK_DELIVERY_LIMIT` (default 4096)
+  to the shared index of delivery fingerprints.
+  Queued and executing jobs keep their fingerprints. As new jobs arrive,
+  the service forgets the oldest finished fingerprints. Their results remain available by run ID.
+  If outstanding work fills the window, a new body receives HTTP 429
+  with `Retry-After`. Resend the same signed bytes after that delay.
+  A retained duplicate returns HTTP 409. A matching hook and tool receive the original run ID when recorded.
 - Interval schedules are opt-in. `--schedule` (or `BLACKHOLE_SCHEDULE`)
   enables `POST /schedules`: the body names one invocable tool, its
   `input`, and `every_seconds`. The plane persists the cadence in

@@ -36,6 +36,14 @@ class PendingOutbox:
         except FileExistsError:
             pass
 
+    def pending_ids(self) -> set[str]:
+        """List all marked items, including those waiting for a future retry."""
+        try:
+            names = os.listdir(self.directory)
+        except FileNotFoundError:
+            return set()
+        return {name.removesuffix(".pending") for name in names if name.endswith(".pending")}
+
     def reschedule(self, item_id: str, due: float | None) -> None:
         """Update the wakeup hint under the same record lock as the delivery decision."""
         marker = self.directory / f"{item_id}.pending"

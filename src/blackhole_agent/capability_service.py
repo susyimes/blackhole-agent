@@ -2482,7 +2482,7 @@ def build_server(
                     self.headers.get(WEBHOOK_SIGNATURE_HEADER),
                 )
             except WebhookError as exc:
-                _json_response(self, exc.status, exc.payload)
+                _json_response(self, exc.status, exc.payload, headers=_admission_retry_headers(exc.status, exc.payload))
                 return True
             _json_response(self, 202, result)
             return True

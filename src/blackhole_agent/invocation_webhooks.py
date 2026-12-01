@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from blackhole_agent.file_guard import atomic_write_json, file_guard, try_file_guard
+from blackhole_agent.invocation_admission import ADMISSION, RETRY_AFTER_SECONDS, AdmissionLimited
 from blackhole_agent.pending_outbox import PendingOutbox
 from blackhole_agent.session_notify import (
     SIGNATURE_HEADER,
@@ -27,6 +29,7 @@ INTERRUPTED_DETAIL = "Worker exited before saving its result. Check tool effects
 RECEIPT_FIELDS = ("run_id", "hook", "capability_id", "created_at")
 WEBHOOK_SECRET_ENV = "BLACKHOLE_WEBHOOK_SECRET"
 WEBHOOK_HOOK_ENV = "BLACKHOLE_WEBHOOK_HOOK"
+WEBHOOK_DELIVERY_LIMIT_ENV = "BLACKHOLE_WEBHOOK_DELIVERY_LIMIT"
 HOOKS_PATH_PREFIX = "/hooks/"
 RUNS_RELATIVE = Path(".blackhole-agent") / "webhook-runs"
 DELIVERIES_RELATIVE = Path(".blackhole-agent") / "webhook-deliveries.json"
@@ -70,6 +73,7 @@ class WebhookConfig:
 
     secret: str = ""
     hooks: tuple[tuple[str, str], ...] = ()
+    delivery_limit: int = MAX_DELIVERIES
 
     @property
     def enabled(self) -> bool:
@@ -165,7 +169,13 @@ def resolve_webhook_config(
         parsed[name] = capability_id
         if len(parsed) > MAX_HOOKS:
             raise WebhookConfigError(f"at most {MAX_HOOKS} webhook hooks are allowed")
-    return WebhookConfig(secret=parsed_secret, hooks=tuple(parsed.items()))
+    try:
+        limit = int(source.get(WEBHOOK_DELIVERY_LIMIT_ENV, MAX_DELIVERIES))
+    except (ValueError, TypeError):
+        limit = 0
+    if limit < 1:
+        raise WebhookConfigError(f"{WEBHOOK_DELIVERY_LIMIT_ENV} must be a positive integer")
+    return WebhookConfig(secret=parsed_secret, hooks=tuple(parsed.items()), delivery_limit=limit)
 
 
 def parse_hooks_path(path: str) -> str | None:
@@ -215,7 +225,7 @@ class WebhookPlane:
         self._runs = self.root / RUNS_RELATIVE
         self._outbox = PendingOutbox(self._runs / ".dispatch-pending", self._dispatch,
                                     lease_suffix=".json", eligible=self._eligible)
-        self._delivery_limit = MAX_DELIVERIES if delivery_limit is None else int(delivery_limit)
+        self._delivery_limit = config.delivery_limit if delivery_limit is None else int(delivery_limit)
         if self._delivery_limit < 1:
             raise ValueError("delivery_limit must be at least 1")
 
@@ -332,11 +342,18 @@ class WebhookPlane:
         if record["status"] == "accepted" and "pending_input" in record:
             if self._invoke is None or self.config.capability_id(record["hook"]) != record["capability_id"]:
                 return
-            # Consume the saved input before starting a tool. A lost response after this checkpoint is uncertain.
-            inputs = record.pop("pending_input")
-            record["status"] = "running"
-            atomic_write_json(path, record)
-            self._run_tool(path, record, inputs, self._invoke)
+            slot = ADMISSION.sequence(self.root)
+            with slot:
+                try:
+                    slot.reserve()
+                except AdmissionLimited:
+                    self._outbox.reschedule(run_id, time.time() + RETRY_AFTER_SECONDS)
+                    return
+                # The running checkpoint marks the boundary after which a retry could repeat tool effects.
+                inputs = record.pop("pending_input")
+                record["status"] = "running"
+                atomic_write_json(path, record)
+                self._run_tool(path, record, inputs, self._invoke)
         self._outbox.reschedule(run_id, None)
 
     def _run_tool(self, path: Path, record: dict[str, Any], inputs: dict[str, Any], invoke: InvokeFn) -> None:
@@ -387,6 +404,26 @@ class WebhookPlane:
                                          status="interrupted", error=INTERRUPTED_DETAIL))
         return {"run_id": run_id}
 
+    def _make_room(self, deliveries: dict[str, dict[str, str] | None]) -> None:
+        """Evict the oldest finished deliveries under the admission lock."""
+        if len(deliveries) < self._delivery_limit:
+            return
+        pending = self._outbox.pending_ids()
+        for fingerprint, receipt in tuple(deliveries.items()):
+            if receipt is not None:
+                run_id = receipt["run_id"]
+                if run_id in pending:
+                    continue
+                # Older workers hold the run lease through execution without an outbox marker.
+                lease = try_file_guard(self._runs / f"{run_id}.json")
+                if lease is None:
+                    continue
+                lease.close()
+            del deliveries[fingerprint]
+            if len(deliveries) < self._delivery_limit:
+                return
+        raise WebhookError(429, "webhook_queue_full", {"retry_after": RETRY_AFTER_SECONDS})
+
     def _reserve(self, raw: bytes, record: dict[str, Any], run_path: Path) -> None:
         index_path = self.root / DELIVERIES_RELATIVE
         fingerprint = hashlib.sha256(raw).hexdigest()
@@ -396,13 +433,11 @@ class WebhookPlane:
                 deliveries = self._delivery_index(index_path)
                 if fingerprint in deliveries:
                     raise WebhookError(409, "webhook_replayed", self._retry_details(deliveries[fingerprint], record))
-                # One replacement binds the fingerprint, destination and run id.
-                # No acknowledgment or worker can precede that commit.
+                self._make_room(deliveries)
                 deliveries[fingerprint] = {key: record[key] for key in RECEIPT_FIELDS}
-                retained = list(deliveries)[-self._delivery_limit:]
                 atomic_write_json(index_path, {
-                    "schema_version": SCHEMA_VERSION, "fingerprints": retained,
-                    "receipts": {key: deliveries[key] for key in retained if deliveries[key]},
+                    "schema_version": SCHEMA_VERSION, "fingerprints": list(deliveries),
+                    "receipts": {key: receipt for key, receipt in deliveries.items() if receipt is not None},
                 })
                 with file_guard(run_path):
                     self._outbox.mark(record["run_id"])
@@ -432,6 +467,7 @@ def sign_webhook_body(secret: str, body: bytes) -> str:
 __all__ = [
     "DISABLED_WEBHOOKS",
     "SIGNATURE_HEADER",
+    "WEBHOOK_DELIVERY_LIMIT_ENV",
     "WEBHOOK_HOOK_ENV",
     "WEBHOOK_SECRET_ENV",
     "WebhookConfig",

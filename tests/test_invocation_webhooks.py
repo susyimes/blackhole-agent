@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
+from blackhole_agent.file_guard import file_guard
+from blackhole_agent.invocation_admission import AdmissionLimited
 from blackhole_agent.invocation_webhooks import (
+    DELIVERIES_RELATIVE,
+    RUNS_RELATIVE,
+    WEBHOOK_DELIVERY_LIMIT_ENV,
     WebhookConfigError,
     WebhookError,
     WebhookPlane,
@@ -36,6 +41,8 @@ def test_parse_clause_and_resolve_config() -> None:
     assert config.enabled is True
     assert config.capability_id("shout") == "capability.absorbed-webhook-shout"
     assert config.health() == {"webhook_hooks": True, "webhook_hook_count": 1}
+    limited = resolve_webhook_config("webhook-secret", ["shout=cap"], env={WEBHOOK_DELIVERY_LIMIT_ENV: "17"})
+    assert limited.delivery_limit == 17
 
 
 def test_resolve_config_fail_closed_without_pair() -> None:
@@ -44,6 +51,12 @@ def test_resolve_config_fail_closed_without_pair() -> None:
         resolve_webhook_config("webhook-secret", None, env={})
     with pytest.raises(WebhookConfigError):
         resolve_webhook_config(None, ["shout=capability.absorbed-webhook-shout"], env={})
+
+
+@pytest.mark.parametrize("value", ["zero", "0", "-1"])
+def test_invalid_delivery_limit_refuses_enabled_hooks(value):
+    with pytest.raises(WebhookConfigError, match=WEBHOOK_DELIVERY_LIMIT_ENV):
+        resolve_webhook_config("webhook-secret", ["shout=cap"], env={WEBHOOK_DELIVERY_LIMIT_ENV: value})
 
 
 def test_disabled_plane_is_404(tmp_path: Path) -> None:
@@ -168,6 +181,52 @@ def test_fingerprint_eviction_preserves_order_with_legacy_receipts(tmp_path):
         post(_body("newer"))
     assert held.value.status == 409 and held.value.extra == {"run_id": next_run["run_id"]}
     assert post(_body("new"))["status"] == "accepted"
+
+
+def test_live_pre_outbox_worker_keeps_its_receipt_when_finished_deliveries_age_out(tmp_path):
+    config = _config()
+    plane = WebhookPlane(tmp_path, config, invoke=_invoke_ok, delivery_limit=2)
+    raw = _body("in progress")
+    fingerprint = hashlib.sha256(raw).hexdigest()
+    receipt = {"run_id": "a" * 32, "created_at": "2026-01-01T00:00:00Z",
+               "hook": "shout", "capability_id": config.capability_id("shout")}
+    path = tmp_path / RUNS_RELATIVE / (receipt["run_id"] + ".json")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(dict(receipt, schema_version=2, status="running")), encoding="utf-8")
+    index = {"fingerprints": [fingerprint, hashlib.sha256(b"finished").hexdigest()], "receipts": {fingerprint: receipt}}
+    (tmp_path / DELIVERIES_RELATIVE).write_text(json.dumps(index), encoding="utf-8")
+    try:
+        with file_guard(path):
+            fresh = _body("fresh")
+            run = plane.accept_post("shout", fresh, sign_webhook_body(config.secret, fresh))
+            assert _wait_completed(plane, run["run_id"])["status"] == "completed"
+            with pytest.raises(WebhookError) as duplicate:
+                plane.accept_post("shout", raw, sign_webhook_body(config.secret, raw))
+            assert duplicate.value.status == 409 and duplicate.value.extra == {"run_id": receipt["run_id"]}
+        assert plane.get_run(receipt["run_id"])["status"] == "interrupted"
+    finally:
+        plane.stop()
+
+
+def test_capacity_error_from_dispatched_tool_is_terminal(tmp_path):
+    effects = []
+
+    def invoke(root, capability_id, inputs, **kwargs):
+        effects.append(inputs)
+        raise AdmissionLimited(1, 1)
+
+    plane = WebhookPlane(tmp_path, _config(), invoke=invoke)
+    raw = _body("attempted")
+    signature = sign_webhook_body(plane.config.secret, raw)
+    try:
+        run = plane.accept_post("shout", raw, signature)
+        assert _wait_completed(plane, run["run_id"])["status"] == "failed"
+        with pytest.raises(WebhookError) as duplicate:
+            plane.accept_post("shout", raw, signature)
+        assert duplicate.value.status == 409 and duplicate.value.extra == {"run_id": run["run_id"]}
+        assert effects == [{"text": "attempted"}]
+    finally:
+        plane.stop()
 
 
 @pytest.mark.parametrize("hook, clause", [
