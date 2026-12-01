@@ -66,6 +66,15 @@ the saved JSON-RPC result without spawning the untrusted tool again, and
 a replay includes `_meta.idempotencyReplayed: true`. REST `POST /solve`
 honors `Idempotency-Key` the same way.
 
+When a hosted peer numbers its SSE events, the bundled `McpHttpSession`
+client keeps the resource subscription through a dropped GET connection.
+It waits for the peer's `retry` interval and sends the last complete
+event ID on a new GET in the same session. A temporary HTTP 503 preserves
+that cursor and the client honors `Retry-After`. Your application can
+continue receiving `notifications/resources/updated` and re-read the resource.
+HTTP 204 ends the listener. Closing or replacing the session cancels its
+pending reconnect. [MCP transport resumability](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#resumability-and-redelivery) · [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
+
 The wire formats follow MCP's
 [resources](https://modelcontextprotocol.io/specification/2025-03-26/server/resources)
 and [prompts](https://modelcontextprotocol.io/specification/2025-03-26/server/prompts)

@@ -8,7 +8,7 @@ from http.server import ThreadingHTTPServer
 
 from blackhole_agent.mcp_client import McpProtocolError, _extract_text
 from blackhole_agent.mcp_handshake_isolation import McpPluginSpec, connect_mcp_plane
-from blackhole_agent.mcp_http_transport import _McpHttpHandler, _running_http_fixture
+from blackhole_agent.mcp_http_transport import McpHttpSession, _McpHttpHandler, _running_http_fixture
 
 
 class RestartingPeer(_McpHttpHandler):
@@ -80,6 +80,49 @@ def observe():
             "posts": sorted(peer.posts), "attempts": Counter(text for text, _ in peer.posts),
             "executions": sorted(peer.executions), "live": plane.live_names,
         }
+
+
+def test_replacement_and_close_release_reconnects_waiting_for_headers():
+    class HeldGet(RestartingPeer):
+        def do_GET(self):
+            session = self.headers["Mcp-Session-Id"]
+            cursor = self.headers.get("Last-Event-ID")
+            self.server.gets.append((session, cursor))
+            if cursor is None:
+                body = f"id: watch/{session}\nretry: 0\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            waiting, released = self.server.connections[session]
+            waiting.set()
+            self.connection.settimeout(4)
+            try:
+                if not self.connection.recv(1):
+                    released.set()
+            except ConnectionError:
+                released.set()
+            except TimeoutError:
+                pass
+            self.close_connection = True
+
+    peer = ThreadingHTTPServer(("127.0.0.1", 0), HeldGet)
+    peer.session, peer.initializes, peer.ready, peer.gets = None, [], [], []
+    peer.connections = {key: (threading.Event(), threading.Event()) for key in ("session-1", "session-2")}
+    first_waiting, first_released = peer.connections["session-1"]
+    second_waiting, second_released = peer.connections["session-2"]
+    with _running_http_fixture(peer):
+        with McpHttpSession(f"http://127.0.0.1:{peer.server_port}/mcp", timeout_seconds=5) as client:
+            assert first_waiting.wait(3)
+            peer.session = None
+            assert client.request("ping") == {}
+            assert first_released.wait(2)
+            assert second_waiting.wait(3)
+        assert second_released.wait(2)
+    assert peer.gets == [("session-1", None), ("session-1", "watch/session-1"),
+                         ("session-2", None), ("session-2", "watch/session-2")]
 
 
 if __name__ == "__main__":

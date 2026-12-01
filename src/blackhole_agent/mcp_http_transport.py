@@ -12,7 +12,8 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import partial
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +58,7 @@ from blackhole_agent.mcp_handshake_isolation import (
     McpPluginSpec,
     connect_mcp_plane,
 )
+from blackhole_agent.session_notify import retry_after_deadline
 
 SCHEMA_VERSION = 1
 MCP_HTTP_ID = "capability.mcp-http-transport"
@@ -374,7 +376,7 @@ class _HttpSessionState:
     session_id: str = ""
     protocol_version: str = ""
     event_socket: socket.socket | None = None
-    retired: bool = False
+    retired: threading.Event = field(default_factory=threading.Event)
 
 
 class _ExpiredHttpSession(McpProtocolError):
@@ -473,7 +475,7 @@ class McpHttpSession(_McpRequestMethods):
                    session=session, expect_response=False, deadline_at=deadline_at)
         with self._transport_lock:
             self._check_open()
-            self._session.retired = True
+            self._session.retired.set()
             if self._session.event_socket is not None:
                 _interrupt_socket(self._session.event_socket)
             self._session = session
@@ -520,27 +522,20 @@ class McpHttpSession(_McpRequestMethods):
             self._sockets.add(sock)
         return connection
 
-    def _read_events(self, pending: Iterator[dict[str, Any]], owner: ExitStack, session: _HttpSessionState,
-                     *, get_stream: bool = False) -> None:
-        """Transfer response ownership to the reader, including its final close."""
+    def _dispatch_events(self, messages: Iterator[dict[str, Any]], session: _HttpSessionState) -> None:
+        for message in messages:
+            if self._closed.is_set() or session.retired.is_set():
+                return
+            self._handle_event_message(message, session)
+
+    def _drain_post_events(
+        self, pending: Iterator[dict[str, Any]], owner: ExitStack, session: _HttpSessionState,
+    ) -> None:
+        """Keep reading the POST body after handing the result to the caller."""
 
         def pump() -> None:
-            try:
-                with owner:
-                    for message in pending:
-                        if self._closed.is_set() or session.retired:
-                            return
-                        self._handle_event_message(message, session)
-            except (OSError, HTTPException) as error:
-                with self._transport_lock:
-                    if get_stream and not (self._closed.is_set() or session.retired):
-                        self.event_stream_error = str(error)
-            finally:
-                if get_stream:
-                    with self._transport_lock:
-                        session.event_socket = None
-                        if not session.retired:
-                            self.event_stream_open = False
+            with owner, suppress(OSError, HTTPException):
+                self._dispatch_events(pending, session)
 
         try:
             threading.Thread(target=pump, daemon=True).start()
@@ -563,7 +558,7 @@ class McpHttpSession(_McpRequestMethods):
                         self._check_open()
                         if _matches_response(message, request_id):
                             deadline.cancel(delivering_result=True)
-                            self._read_events(pending, owner.pop_all(), session)
+                            self._drain_post_events(pending, owner.pop_all(), session)
                             return message
                         deadline.remaining()
                         self._handle_event_message(message, session, deadline_at=deadline.ends_at)
@@ -578,8 +573,7 @@ class McpHttpSession(_McpRequestMethods):
                 self._closed.wait(cursor.retry_seconds)
                 self._check_open()
                 owner = resumed
-                response, _ = self._get_event_response(owner, deadline.remaining(), session,
-                                                       last_event_id=cursor.event_id, deadline=deadline)
+                response, _ = self._get_event_response(owner, session, deadline, last_event_id=cursor.event_id)
                 content_type = response.headers.get_content_type()
                 if response.status != 200 or content_type != SSE_ACCEPT:
                     raise McpProtocolError(
@@ -757,15 +751,23 @@ class McpHttpSession(_McpRequestMethods):
         return self._tool_result(name, result)
 
     def _get_event_response(
-        self, owner: ExitStack, timeout: float, session: _HttpSessionState, *,
-        last_event_id: bytes = b"", deadline: _ResponseDeadline | None = None,
+        self, owner: ExitStack, session: _HttpSessionState, deadline: _ResponseDeadline, *,
+        last_event_id: bytes = b"", subscription: bool = False,
     ) -> tuple[HTTPResponse, socket.socket]:
         url = urlsplit(self.url)
         connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
         target = (url.path or "/") + (f"?{url.query}" if url.query else "")
-        connection = self._own_connection(owner, connection_type(url.netloc, timeout=timeout), deadline=deadline)
+        connection = self._own_connection(
+            owner, connection_type(url.netloc, timeout=deadline.remaining()), deadline=deadline,
+        )
         sock = connection.sock
         assert sock is not None
+        if subscription:
+            # Retirement must also interrupt a reconnect still waiting for its HTTP headers.
+            with self._transport_lock:
+                if session.retired.is_set():
+                    raise McpProtocolError("MCP HTTP session was retired")
+                session.event_socket = sock
         headers: dict[str, str | bytes] = {**self._headers(SSE_ACCEPT, session), "Cache-Control": "no-cache"}
         if last_event_id:
             headers["Last-Event-ID"] = last_event_id
@@ -777,29 +779,69 @@ class McpHttpSession(_McpRequestMethods):
         remaining = deadline_at - time.monotonic()
         if self._closed.is_set() or not session.session_id or remaining <= 0:
             return
-        try:
-            with ExitStack() as owner:
-                deadline = _ResponseDeadline(5, deadline_at)
-                owner.callback(deadline.cancel)
-                response, sock = self._get_event_response(owner, deadline.remaining(), session, deadline=deadline)
-                deadline.cancel(delivering_result=True)
-                if response.status != 200 or response.headers.get_content_type() != SSE_ACCEPT:
-                    self.event_stream_error = f"GET returned {response.status} {response.reason}"
+        ready = threading.Event()
+        threading.Thread(target=self._listen_event_stream, args=(session, deadline_at, ready), daemon=True).start()
+        ready.wait(min(5, remaining))
+
+    def _listen_event_stream(self, session: _HttpSessionState, deadline_at: float, ready: threading.Event) -> None:
+        """One listener owns this session's GET cursor across disconnects."""
+        cursor = _SseCursor()
+        backoff = 0.25
+        while True:
+            previous_id, error = cursor.event_id, ""
+            retry_after = 0.0
+            try:
+                if session.retired.is_set():
                     return
-                sock.settimeout(None)
+                with ExitStack() as owner:
+                    deadline = _ResponseDeadline(min(5, self.timeout_seconds), deadline_at)
+                    owner.callback(deadline.cancel)
+                    response, sock = self._get_event_response(owner, session, deadline, last_event_id=cursor.event_id,
+                                                              subscription=True)
+                    deadline.cancel(delivering_result=True)
+                    if response.status == 200 and response.headers.get_content_type() == SSE_ACCEPT:
+                        sock.settimeout(None)
+                        with self._transport_lock:
+                            if session.retired.is_set():
+                                return
+                            self.event_stream_open, self.event_stream_error = True, ""
+                        ready.set()
+                        self._dispatch_events(_response_events(response, cursor), session)
+                    elif response.status == 204:
+                        return
+                    else:
+                        error = f"GET returned {response.status} {response.reason}"
+                        if response.status not in {408, 429, 502, 503, 504}:
+                            return
+                        now = datetime.now(timezone.utc)
+                        until = retry_after_deadline(response.headers.get("Retry-After", ""), now)
+                        if until is not None:
+                            retry_after = (until - now).total_seconds()
+            except (OSError, HTTPException, McpProtocolError) as exc:
+                error = str(exc)
+            finally:
                 with self._transport_lock:
-                    self._check_open()
-                    session.event_socket = sock
-                    self.event_stream_open = True
-                    self.event_stream_error = ""
-                self._read_events(_response_events(response), owner.pop_all(), session, get_stream=True)
-        except (OSError, HTTPException, McpProtocolError) as exc:
-            if not self._closed.is_set():
-                self.event_stream_error = str(exc)
+                    session.event_socket = None
+                    if not session.retired.is_set():
+                        self.event_stream_open, self.event_stream_error = False, error
+                ready.set()
+            if not cursor.event_id:
+                return
+            delay = max(cursor.retry_seconds, retry_after)
+            if cursor.event_id == previous_id:
+                delay = max(delay, backoff)
+                backoff = min(30, backoff * 2)
+            else:
+                backoff = 0.25
+            retry_at = time.monotonic() + delay
+            while (remaining := retry_at - time.monotonic()) > 0:
+                if session.retired.wait(min(remaining, threading.TIMEOUT_MAX)):
+                    return
+            deadline_at = float("inf")
 
     def _handle_event_message(self, message: Mapping[str, Any], session: _HttpSessionState, *,
                               deadline_at: float = float("inf")) -> None:
-        if session.retired:
+        if self._closed.is_set() or session.retired.is_set():
             return
         if not is_jsonrpc_server_request(message):
             if str(message.get("method") or "").startswith("notifications/"):
@@ -827,6 +869,7 @@ class McpHttpSession(_McpRequestMethods):
     def kill(self) -> None:
         with self._transport_lock:
             self._closed.set()
+            self._session.retired.set()
             self.event_stream_open = False
             for sock in self._sockets:
                 _interrupt_socket(sock)
