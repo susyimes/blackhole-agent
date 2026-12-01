@@ -1,23 +1,12 @@
-"""Isolate a dead MCP initialize handshake so live plugins keep serving.
-
-A single-session client can time out, but a multi-plugin plane that starts
-handshakes sequentially still fails closed: one plugin whose initialize
-response never arrives aborts remaining plugins and tears down ones that
-already came up. The whole MCP plane stops serving.
-
-This module closes that hole:
-
-- handshake each plugin independently, concurrently
-- isolate a hung or connection-closed initialize without failing the plane
-- keep live servers serving tools
-- leave the fail-closed sequential path available so the hole stays falsifiable
-"""
+"""Connect, isolate and recover independent MCP plugin sessions."""
 
 from __future__ import annotations
 
 import sys
 import threading
-import time
+from concurrent.futures import Future, wait
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -102,6 +91,12 @@ class McpPluginSpec:
         self.validate_structured = bool(validate_structured)
 
 
+@dataclass
+class _Recovery:
+    completion: Future[dict[str, Any]] = field(default_factory=Future)
+    session: Any = None
+
+
 class McpPluginPlane:
     """Connected MCP plugins after handshake, with dead slots isolated."""
 
@@ -113,27 +108,36 @@ class McpPluginPlane:
         self._isolated: dict[str, str] = {}
         self._tools: dict[str, tuple[str, ...]] = {}
         self._specs: dict[str, McpPluginSpec] = {}
+        self._recovering: dict[str, _Recovery] = {}
+        self._lock = threading.RLock()
+        self._closed = threading.Event()
 
     @property
     def live_names(self) -> tuple[str, ...]:
-        return tuple(sorted(self._sessions))
+        with self._lock:
+            return tuple(sorted(self._sessions))
 
     @property
     def isolated_names(self) -> tuple[str, ...]:
-        return tuple(sorted(self._isolated))
+        with self._lock:
+            return tuple(sorted(self._isolated))
 
     def serving(self) -> bool:
-        return bool(self._sessions)
+        with self._lock:
+            return bool(self._sessions)
 
     def isolated_error(self, name: str) -> str:
-        return str(self._isolated.get(name) or "")
+        with self._lock:
+            return self._isolated.get(name, "")
 
     def advertised_tools(self, name: str) -> tuple[str, ...]:
-        return tuple(self._tools.get(name) or ())
+        with self._lock:
+            return self._tools.get(name, ())
 
     def session_token(self, name: str) -> int:
-        session = self._sessions.get(name)
-        return id(session) if session is not None else 0
+        with self._lock:
+            session = self._sessions.get(name)
+            return id(session) if session is not None else 0
 
     def reconnect_plugin(
         self,
@@ -143,40 +147,68 @@ class McpPluginPlane:
         max_attempts: int = 3,
         backoff_seconds: float = 0.0,
     ) -> dict[str, Any]:
-        """Handshake an isolated plugin again without restarting live siblings."""
+        """Concurrent callers share the first caller's connection and retry budget."""
 
         def report(ok: bool, attempts: int = 0, error: str = "", *, already_live: bool = False) -> dict[str, Any]:
             return dict(ok=ok, already_live=already_live, attempts=attempts, name=str(name), error=error)
 
-        resolved = spec or self._specs.get(name)
-        if resolved is None:
-            return report(False, error="unknown plugin")
-        self._specs[name] = resolved
-        if name in self._sessions:
-            return report(True, already_live=True)
-        attempts = 0
-        last_error = self._isolated.get(name) or "not serving"
-        limit = max(1, int(max_attempts))
-        delay = max(0.0, float(backoff_seconds))
-        for attempts in range(1, limit + 1):
-            session, error = _handshake_session(resolved)
-            if session is None:
-                last_error = error or "initialize closed"
-            elif self.isolate_hung_calls:
-                try:
-                    tools = _advertised_tool_names(session.list_tools())
-                    self._accept_live(name, session, tools)
-                    return report(True, attempts)
-                except Exception as exc:
-                    session.kill()
-                    last_error = str(exc)
-            else:
-                _record_live(self, resolved, session)
-                return report(True, attempts)
-            self._accept_isolated(name, last_error)
-            if attempts < limit and delay > 0:
-                time.sleep(delay)
-        return report(False, attempts, last_error)
+        with self._lock:
+            if self._closed.is_set():
+                return report(False, error="plugin plane is closed")
+            resolved = spec or self._specs.get(name)
+            if resolved is None:
+                return report(False, error="unknown plugin")
+            pending = self._recovering.get(name)
+            if pending is None:
+                self._specs[name] = resolved
+                if name in self._sessions:
+                    return report(True, already_live=True)
+                self._recovering[name] = owner = _Recovery()
+        if pending is not None:
+            return pending.completion.result().copy()
+
+        def finish(result: dict[str, Any]) -> dict[str, Any]:
+            # Caller holds the plane lock. Publish the session and its outcome together.
+            del self._recovering[name]
+            owner.completion.set_result(result)
+            return result.copy()
+
+        try:
+            limit = max(1, int(max_attempts))
+            delay = max(0.0, float(backoff_seconds))
+            attempts = 0
+            error = "plugin plane is closed"
+            while attempts < limit:
+                with ExitStack() as cleanup:
+                    with self._lock:
+                        if self._closed.is_set():
+                            break
+                        session = owner.session = _new_session(resolved)
+                        cleanup.callback(session.kill)
+                        attempts += 1
+                    try:
+                        tools = _start_and_discover(session, required=self.isolate_hung_calls, owner_closed=self._closed)
+                    except Exception as exc:
+                        error = str(exc) or type(exc).__name__
+                        with self._lock:
+                            if not self._closed.is_set():
+                                self._isolated[name] = error
+                    else:
+                        with self._lock:
+                            if self._closed.is_set():
+                                break
+                            self._accept_live(name, session, tools)
+                            cleanup.pop_all()
+                            return finish(report(True, attempts))
+                if attempts < limit and self._closed.wait(delay):
+                    break
+            with self._lock:
+                return finish(report(False, attempts, "plugin plane is closed" if self._closed.is_set() else error))
+        except BaseException as exc:
+            with self._lock:
+                del self._recovering[name]
+                owner.completion.set_exception(exc)
+            raise
 
     def call_tool(
         self,
@@ -187,30 +219,27 @@ class McpPluginPlane:
         cancel_after: float | None = None,
         progress_token: str | int | None = None,
     ) -> dict[str, Any]:
-        session = self._live_session(server)
         kwargs: dict[str, Any] = {}
         if cancel_after is not None:
             kwargs["cancel_after"] = cancel_after
         if progress_token is not None:
             kwargs["progress_token"] = progress_token
         try:
-            return session.call_tool(name, arguments, **kwargs)
+            return self._invoke(server, "call_tool", "tools/call", name, arguments, **kwargs)
         except TypeError as exc:
             feature = "attach a progressToken" if progress_token is not None else "cancel in-flight tools/call"
             raise McpProtocolError(f"plugin {server!r} cannot {feature}") from exc
-        except McpProtocolError as exc:
-            if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
-            raise
 
     def _live_session(self, server: str) -> Any:
-        session = self._sessions.get(server)
-        if session is None:
-            error = self.isolated_error(server) or "unknown plugin"
-            raise McpProtocolError(f"plugin {server!r} is not serving: {error}")
-        return session
+        with self._lock:
+            session = self._sessions.get(server)
+            if session is None:
+                error = self._isolated.get(server) or "unknown plugin"
+                raise McpProtocolError(f"plugin {server!r} is not serving: {error}")
+            return session
 
-    def _invoke(self, server: str, method: str, rpc: str, *args: Any, fallback: str = "") -> Any:
+    def _invoke(self, server: str, method: str, rpc: str, *args: Any, fallback: str = "",
+                update_catalog: bool = False, **kwargs: Any) -> Any:
         session = self._live_session(server)
         operation = getattr(session, method, None)
         if operation is None and fallback:
@@ -218,11 +247,20 @@ class McpPluginPlane:
         if operation is None:
             raise McpProtocolError(f"plugin {server!r} does not speak {rpc}")
         try:
-            return operation(*args)
+            payload = operation(*args, **kwargs)
         except McpProtocolError as exc:
             if self.isolate_hung_calls and is_mcp_transport_failure(exc):
-                self._accept_isolated(server, str(exc))
+                self._accept_isolated(server, str(exc), failed=session)
             raise
+        if update_catalog:
+            if not isinstance(payload, Mapping):
+                raise McpProtocolError(f"malformed tools/list result: {payload!r}")
+            tools = _advertised_tool_names(payload)
+            with self._lock:
+                if self._sessions.get(server) is session:
+                    self._tools[server] = tools
+            return dict(payload)
+        return payload
 
     def list_resources(self, server: str) -> dict[str, Any]:
         return self._invoke(server, "list_resources", "resources/list")
@@ -263,21 +301,13 @@ class McpPluginPlane:
             )
         notify_fn(roots)
 
-    def _replace_advertised_tools(self, server: str, payload: Any) -> dict[str, Any]:
-        if not isinstance(payload, Mapping):
-            raise McpProtocolError(f"malformed tools/list result: {payload!r}")
-        self._tools[server] = _advertised_tool_names(payload)
-        return dict(payload)
-
     def refresh_tools(self, server: str) -> dict[str, Any]:
         """Re-list after notifications/tools/list_changed and replace the handshake snapshot."""
-        payload = self._invoke(server, "refresh_tools", "tools/list", fallback="list_tools")
-        return self._replace_advertised_tools(server, payload)
+        return self._invoke(server, "refresh_tools", "tools/list", fallback="list_tools", update_catalog=True)
 
     def paginate_tools(self, server: str) -> dict[str, Any]:
         """Follow nextCursor and replace the handshake snapshot with the full catalog."""
-        payload = self._invoke(server, "paginate_tools", "cursor-paginated tools/list")
-        return self._replace_advertised_tools(server, payload)
+        return self._invoke(server, "paginate_tools", "cursor-paginated tools/list", update_catalog=True)
 
     def list_prompts(self, server: str) -> dict[str, Any]:
         return self._invoke(server, "list_prompts", "prompts/list")
@@ -296,19 +326,23 @@ class McpPluginPlane:
         return self._invoke(server, "set_log_level", "logging/setLevel", level)
 
     def snapshot(self) -> dict[str, Any]:
-        return {
-            "plane_failed": self.plane_failed,
-            "fail_error": self.fail_error,
-            "live": list(self.live_names),
-            "isolated": list(self.isolated_names),
-            "serving": self.serving(),
-            "isolated_errors": dict(self._isolated),
-        }
+        with self._lock:
+            return {
+                "plane_failed": self.plane_failed, "fail_error": self.fail_error, "serving": self.serving(),
+                "live": list(self.live_names), "isolated": list(self.isolated_names),
+                "isolated_errors": dict(self._isolated),
+            }
 
     def close(self) -> None:
-        for session in list(self._sessions.values()):
+        """Stop live and connecting plugins and wake any recovery waiting to retry."""
+        with self._lock:
+            self._closed.set()
+            sessions = set(self._sessions.values())
+            sessions.update(owner.session for owner in self._recovering.values() if owner.session is not None)
+            self._sessions.clear()
+            self._tools.clear()
+        for session in sessions:
             session.kill()
-        self._sessions.clear()
 
     def __enter__(self) -> "McpPluginPlane":
         return self
@@ -321,12 +355,15 @@ class McpPluginPlane:
         self._tools[name] = tuple(str(item) for item in tools if str(item))
         self._isolated.pop(name, None)
 
-    def _accept_isolated(self, name: str, error: str) -> None:
-        self._isolated[name] = str(error)
-        session = self._sessions.pop(name, None)
+    def _accept_isolated(self, name: str, error: str, *, failed: Any = None) -> None:
+        with self._lock:
+            if failed is not None and self._sessions.get(name) is not failed:
+                return
+            self._isolated[name] = str(error)
+            session = self._sessions.pop(name, None)
+            self._tools.pop(name, None)
         if session is not None:
             session.kill()
-        self._tools.pop(name, None)
 
 
 def connect_mcp_plane(
@@ -335,17 +372,11 @@ def connect_mcp_plane(
     isolate_dead: bool = True,
     isolate_hung_calls: bool = True,
 ) -> McpPluginPlane:
-    """Connect a multi-plugin MCP plane.
+    """Connect plugins independently. A dead peer leaves its siblings serving.
 
-    ``isolate_dead=True`` (default) handshakes plugins concurrently and keeps
-    live servers serving when one initialize never arrives.
-    ``isolate_dead=False`` is the fail-closed hole: any dead handshake aborts
-    the whole plane, including plugins that already came up.
-
-    ``isolate_hung_calls=True`` (default) isolates a plugin whose tools/list
-    or tools/call never returns so sibling servers keep serving.
-    ``isolate_hung_calls=False`` is the post-handshake hole: a hung tools/list
-    is accepted as live with no tools, and a hung tools/call stays on the plane.
+    Disabling handshake isolation starts peers sequentially and closes the group
+    on an initialization failure. Disabling call isolation retains a peer with an
+    empty catalog after a discovery refusal and leaves hung calls on the plane.
     """
 
     specs = list(plugins)
@@ -367,19 +398,28 @@ def _advertised_tool_names(payload: Mapping[str, Any]) -> tuple[str, ...]:
     )
 
 
-def _record_live(plane: McpPluginPlane, spec: McpPluginSpec, session: Any) -> None:
+def _discover_tools(session: Any, *, required: bool) -> tuple[str, ...]:
     try:
-        tools = _advertised_tool_names(session.list_tools())
+        return _advertised_tool_names(session.list_tools())
     except McpProtocolError:
-        tools = ()
-    plane._accept_live(spec.name, session, tools)
+        if required:
+            raise
+        return ()
 
 
-def _handshake_session(spec: McpPluginSpec) -> tuple[Any | None, str]:
+def _start_and_discover(session: Any, *, required: bool, owner_closed: threading.Event | None = None) -> tuple[str, ...]:
+    if isinstance(session, McpStdioSession):
+        session.start(owner_closed=owner_closed)
+    else:
+        session.start()
+    return _discover_tools(session, required=required)
+
+
+def _new_session(spec: McpPluginSpec) -> Any:
     if spec.url:
         from blackhole_agent.mcp_http_transport import McpHttpSession
 
-        session: Any = McpHttpSession(
+        return McpHttpSession(
             spec.url,
             timeout_seconds=spec.timeout_seconds,
             access_token=spec.access_token,
@@ -388,103 +428,64 @@ def _handshake_session(spec: McpPluginSpec) -> tuple[Any | None, str]:
             authorize_on_401=spec.authorize_on_401,
             validate_structured=spec.validate_structured,
         )
-    else:
-        session = McpStdioSession(
-            spec.command,
-            timeout_seconds=spec.timeout_seconds,
-            answer_sampling=spec.answer_sampling,
-            answer_elicitation=spec.answer_elicitation,
-            validate_structured=spec.validate_structured,
-        )
-    try:
-        session.start()
-        return session, ""
-    except Exception as exc:
-        session.kill()
-        return None, str(exc)
+    return McpStdioSession(
+        spec.command, timeout_seconds=spec.timeout_seconds, answer_sampling=spec.answer_sampling,
+        answer_elicitation=spec.answer_elicitation, validate_structured=spec.validate_structured,
+    )
 
 
 def _connect_fail_closed(plane: McpPluginPlane, specs: Sequence[McpPluginSpec]) -> McpPluginPlane:
-    started: list[tuple[McpPluginSpec, Any]] = []
     try:
-        for spec in specs:
-            session, error = _handshake_session(spec)
-            if session is None:
-                raise McpProtocolError(error or f"handshake failed for {spec.name}")
-            started.append((spec, session))
-        for spec, session in started:
-            _record_live(plane, spec, session)
-        return plane
+        with ExitStack() as cleanup:
+            started = {}
+            for spec in specs:
+                session = _new_session(spec)
+                cleanup.callback(session.kill)
+                started[spec.name] = session.start()
+            for name, session in started.items():
+                plane._accept_live(name, session, _discover_tools(session, required=False))
+            cleanup.pop_all()
     except Exception as exc:
-        for _, session in started:
-            session.kill()
         plane.plane_failed = True
         plane.fail_error = str(exc)
         for spec in specs:
             plane._accept_isolated(spec.name, f"plane failed closed: {exc}")
-        return plane
+    return plane
 
 
 def _connect_isolated(plane: McpPluginPlane, specs: Sequence[McpPluginSpec]) -> McpPluginPlane:
-    results: dict[str, tuple[Any | None, str]] = {}
-    lock = threading.Lock()
-
-    def worker(spec: McpPluginSpec) -> None:
-        session, error = _handshake_session(spec)
-        with lock:
-            results[spec.name] = (session, error)
-
-    threads = [threading.Thread(target=worker, args=(spec,), daemon=True) for spec in specs]
-    for thread in threads:
-        thread.start()
-    budget = max((spec.timeout_seconds for spec in specs), default=LIVE_HANDSHAKE_TIMEOUT_SECONDS) + 10.0
-    for thread in threads:
-        thread.join(timeout=budget)
-
-    pending: list[tuple[McpPluginSpec, Any]] = []
-    for spec in specs:
-        session, error = results.get(spec.name, (None, "handshake worker did not finish"))
-        if session is None:
-            plane._accept_isolated(spec.name, error or "initialize response never arrived")
-            continue
-        pending.append((spec, session))
-
-    if not plane.isolate_hung_calls:
-        for spec, session in pending:
-            _record_live(plane, spec, session)
-        return plane
-
-    discovery: dict[str, tuple[tuple[str, ...] | None, str]] = {}
-
-    def discover(spec: McpPluginSpec, session: Any) -> None:
+    def start(session: Any, result: Future) -> None:
         try:
-            tools = _advertised_tool_names(session.list_tools())
-            with lock:
-                discovery[spec.name] = (tools, "")
+            result.set_result(_start_and_discover(session, required=plane.isolate_hung_calls, owner_closed=plane._closed))
         except Exception as exc:
-            with lock:
-                discovery[spec.name] = (None, str(exc))
+            result.set_exception(exc)
 
-    discover_threads = [
-        threading.Thread(target=discover, args=(spec, session), daemon=True)
-        for spec, session in pending
-    ]
-    for thread in discover_threads:
-        thread.start()
-    discover_budget = max(
-        (spec.timeout_seconds for spec, _ in pending),
-        default=LIVE_HANDSHAKE_TIMEOUT_SECONDS,
-    ) + 10.0
-    for thread in discover_threads:
-        thread.join(timeout=discover_budget)
-
-    for spec, session in pending:
-        tools, error = discovery.get(spec.name, (None, ""))
-        if tools is None:
-            plane._accept_isolated(spec.name, error or "tools/list never returned")
+    jobs = []
+    try:
+        for spec in specs:
+            session, result = _new_session(spec), Future()
+            jobs.append((spec, session, result))
+            threading.Thread(target=start, args=(session, result), daemon=True).start()
+        # Both initialize and discovery get their transport timeout.
+        budget = 2 * (max((spec.timeout_seconds for spec in specs), default=LIVE_HANDSHAKE_TIMEOUT_SECONDS) + 10)
+        _, pending = wait([result for _, _, result in jobs], timeout=budget)
+        for spec, session, result in jobs:
+            if result in pending:
+                error = "plugin startup worker did not finish"
+                result.add_done_callback(lambda _, owned=session: owned.kill())
+            else:
+                try:
+                    plane._accept_live(spec.name, session, result.result())
+                    continue
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+            plane._accept_isolated(spec.name, error)
             session.kill()
-            continue
-        plane._accept_live(spec.name, session, tools)
+    except BaseException:
+        plane._closed.set()
+        for _, session, _ in jobs:
+            session.kill()
+        raise
     return plane
 
 
@@ -554,6 +555,14 @@ def _echo_text(plane: McpPluginPlane, server: str, text: str) -> str:
     return _extract_text(plane.call_tool(server, "echo", {"text": text}))
 
 
+def _echo_refused(plane: McpPluginPlane, server: str) -> bool:
+    try:
+        plane.call_tool(server, "echo", {"text": "nope"})
+    except McpProtocolError:
+        return True
+    return False
+
+
 def builtin_mcp_handshake_isolation_proof() -> dict[str, Any]:
     """Hermetic proof: a dead initialize is isolated; live servers keep serving."""
 
@@ -566,112 +575,45 @@ def builtin_mcp_handshake_isolation_proof() -> dict[str, Any]:
 
     checks["catalog_names_handshake"] = DIVERSITY_CATALOG[3]["id"] == MCP_HANDSHAKE_ID
 
-    naive_hang_first = connect_mcp_plane(
-        [_hang_spec("dead"), _echo_spec("live")],
-        isolate_dead=False,
-    )
-    try:
-        checks["naive_hang_first_fails_plane"] = (
-            naive_hang_first.plane_failed is True
-            and naive_hang_first.serving() is False
-            and naive_hang_first.live_names == ()
-            and "dead" in naive_hang_first.isolated_names
-            and "live" in naive_hang_first.isolated_names
-        )
-    finally:
-        naive_hang_first.close()
+    dead, live = _hang_spec("dead"), _echo_spec("live")
+    orders = (("naive_hang_first_fails_plane", [dead, live]), ("naive_live_first_tears_down", [live, dead]))
+    for label, specs in orders:
+        with connect_mcp_plane(specs, isolate_dead=False) as plane:
+            checks[label] = (plane.plane_failed and not plane.serving() and plane.live_names == ()
+                             and plane.isolated_names == ("dead", "live"))
 
-    naive_live_first = connect_mcp_plane(
-        [_echo_spec("live"), _hang_spec("dead")],
-        isolate_dead=False,
-    )
-    try:
-        checks["naive_live_first_tears_down"] = (
-            naive_live_first.plane_failed is True
-            and naive_live_first.serving() is False
-            and naive_live_first.live_names == ()
-        )
-    finally:
-        naive_live_first.close()
-
-    isolated_hang = connect_mcp_plane(
-        [_hang_spec("dead"), _echo_spec("live")],
-        isolate_dead=True,
-    )
-    try:
-        served = _echo_text(isolated_hang, "live", "keep-serving")
-        dead_raised = False
-        try:
-            isolated_hang.call_tool("dead", "echo", {"text": "nope"})
-        except McpProtocolError:
-            dead_raised = True
+    with connect_mcp_plane([dead, live]) as plane:
+        checks["isolated_call_on_dead_raises"] = _echo_refused(plane, "dead")
         checks["isolated_hang_keeps_live"] = (
-            isolated_hang.plane_failed is False
-            and isolated_hang.serving() is True
-            and isolated_hang.live_names == ("live",)
-            and isolated_hang.isolated_names == ("dead",)
-            and served == "keep-serving"
-            and "echo" in isolated_hang.advertised_tools("live")
-            and dead_raised
+            not plane.plane_failed and plane.serving() and plane.live_names == ("live",)
+            and plane.isolated_names == ("dead",) and "echo" in plane.advertised_tools("live")
+            and _echo_text(plane, "live", "keep-serving") == "keep-serving" and checks["isolated_call_on_dead_raises"]
         )
-        checks["isolated_call_on_dead_raises"] = dead_raised
-    finally:
-        isolated_hang.close()
-
-    isolated_mixed = connect_mcp_plane(
-        [_echo_spec("alpha"), _hang_spec("dead"), _echo_spec("beta")],
-        isolate_dead=True,
-    )
-    try:
-        alpha = _echo_text(isolated_mixed, "alpha", "from-alpha")
-        beta = _echo_text(isolated_mixed, "beta", "from-beta")
-        checks["isolated_mixed_two_live"] = (
-            isolated_mixed.plane_failed is False
-            and isolated_mixed.live_names == ("alpha", "beta")
-            and isolated_mixed.isolated_names == ("dead",)
-            and alpha == "from-alpha"
-            and beta == "from-beta"
-        )
-    finally:
-        isolated_mixed.close()
-
-    isolated_closed = connect_mcp_plane(
-        [_closed_spec("dead"), _echo_spec("live")],
-        isolate_dead=True,
-    )
-    try:
-        served = _echo_text(isolated_closed, "live", "after-closed")
-        closed_error = isolated_closed.isolated_error("dead").lower()
+    with connect_mcp_plane([_closed_spec("dead"), live]) as plane:
         checks["isolated_closed_initialize_keeps_live"] = (
-            isolated_closed.plane_failed is False
-            and isolated_closed.live_names == ("live",)
-            and isolated_closed.isolated_names == ("dead",)
-            and served == "after-closed"
-            and bool(closed_error)
+            not plane.plane_failed and plane.live_names == ("live",)
+            and plane.isolated_names == ("dead",) and bool(plane.isolated_error("dead"))
+            and _echo_text(plane, "live", "after-closed") == "after-closed"
         )
-    finally:
-        isolated_closed.close()
 
-    isolated_all_live = connect_mcp_plane([_echo_spec("only")], isolate_dead=True)
-    try:
+    with connect_mcp_plane([_echo_spec("alpha"), dead, _echo_spec("beta")]) as plane:
+        alpha = _echo_text(plane, "alpha", "from-alpha")
+        beta = _echo_text(plane, "beta", "from-beta")
+        checks["isolated_mixed_two_live"] = (
+            not plane.plane_failed and plane.live_names == ("alpha", "beta")
+            and plane.isolated_names == ("dead",) and (alpha, beta) == ("from-alpha", "from-beta")
+        )
+
+    with connect_mcp_plane([_echo_spec("only")]) as plane:
         checks["isolated_all_live"] = (
-            isolated_all_live.plane_failed is False
-            and isolated_all_live.live_names == ("only",)
-            and isolated_all_live.isolated_names == ()
-            and _echo_text(isolated_all_live, "only", "solo") == "solo"
+            not plane.plane_failed and plane.live_names == ("only",) and plane.isolated_names == ()
+            and _echo_text(plane, "only", "solo") == "solo"
         )
-    finally:
-        isolated_all_live.close()
 
-    isolated_all_dead = connect_mcp_plane([_hang_spec("dead")], isolate_dead=True)
-    try:
+    with connect_mcp_plane([dead]) as plane:
         checks["isolated_all_dead_does_not_fail_plane"] = (
-            isolated_all_dead.plane_failed is False
-            and isolated_all_dead.serving() is False
-            and isolated_all_dead.isolated_names == ("dead",)
+            not plane.plane_failed and not plane.serving() and plane.isolated_names == ("dead",)
         )
-    finally:
-        isolated_all_dead.close()
 
     checks["no_skill_route"] = not legacy_pipeline_was_used()
 

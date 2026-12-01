@@ -568,23 +568,21 @@ class McpStdioSession(_McpRequestMethods):
         self.client_capabilities: dict[str, Any] = {}
         self.protocol_version = ""
 
-    def start(self) -> "McpStdioSession":
+    def start(self, *, owner_closed: CancellationSignal | None = None) -> "McpStdioSession":
+        """Launch and initialize unless the owner has already begun shutdown."""
         try:
-            if self._process is None:
-                popen_kwargs: dict[str, Any] = {
-                    "stdin": subprocess.PIPE,
-                    "stdout": subprocess.PIPE,
-                    "stderr": subprocess.DEVNULL,
-                    "text": True,
-                    "encoding": "utf-8",
-                    "cwd": self.cwd or str(REPO_ROOT),
-                }
-                if self.env is not None:
-                    popen_kwargs["env"] = self.env
-                self._process = subprocess.Popen(self.command, **popen_kwargs)
-            self._stdout_closed = False
-            reader = threading.Thread(target=self._pump, args=(self._process,), daemon=True)
-            reader.start()
+            # A concurrent kill must see the child if startup passed the cancellation check.
+            with self._pending_lock:
+                if owner_closed is not None and owner_closed.is_set():
+                    raise McpRequestCancelled("MCP plugin startup cancelled")
+                if self._process is None:
+                    self._process = subprocess.Popen(
+                        self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        text=True, encoding="utf-8", cwd=self.cwd or str(REPO_ROOT), env=self.env,
+                    )
+                process = self._process
+                self._stdout_closed = False
+            threading.Thread(target=self._pump, args=(process,), daemon=True).start()
             client_capabilities: dict[str, Any] = {}
             if self.answer_reverse_channel:
                 client_capabilities["roots"] = {"listChanged": True}
@@ -843,7 +841,8 @@ class McpStdioSession(_McpRequestMethods):
     def kill(self) -> None:
         """Abandon a session immediately, including a hung initialize."""
 
-        process = self._process
+        with self._pending_lock:
+            process = self._process
         if process is None:
             return
         self._finish_reader(process, "MCP server process is not running", detach=True)

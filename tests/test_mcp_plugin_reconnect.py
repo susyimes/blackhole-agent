@@ -1,10 +1,17 @@
+import socket
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+
+import pytest
 
 from blackhole_agent.capability_compounder import default_ledger_path, load_ledger
 from blackhole_agent.godot_actuation import GODOT_ACTUATION_GOAL, GODOT_ACTUATION_ID
 from blackhole_agent.kernel_leftover import leftover_marker_ids
 from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
-from blackhole_agent.mcp_client import McpProtocolError, echo_server_command
+from blackhole_agent.mcp_call_isolation import hang_tools_call_command
+from blackhole_agent.mcp_client import McpProtocolError, McpStdioSession, echo_server_command
 from blackhole_agent.mcp_handshake_isolation import (
     MCP_HANDSHAKE_GOAL,
     MCP_HANDSHAKE_ID,
@@ -80,6 +87,55 @@ def test_permanently_dead_plugin_stays_isolated_after_bounded_reconnect() -> Non
         assert plane.session_token("live") == token
     finally:
         plane.close()
+
+
+def test_close_ends_stdio_peer_still_initializing():
+    script = """import socket, sys
+sys.stdin.readline()
+with socket.create_connection(("127.0.0.1", int(sys.argv[1]))):
+    sys.stdin.read()
+"""
+    with socket.socket() as listener, connect_mcp_plane([]) as plane, ThreadPoolExecutor(1) as worker:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        command = [sys.executable, "-c", script, str(listener.getsockname()[1])]
+        spec = McpPluginSpec("reader", command, timeout_seconds=8)
+        attempt = worker.submit(plane.reconnect_plugin, "reader", spec=spec, max_attempts=1)
+        with listener.accept()[0] as peer:
+            plane.close()
+            peer.settimeout(3)
+            try:
+                assert peer.recv(1) == b""
+            except ConnectionResetError:
+                pass  # Windows may reset the socket on process termination.
+        assert not attempt.result(timeout=3)["ok"] and not plane.serving()
+
+
+def test_old_catalog_response_cannot_replace_new_tools(monkeypatch):
+    received, deliver = Event(), Event()
+    refresh = McpStdioSession.refresh_tools
+
+    def delay_delivery(session):
+        catalog = refresh(session)
+        received.set()
+        assert deliver.wait(10)
+        return catalog
+
+    monkeypatch.setattr(McpStdioSession, "refresh_tools", delay_delivery)
+    old = McpPluginSpec("plugin", hang_tools_call_command(), timeout_seconds=1.25)
+    with connect_mcp_plane([old]) as plane, ThreadPoolExecutor(1) as worker:
+        pending = worker.submit(plane.refresh_tools, "plugin")
+        try:
+            assert received.wait(5)
+            with pytest.raises(McpProtocolError, match="timeout"):
+                plane.call_tool("plugin", "echo", {"text": "held"})
+            replacement = McpPluginSpec("plugin", echo_server_command())
+            assert plane.reconnect_plugin("plugin", spec=replacement)["ok"]
+        finally:
+            deliver.set()
+        assert [item["name"] for item in pending.result(timeout=3)["tools"]] == ["echo"]
+        assert plane.advertised_tools("plugin") == ("echo", "sha256")
 
 
 def test_builtin_proof_reconnects_closed_initialize() -> None:
