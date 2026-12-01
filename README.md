@@ -728,18 +728,20 @@ To isolate a hanging test in a serial pytest shard, give each case a deadline in
 uv run python -m blackhole_agent.suite_shards --repo . --shards 8 --shard-timeout 900 --case-timeout 60
 ```
 
-The runner records the exact pytest node ID and phase in `timed_out_cases`, stops the worker
-and its ordinary child processes, and starts a fresh pytest session for the cases that have
-yet to run. Session fixtures are created again. Each restart uses the time left on the
-original shard deadline and respects pytest's `--maxfail`. Assertion failures appear in
-`failed_cases`. A shard with any timeout returns a failing result and runs again on the
-next invocation. Scheduled callers can set `BLACKHOLE_PYTEST_CASE_TIMEOUT` in seconds.
+If a worker exits during a serial test, `crashed_cases` gives the node ID, phase and
+process exit code, including zero. Case deadlines report the node and phase in
+`timed_out_cases`. In either case the runner cleans up the worker's child processes and
+starts a fresh pytest session for the unentered cases. Session fixtures run again.
+Each restart respects `--maxfail` and the original shard deadline. Assertion failures
+appear in `failed_cases`. An interrupted shard exits nonzero and runs again on the next
+invocation. Scheduled callers can set `BLACKHOLE_PYTEST_CASE_TIMEOUT` in seconds.
 With only a shard deadline, `active_at_shard_timeout` identifies the serial case running
 when the budget expired. A timeout during collection has no active case.
 
 On resume, each shard checks the top-level test modules it imported or read, including
 modules collected by another shard. A worker that launches a subprocess checks all
-top-level tests on its next run. Existing cached passes run once to collect this information.
+top-level tests on its next run. A cached pass from an older runner runs once to confirm
+pytest completed.
 
 To investigate a rejected promotion after its worktree has been removed, replay its failed health check.
 

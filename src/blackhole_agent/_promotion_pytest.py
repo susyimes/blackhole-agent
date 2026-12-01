@@ -62,7 +62,15 @@ def _observe_test_imports(directory):
 
 if __name__ == "_blackhole_pytest_cases":
     # Install before pytest loads the initial conftests. Only a serial worker publishes a receipt.
-    _save_test_imports = _observe_test_imports(Path(__file__).resolve().parent)
+    _shard_dir = Path(__file__).resolve().parent
+    _save_test_imports = _observe_test_imports(_shard_dir)
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_cmdline_main(config):
+        outcome = yield
+        if outcome.excinfo is None and not hasattr(config, "workerinput"):
+            with (_shard_dir / "events").open("a", encoding="ascii") as stream:
+                print(json.dumps([None, "pytest_exit", int(outcome.get_result())]), file=stream)
 
 
 def _normalize(detail, tree):
@@ -126,7 +134,7 @@ class _Cases:
         names = [item.nodeid for item in items]
         if collection.exists():
             if names != json.loads(collection.read_bytes())["nodeids"]:
-                raise pytest.UsageError("pytest collection changed during timeout recovery")
+                raise pytest.UsageError("pytest collection changed during shard recovery")
             recovery = json.loads((self.directory / "recovery.json").read_bytes())
             entered = set(recovery["entered"])
             if config.option.maxfail:

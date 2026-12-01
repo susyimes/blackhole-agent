@@ -182,12 +182,14 @@ class _CaseWatch:
         self.seconds = seconds
         self.entered: set[int] = set()
         self.timeouts: list[dict[str, str]] = []
+        self.crashes: list[dict[str, Any]] = []
         self.failures: list[dict[str, str]] = []
         self.durations: dict[str, float] = {}
         self.active: tuple[int, str] | None = None
         self.phase_reported = False
         self.started = 0.0
         self.worker_expired = False
+        self.pytest_exit: int | None = None
 
     @cached_property
     def collection(self) -> dict[str, Any]:
@@ -205,6 +207,9 @@ class _CaseWatch:
                 self.stream.seek(offset)
                 return
             index, event, value = json.loads(line)
+            if event == "pytest_exit":
+                self.pytest_exit = value
+                continue
             if event == "expired":
                 self.worker_expired = True
                 continue
@@ -227,18 +232,22 @@ class _CaseWatch:
         self.refresh()
         return self.active is not None and self.seconds is not None and time.monotonic() - self.started >= self.seconds
 
-    def after_case_timeout(self) -> bool:
+    def resume_remaining(self, crash_exit: int | None) -> bool:
         """Save the interrupted case and select only unentered items for another worker."""
         assert self.active is not None
-        self.timeouts.append(self.describe(*self.active))
+        case = self.describe(*self.active)
+        if crash_exit is None:
+            self.timeouts.append(case)
+        else:
+            self.crashes.append({**case, "exit_code": crash_exit})
         self.refresh()  # The tree is now stopped. Account for any last transitions.
         self.stream.truncate(self.stream.tell())  # Discard an unterminated final record before another writer appends.
         self.active = None
         self.worker_expired = False
-        failures = len(self.timeouts) + len(self.failures)
-        if self.collection["maxfail"] and failures >= self.collection["maxfail"]:
-            return False
-        if len(self.entered) == len(self.collection["nodeids"]):
+        self.pytest_exit = None
+        failures = len(self.timeouts) + len(self.failures) + len(self.crashes)
+        maxfail = self.collection["maxfail"]
+        if len(self.entered) == len(self.collection["nodeids"]) or (maxfail and failures >= maxfail):
             return False
         (self.directory / "recovery.json").write_text(
             json.dumps({"entered": sorted(self.entered), "failures": failures}), encoding="ascii",
@@ -280,18 +289,25 @@ def _run_shard(
     with (directory / "events").open("w+b") as events:
         watch = _CaseWatch(directory, events, case_timeout)
         while (remaining := started + timeout - time.monotonic()) > 0:
+            crash_exit = None
             try:
                 completed = run_captured_process(command, cwd=repo_root, env=env, timeout=remaining,
                                                  cancel_event=watch if case_timeout is not None else None)
                 output = completed.stdout + completed.stderr
                 watch.refresh()
-                if not watch.worker_expired:
-                    if not watch.timeouts:
+                if watch.pytest_exit == completed.returncode:
+                    if not (watch.crashes or watch.timeouts):
                         code = completed.returncode
                         status = "passed" if code == 0 else "failed"
                     elif completed.returncode not in (0, 1):
                         code, status = completed.returncode, "error"
                     break
+                if not watch.worker_expired:
+                    crash_exit = completed.returncode
+                    code, status = crash_exit or 1, "error"
+                    if watch.active is None:
+                        output += f"\nWorker exited with code {crash_exit} outside an active case before pytest completed."
+                        break
             except ProcessCancelled:
                 pass  # The same recovery handles a live hang and a worker that stopped at a phase boundary.
             except subprocess.TimeoutExpired as error:
@@ -303,16 +319,14 @@ def _run_shard(
             except (OSError, RuntimeError) as error:
                 status, output = "error", f"{type(error).__name__}: {error}"
                 break
-            if not watch.after_case_timeout():
+            if not watch.resume_remaining(crash_exit):
                 break
         watch.refresh()
-    if watch.entered:
-        file_durations, slowest_tests = _duration_profile(watch.durations)
-    else:
-        file_durations, slowest_tests = parse_test_durations(output)
+    file_durations, slowest_tests = _duration_profile(watch.durations) if watch.entered else parse_test_durations(output)
     return {
         "status": status, "exit_code": code, "duration_seconds": round(time.monotonic() - started, 3),
-        "timed_out_cases": watch.timeouts, "failed_cases": watch.failures, "active_at_shard_timeout": shard_expiry,
+        "timed_out_cases": watch.timeouts, "crashed_cases": watch.crashes, "failed_cases": watch.failures,
+        "active_at_shard_timeout": shard_expiry, "pytest_exit_code": watch.pytest_exit,
         "file_durations": file_durations, "slowest_tests": slowest_tests, "output_tail": output[-400:],
     }
 
@@ -378,7 +392,7 @@ def run_suite_shards(
             if (
                 resume and initial is not None and isinstance(dependencies, dict)
                 and dependencies.items() <= test_hashes.items() and previous.get("context") == context
-                and previous.get("status") == "passed" and previous.get("exit_code") == 0
+                and previous.get("status") == "passed" and previous.get("exit_code") == previous.get("pytest_exit_code") == 0
             ):
                 entry.update(status="passed", exit_code=0, resumed=True)
                 entry["duration_seconds"] = previous.get("duration_seconds")
