@@ -596,7 +596,16 @@ The memory layer records:
 - lessons proposed from previous digests
 - lightweight outcome counters such as `validated` and `failed`
 
-It is deliberately simple JSON, not a vector database. If it gets noisy, delete `memory.json` and the agent starts fresh without losing cursor state.
+Deleting `memory.json` clears learned activity and lessons while preserving the event cursor.
+
+During supervised intake, the agent rebuilds `promotion_outcomes` from archived
+supervisor passes and plans. Each pass contributes one result when its candidate branch
+and checkout match a plan whose proposals all cite the same GitHub repository.
+Passing health checks before and after local promotion earns a success. A failed
+candidate or post-merge health check earns a failure. These results break ties
+in heuristic proposals and in the evidence selected for model interpretation.
+The standard `<supervisor>/growth` layout is discovered automatically. With a
+custom growth output directory, pass `--promotion-history <supervisor-dir>`.
 
 By default the memory file lives at:
 

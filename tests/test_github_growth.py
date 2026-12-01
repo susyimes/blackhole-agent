@@ -706,6 +706,17 @@ def test_proposal_manifest_control_blocks_bypass_style_labels_and_routes_coverag
     }
 
 
+def evidence_digest(digest_id, generated_at, *items):
+    return {"digest_id": digest_id, "generated_at": generated_at, "items": list(items)}
+
+
+def expected_selection(item_id, index, rank, decision, reason, confidence, *truncated_fields):
+    return {
+        "item_id": item_id, "original_index": index, "rank": rank, "decision": decision, "reason": reason,
+        "risk_flag_count": 0, "confidence": confidence, "truncated_fields": list(truncated_fields),
+    }
+
+
 def digest_item(item_id, kind, url, *, summary, reason, confidence, risk_flags=()):
     return {
         "item_id": item_id, "event_kind": kind, "source_url": url, "summary": summary,
@@ -733,7 +744,7 @@ def proposal_reply(digest_id, interpretation, *proposals, reading="unchanged", r
 def rejected_evidence_errors(generated_at, proposal_id, refs, **fields):
     item = digest_item("event-1", "PullRequestEvent", "https://github.com/example/repo/pull/1",
                        summary="example/repo: improve workflow", reason="matched topics: agent", confidence=0.8)
-    digest = {"digest_id": "github-growth-llm-review", "generated_at": generated_at, "items": [item]}
+    digest = evidence_digest("github-growth-llm-review", generated_at, item)
     raw_response = proposal_reply(
         digest["digest_id"], "A candidate route exists.",
         candidate_proposal(proposal_id, "test", refs, summary="Improve proposal generation.",
@@ -762,36 +773,20 @@ def test_llm_proposal_review_rejects_candidate_supplied_evidence_urls():
 def test_proposal_evidence_package_truncates_context_without_mutating_evidence_refs():
     long_summary = "summary-" + ("x" * 200)
     long_reason = "reason-" + ("y" * 200)
-    digest = {
-        "digest_id": "github-growth-context-budget",
-        "generated_at": "2026-06-16T04:26:01Z",
-        "items": [
-            digest_item(
-                "event-1", "IssueCommentEvent", "https://github.com/microsoft/fastcontext/issues/123?query=preserve",
-                summary=long_summary,
-                reason=long_reason, confidence=0.91),
-            digest_item("event-2", "PushEvent", "https://github.com/example/overflow",
-                        summary="overflow",
-                        reason="should be item-count truncated", confidence=0.5),
-        ],
-    }
-
-    first = build_proposal_evidence_package(
-        digest,
-        self_model_snapshot={"path": "docs/self-model.md", "sha256": "abc", "content": "z" * 50},
-        max_items=1,
-        max_item_text_chars=32,
-        max_self_model_chars=10,
-    )
-    second = build_proposal_evidence_package(
-        digest,
-        self_model_snapshot={"path": "docs/self-model.md", "sha256": "abc", "content": "z" * 50},
-        max_items=1,
-        max_item_text_chars=32,
-        max_self_model_chars=10,
+    digest = evidence_digest("github-growth-context-budget", "2026-06-16T04:26:01Z",
+        digest_item(
+            "event-1", "IssueCommentEvent", "https://github.com/microsoft/fastcontext/issues/123?query=preserve",
+            summary=long_summary,
+            reason=long_reason, confidence=0.91),
+        digest_item("event-2", "PushEvent", "https://github.com/example/overflow",
+                    summary="overflow",
+                    reason="should be item-count truncated", confidence=0.5),
     )
 
-    assert first == second
+    budget = dict(max_items=1, max_item_text_chars=32, max_self_model_chars=10,
+                  self_model_snapshot={"path": "docs/self-model.md", "sha256": "abc", "content": "z" * 50})
+    first = build_proposal_evidence_package(digest, **budget)
+    assert first == build_proposal_evidence_package(digest, **budget)
     assert first["items"] == [
         {
             "item_id": "event-1",
@@ -822,26 +817,8 @@ def test_proposal_evidence_package_truncates_context_without_mutating_evidence_r
     assert first["context_budget"]["selected_item_ids"] == ["event-1"]
     assert first["context_budget"]["truncated_item_ids"] == ["event-2"]
     assert first["context_budget"]["item_selection_diagnostics"] == [
-        {
-            "original_index": 0,
-            "rank": 1,
-            "item_id": "event-1",
-            "decision": "selected",
-            "reason": "confidence",
-            "risk_flag_count": 0,
-            "confidence": 0.91,
-            "truncated_fields": ["summary", "relevance_reason"],
-        },
-        {
-            "original_index": 1,
-            "rank": 2,
-            "item_id": "event-2",
-            "decision": "truncated",
-            "reason": "max_items_exceeded",
-            "risk_flag_count": 0,
-            "confidence": 0.5,
-            "truncated_fields": [],
-        },
+        expected_selection("event-1", 0, 1, "selected", "confidence", 0.91, "summary", "relevance_reason"),
+        expected_selection("event-2", 1, 2, "truncated", "max_items_exceeded", 0.5),
     ]
     assert first["context_budget"]["item_text_truncation"] == [
         {
@@ -883,40 +860,29 @@ def test_proposal_evidence_package_truncates_context_without_mutating_evidence_r
 
 
 def test_proposal_evidence_package_prioritizes_items_before_truncation():
-    digest = {
-        "digest_id": "github-growth-context-priority",
-        "generated_at": "2026-06-16T05:46:01Z",
-        "items": [
-            digest_item("low-earliest", "PushEvent", "https://github.com/example/low",
-                        summary="low confidence item appeared first",
-                        reason="first input order should not dominate context budget", confidence=0.1),
-            digest_item("top-confidence", "IssuesEvent", "https://github.com/microsoft/fastcontext/high",
-                        summary="high confidence context-budget lesson",
-                        reason="strong fastcontext relevance", confidence=0.95),
-            digest_item("middle-confidence", "IssueCommentEvent", "https://github.com/microsoft/fastcontext/middle",
-                        summary="medium confidence context-budget lesson",
-                        reason="useful supporting signal", confidence=0.7),
-            digest_item("review-boundary", "PushEvent", "https://github.com/omnigent-ai/omnigent/privacy",
-                        summary="privacy boundary signal",
-                        reason="risk-gated evidence must survive budget pressure",
-                        confidence=0.4, risk_flags=["privacy-leakage"]),
-        ],
-    }
+    digest = evidence_digest("github-growth-context-priority", "2026-06-16T05:46:01Z",
+        digest_item("low-earliest", "PushEvent", "https://github.com/example/low",
+                    summary="low confidence item appeared first",
+                    reason="first input order should not dominate context budget", confidence=0.1),
+        digest_item("top-confidence", "IssuesEvent", "https://github.com/microsoft/fastcontext/high",
+                    summary="high confidence context-budget lesson",
+                    reason="strong fastcontext relevance", confidence=0.95),
+        digest_item("middle-confidence", "IssueCommentEvent", "https://github.com/microsoft/fastcontext/middle",
+                    summary="medium confidence context-budget lesson",
+                    reason="useful supporting signal", confidence=0.7),
+        digest_item("review-boundary", "PushEvent", "https://github.com/omnigent-ai/omnigent/privacy",
+                    summary="privacy boundary signal",
+                    reason="risk-gated evidence must survive budget pressure",
+                    confidence=0.4, risk_flags=["privacy-leakage"]),
+    )
 
     first = build_proposal_evidence_package(digest, max_items=3, max_item_text_chars=200)
     second = build_proposal_evidence_package(digest, max_items=3, max_item_text_chars=200)
 
     assert first == second
-    assert [item["item_id"] for item in first["items"]] == [
-        "review-boundary",
-        "top-confidence",
-        "middle-confidence",
-    ]
-    assert first["context_budget"]["selected_item_ids"] == [
-        "review-boundary",
-        "top-confidence",
-        "middle-confidence",
-    ]
+    expected_ids = ["review-boundary", "top-confidence", "middle-confidence"]
+    assert [item["item_id"] for item in first["items"]] == expected_ids
+    assert first["context_budget"]["selected_item_ids"] == expected_ids
     assert first["context_budget"]["truncated_item_ids"] == ["low-earliest"]
     assert [
         (item["item_id"], item["decision"], item["reason"], item["rank"])
@@ -965,32 +931,28 @@ def test_proposal_evidence_package_prioritizes_items_before_truncation():
 
 
 def test_proposal_evidence_package_boosts_repeated_review_activity_without_overwhelming_risk_or_direct_evidence():
-    digest = {
-        "digest_id": "github-growth-review-signal-ranking",
-        "generated_at": "2026-06-16T07:46:01Z",
-        "items": [
-            digest_item("repo-trend", "RepositoryTrend", "https://github.com/omnigent-ai/omnigent",
-                        summary="omnigent-ai/omnigent: trending multi-agent harness",
-                        reason="repository trend has broad harness relevance", confidence=0.61),
-            digest_item("direct-pr", "PullRequestEvent", "https://github.com/omnigent-ai/omnigent/pull/77",
-                        summary="omnigent-ai/omnigent: add validation harness checks",
-                        reason="direct code patch candidate", confidence=0.7),
-            digest_item(
-                "review-event", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/77#pullrequestreview-1",
-                summary="omnigent-ai/omnigent: reviewed validation harness checks",
-                reason="review activity supports confidence for validation route", confidence=0.62),
-            digest_item(
-                "review-comment", "PullRequestReviewCommentEvent", "https://github.com/omnigent-ai/omnigent/pull/77#discussion_r1",
-                summary="omnigent-ai/omnigent: review comment requests focused tests",
-                reason="review comment supports test-harness route", confidence=0.63),
-            digest_item("generic-push", "PushEvent", "https://github.com/omnigent-ai/omnigent/commit/abc123",
-                        summary="omnigent-ai/omnigent: generic dependency cleanup",
-                        reason="generic push event", confidence=0.58),
-            digest_item("privacy-boundary", "IssueCommentEvent", "https://github.com/omnigent-ai/omnigent/issues/5",
-                        summary="omnigent-ai/omnigent: privacy token boundary",
-                        reason="risk-gated evidence must stay selected", confidence=0.2, risk_flags=["privacy-leakage"]),
-        ],
-    }
+    digest = evidence_digest("github-growth-review-signal-ranking", "2026-06-16T07:46:01Z",
+        digest_item("repo-trend", "RepositoryTrend", "https://github.com/omnigent-ai/omnigent",
+                    summary="omnigent-ai/omnigent: trending multi-agent harness",
+                    reason="repository trend has broad harness relevance", confidence=0.61),
+        digest_item("direct-pr", "PullRequestEvent", "https://github.com/omnigent-ai/omnigent/pull/77",
+                    summary="omnigent-ai/omnigent: add validation harness checks",
+                    reason="direct code patch candidate", confidence=0.7),
+        digest_item(
+            "review-event", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/77#pullrequestreview-1",
+            summary="omnigent-ai/omnigent: reviewed validation harness checks",
+            reason="review activity supports confidence for validation route", confidence=0.62),
+        digest_item(
+            "review-comment", "PullRequestReviewCommentEvent", "https://github.com/omnigent-ai/omnigent/pull/77#discussion_r1",
+            summary="omnigent-ai/omnigent: review comment requests focused tests",
+            reason="review comment supports test-harness route", confidence=0.63),
+        digest_item("generic-push", "PushEvent", "https://github.com/omnigent-ai/omnigent/commit/abc123",
+                    summary="omnigent-ai/omnigent: generic dependency cleanup",
+                    reason="generic push event", confidence=0.58),
+        digest_item("privacy-boundary", "IssueCommentEvent", "https://github.com/omnigent-ai/omnigent/issues/5",
+                    summary="omnigent-ai/omnigent: privacy token boundary",
+                    reason="risk-gated evidence must stay selected", confidence=0.2, risk_flags=["privacy-leakage"]),
+    )
 
     evidence_package = build_proposal_evidence_package(digest, max_items=4, max_item_text_chars=200)
 
@@ -1029,33 +991,29 @@ def test_proposal_evidence_package_boosts_repeated_review_activity_without_overw
 
 
 def test_proposal_evidence_package_downweights_generic_shepherd_activity_before_direct_details():
-    digest = {
-        "digest_id": "github-growth-shepherd-activity-ranking",
-        "generated_at": "2026-07-06T15:35:55Z",
-        "items": [
-            digest_item(
-                "shepherd-generic-pr-opened", "PullRequestEvent", "https://github.com/shepherd-agents/shepherd/pull/25",
-                summary="opened pull request: untitled pull request",
-                reason="generic PullRequestEvent item with missing PR details", confidence=0.93),
-            digest_item(
-                "shepherd-generic-push-1", "PushEvent", "https://github.com/shepherd-agents/shepherd/commit/111",
-                summary="shepherd-agents/shepherd: pushed generic workflow polish",
-                reason="generic push activity without actionable route detail", confidence=0.91),
-            digest_item(
-                "shepherd-generic-push-2", "PushEvent", "https://github.com/shepherd-agents/shepherd/commit/222",
-                summary="shepherd-agents/shepherd: pushed generic workflow polish",
-                reason="generic push activity without actionable route detail", confidence=0.89),
-            digest_item(
-                "shepherd-provider-failure-issue", "IssuesEvent", "https://github.com/shepherd-agents/shepherd/issues/23",
-                summary=("claude CLI agent lane fails with ProviderInvocationError and empty envelope "
-                         "even though doctor reports green"),
-                reason="direct provider failure detail exposes a route diagnostic and recovery hint", confidence=0.72),
-            digest_item(
-                "shepherd-recovery-pr", "PullRequestEvent", "https://github.com/shepherd-agents/shepherd/pull/26",
-                summary="feat(recovery): recover cleanly from interrupted runs",
-                reason="direct recovery work names run-start auto-recovery and manual repair", confidence=0.7),
-        ],
-    }
+    digest = evidence_digest("github-growth-shepherd-activity-ranking", "2026-07-06T15:35:55Z",
+        digest_item(
+            "shepherd-generic-pr-opened", "PullRequestEvent", "https://github.com/shepherd-agents/shepherd/pull/25",
+            summary="opened pull request: untitled pull request",
+            reason="generic PullRequestEvent item with missing PR details", confidence=0.93),
+        digest_item(
+            "shepherd-generic-push-1", "PushEvent", "https://github.com/shepherd-agents/shepherd/commit/111",
+            summary="shepherd-agents/shepherd: pushed generic workflow polish",
+            reason="generic push activity without actionable route detail", confidence=0.91),
+        digest_item(
+            "shepherd-generic-push-2", "PushEvent", "https://github.com/shepherd-agents/shepherd/commit/222",
+            summary="shepherd-agents/shepherd: pushed generic workflow polish",
+            reason="generic push activity without actionable route detail", confidence=0.89),
+        digest_item(
+            "shepherd-provider-failure-issue", "IssuesEvent", "https://github.com/shepherd-agents/shepherd/issues/23",
+            summary=("claude CLI agent lane fails with ProviderInvocationError and empty envelope "
+                     "even though doctor reports green"),
+            reason="direct provider failure detail exposes a route diagnostic and recovery hint", confidence=0.72),
+        digest_item(
+            "shepherd-recovery-pr", "PullRequestEvent", "https://github.com/shepherd-agents/shepherd/pull/26",
+            summary="feat(recovery): recover cleanly from interrupted runs",
+            reason="direct recovery work names run-start auto-recovery and manual repair", confidence=0.7),
+    )
 
     evidence_package = build_proposal_evidence_package(digest, max_items=2, max_item_text_chars=240)
 
@@ -1080,22 +1038,18 @@ def test_proposal_evidence_package_downweights_generic_shepherd_activity_before_
 
 
 def test_proposal_evidence_package_disambiguates_duplicate_item_ids_under_context_pressure():
-    digest = {
-        "digest_id": "github-growth-duplicate-context-ids",
-        "generated_at": "2026-06-16T07:06:01Z",
-        "items": [
-            digest_item("duplicate-signal", "PushEvent", "https://github.com/microsoft/fastcontext/first",
-                        summary="lower confidence duplicate",
-                        reason="should be truncated by max_items", confidence=0.2),
-            digest_item("duplicate-signal", "IssueCommentEvent", "https://github.com/microsoft/fastcontext/second",
-                        summary="higher confidence duplicate",
-                        reason="should stay selectable by unique evidence ref", confidence=0.9),
-            digest_item("duplicate-signal", "IssuesEvent", "https://github.com/omnigent-ai/omnigent/privacy",
-                        summary="risk duplicate",
-                        reason="risk evidence should remain first and unambiguous",
-                        confidence=0.1, risk_flags=["privacy-leakage"]),
-        ],
-    }
+    digest = evidence_digest("github-growth-duplicate-context-ids", "2026-06-16T07:06:01Z",
+        digest_item("duplicate-signal", "PushEvent", "https://github.com/microsoft/fastcontext/first",
+                    summary="lower confidence duplicate",
+                    reason="should be truncated by max_items", confidence=0.2),
+        digest_item("duplicate-signal", "IssueCommentEvent", "https://github.com/microsoft/fastcontext/second",
+                    summary="higher confidence duplicate",
+                    reason="should stay selectable by unique evidence ref", confidence=0.9),
+        digest_item("duplicate-signal", "IssuesEvent", "https://github.com/omnigent-ai/omnigent/privacy",
+                    summary="risk duplicate",
+                    reason="risk evidence should remain first and unambiguous",
+                    confidence=0.1, risk_flags=["privacy-leakage"]),
+    )
 
     evidence_package = build_proposal_evidence_package(digest, max_items=2, max_item_text_chars=200)
 
@@ -1147,11 +1101,7 @@ def test_pr_event_digest_pressure_records_uncertainty_and_rejects_duplicate_prop
                 summary="opened pull request: untitled pull request",
                 reason="generic PullRequestEvent item with missing PR details", confidence=0.7)
         )
-    digest = {
-        "digest_id": "github-growth-pr-event-pressure",
-        "generated_at": "2026-06-16T08:37:05Z",
-        "items": items,
-    }
+    digest = evidence_digest("github-growth-pr-event-pressure", "2026-06-16T08:37:05Z", *items)
 
     evidence_package = build_proposal_evidence_package(digest, max_items=3, max_item_text_chars=160)
     uncertainty = evidence_package["context_budget"]["evidence_truncation_uncertainty"]
@@ -1241,27 +1191,23 @@ def test_pr_event_digest_pressure_records_uncertainty_and_rejects_duplicate_prop
 
 
 def test_repeated_untitled_review_events_require_non_generic_corroboration_for_behavior_proposals():
-    digest = {
-        "digest_id": "github-growth-review-anchor-pressure",
-        "generated_at": "2026-06-23T02:56:52Z",
-        "items": [
-            digest_item(
-                "review-1", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/598#pullrequestreview-4541005030",
-                summary="submitted pull request review (commented): untitled pull request",
-                reason="review anchor exposed without inspected finding details", confidence=0.82),
-            digest_item(
-                "review-2", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/769#pullrequestreview-4549609007",
-                summary="submitted pull request review (commented): untitled pull request",
-                reason="review anchor exposed without inspected finding details", confidence=0.81),
-            digest_item(
-                "review-3", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/833#pullrequestreview-4542080133",
-                summary="submitted pull request review (commented): untitled pull request",
-                reason="review anchor exposed without inspected finding details", confidence=0.8),
-            digest_item("covered-push", "PushEvent", "https://github.com/omnigent-ai/omnigent/commit/validation123",
-                        summary="test(runner): add context budget validation coverage",
-                        reason="commit message names test coverage for runner behavior", confidence=0.7),
-        ],
-    }
+    digest = evidence_digest("github-growth-review-anchor-pressure", "2026-06-23T02:56:52Z",
+        digest_item(
+            "review-1", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/598#pullrequestreview-4541005030",
+            summary="submitted pull request review (commented): untitled pull request",
+            reason="review anchor exposed without inspected finding details", confidence=0.82),
+        digest_item(
+            "review-2", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/769#pullrequestreview-4549609007",
+            summary="submitted pull request review (commented): untitled pull request",
+            reason="review anchor exposed without inspected finding details", confidence=0.81),
+        digest_item(
+            "review-3", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/833#pullrequestreview-4542080133",
+            summary="submitted pull request review (commented): untitled pull request",
+            reason="review anchor exposed without inspected finding details", confidence=0.8),
+        digest_item("covered-push", "PushEvent", "https://github.com/omnigent-ai/omnigent/commit/validation123",
+                    summary="test(runner): add context budget validation coverage",
+                    reason="commit message names test coverage for runner behavior", confidence=0.7),
+    )
     evidence_package = build_proposal_evidence_package(digest, max_items=4, max_item_text_chars=180)
 
     review_only_response = {
@@ -1330,11 +1276,7 @@ def test_generic_pr_opened_and_labeled_metadata_is_clustered_and_downweighted():
                 summary=f"{action} pull request: untitled pull request",
                 reason="generic PullRequestEvent item with missing PR details", confidence=0.9)
         )
-    digest = {
-        "digest_id": "github-growth-generic-pr-metadata-normalization",
-        "generated_at": "2026-06-17T03:03:16Z",
-        "items": items,
-    }
+    digest = evidence_digest("github-growth-generic-pr-metadata-normalization", "2026-06-17T03:03:16Z", *items)
 
     evidence_package = build_proposal_evidence_package(digest, max_items=4, max_item_text_chars=160)
     preflight = build_context_budget_preflight(evidence_package)
@@ -1686,15 +1628,11 @@ def test_build_digest_redirects_skill_route_pipeline_when_compounder_is_ready():
 
 def test_context_budget_preflight_reports_non_truncated_local_metadata_only():
     evidence_package = build_proposal_evidence_package(
-        {
-            "digest_id": "github-growth-context-preflight",
-            "generated_at": "2026-06-16T05:06:01Z",
-            "items": [
-                digest_item("event-1", "PushEvent", "https://github.com/microsoft/fastcontext",
-                            summary="compact context",
-                            reason="fits within budget", confidence=0.8)
-            ],
-        },
+        evidence_digest("github-growth-context-preflight", "2026-06-16T05:06:01Z",
+            digest_item("event-1", "PushEvent", "https://github.com/microsoft/fastcontext",
+                        summary="compact context",
+                        reason="fits within budget", confidence=0.8),
+        ),
         max_items=3,
         max_item_text_chars=100,
     )
@@ -1729,16 +1667,7 @@ def test_context_budget_preflight_reports_non_truncated_local_metadata_only():
         "truncated_item_ids": [],
         "excluded_item_count": 0,
         "item_selection_diagnostics": [
-            {
-                "original_index": 0,
-                "rank": 1,
-                "item_id": "event-1",
-                "decision": "selected",
-                "reason": "confidence",
-                "risk_flag_count": 0,
-                "confidence": 0.8,
-                "truncated_fields": [],
-            }
+            expected_selection("event-1", 0, 1, "selected", "confidence", 0.8)
         ],
         "evidence_truncation_uncertainty": {
             "missing_detail_risk": False,
@@ -1876,18 +1805,14 @@ def test_provider_routing_preflight_records_token_presence_without_token_value()
 
 def test_context_budget_preflight_reports_item_truncation_and_text_pressure():
     evidence_package = build_proposal_evidence_package(
-        {
-            "digest_id": "github-growth-context-preflight",
-            "generated_at": "2026-06-16T05:06:01Z",
-            "items": [
-                digest_item("event-1", "PushEvent", "https://github.com/microsoft/fastcontext/one",
-                            summary="x" * 30,
-                            reason="y" * 40, confidence=0.8),
-                digest_item("event-2", "PushEvent", "https://github.com/microsoft/fastcontext/two",
-                            summary="overflow",
-                            reason="overflow", confidence=0.7),
-            ],
-        },
+        evidence_digest("github-growth-context-preflight", "2026-06-16T05:06:01Z",
+            digest_item("event-1", "PushEvent", "https://github.com/microsoft/fastcontext/one",
+                        summary="x" * 30,
+                        reason="y" * 40, confidence=0.8),
+            digest_item("event-2", "PushEvent", "https://github.com/microsoft/fastcontext/two",
+                        summary="overflow",
+                        reason="overflow", confidence=0.7),
+        ),
         self_model_snapshot={"content": "z" * 25},
         max_items=1,
         max_item_text_chars=10,
@@ -1919,26 +1844,8 @@ def test_context_budget_preflight_reports_item_truncation_and_text_pressure():
     assert preflight["truncated_item_ids"] == ["event-2"]
     assert preflight["excluded_item_count"] == 0
     assert preflight["item_selection_diagnostics"] == [
-        {
-            "original_index": 0,
-            "rank": 1,
-            "item_id": "event-1",
-            "decision": "selected",
-            "reason": "confidence",
-            "risk_flag_count": 0,
-            "confidence": 0.8,
-            "truncated_fields": ["summary", "relevance_reason"],
-        },
-        {
-            "original_index": 1,
-            "rank": 2,
-            "item_id": "event-2",
-            "decision": "truncated",
-            "reason": "max_items_exceeded",
-            "risk_flag_count": 0,
-            "confidence": 0.7,
-            "truncated_fields": [],
-        },
+        expected_selection("event-1", 0, 1, "selected", "confidence", 0.8, "summary", "relevance_reason"),
+        expected_selection("event-2", 1, 2, "truncated", "max_items_exceeded", 0.7),
     ]
     assert preflight["self_model_truncated"] is True
     assert preflight["local_metadata_only"] is True
@@ -1947,21 +1854,17 @@ def test_context_budget_preflight_reports_item_truncation_and_text_pressure():
 
 
 def test_context_budget_preflight_reports_cumulative_text_accounting_under_pressure():
-    digest = {
-        "digest_id": "github-growth-cumulative-context",
-        "generated_at": "2026-06-16T06:26:01Z",
-        "items": [
-            digest_item("tie-first", "IssueCommentEvent", "https://github.com/microsoft/fastcontext/tie-first",
-                        summary="a" * 9,
-                        reason="b" * 11, confidence=0.6),
-            digest_item("risk-kept", "PullRequestEvent", "https://github.com/omnigent-ai/omnigent/risk-kept",
-                        summary="c" * 15,
-                        reason="d" * 7, confidence=0.2, risk_flags=["privacy-leakage"]),
-            digest_item("tie-second", "PushEvent", "https://github.com/microsoft/fastcontext/tie-second",
-                        summary="e" * 8,
-                        reason="f" * 12, confidence=0.6),
-        ],
-    }
+    digest = evidence_digest("github-growth-cumulative-context", "2026-06-16T06:26:01Z",
+        digest_item("tie-first", "IssueCommentEvent", "https://github.com/microsoft/fastcontext/tie-first",
+                    summary="a" * 9,
+                    reason="b" * 11, confidence=0.6),
+        digest_item("risk-kept", "PullRequestEvent", "https://github.com/omnigent-ai/omnigent/risk-kept",
+                    summary="c" * 15,
+                    reason="d" * 7, confidence=0.2, risk_flags=["privacy-leakage"]),
+        digest_item("tie-second", "PushEvent", "https://github.com/microsoft/fastcontext/tie-second",
+                    summary="e" * 8,
+                    reason="f" * 12, confidence=0.6),
+    )
 
     evidence_package = build_proposal_evidence_package(digest, max_items=2, max_item_text_chars=10)
     preflight = build_context_budget_preflight(evidence_package)
@@ -1992,11 +1895,7 @@ def test_context_budget_preflight_reports_cumulative_text_accounting_under_press
 
 def test_context_budget_preflight_reports_empty_and_excluded_selection_cases():
     empty_package = build_proposal_evidence_package(
-        {
-            "digest_id": "github-growth-empty-context",
-            "generated_at": "2026-06-16T06:06:01Z",
-            "items": [],
-        }
+        evidence_digest("github-growth-empty-context", "2026-06-16T06:06:01Z")
     )
 
     empty_preflight = build_context_budget_preflight(empty_package)
@@ -2010,16 +1909,12 @@ def test_context_budget_preflight_reports_empty_and_excluded_selection_cases():
     assert empty_preflight["item_selection_diagnostics"] == []
 
     mixed_package = build_proposal_evidence_package(
-        {
-            "digest_id": "github-growth-mixed-context",
-            "generated_at": "2026-06-16T06:06:01Z",
-            "items": [
-                "not an object",
-                digest_item("safe-evidence", "PushEvent", "https://github.com/microsoft/fastcontext/safe",
-                            summary="usable signal",
-                            reason="ranked signal", confidence=0.6),
-            ],
-        },
+        evidence_digest("github-growth-mixed-context", "2026-06-16T06:06:01Z",
+            "not an object",
+            digest_item("safe-evidence", "PushEvent", "https://github.com/microsoft/fastcontext/safe",
+                        summary="usable signal",
+                        reason="ranked signal", confidence=0.6),
+        ),
         max_items=2,
     )
 
@@ -2035,16 +1930,7 @@ def test_context_budget_preflight_reports_empty_and_excluded_selection_cases():
             "decision": "excluded",
             "reason": "non_object_item",
         },
-        {
-            "original_index": 1,
-            "rank": 1,
-            "item_id": "safe-evidence",
-            "decision": "selected",
-            "reason": "confidence",
-            "risk_flag_count": 0,
-            "confidence": 0.6,
-            "truncated_fields": [],
-        },
+        expected_selection("safe-evidence", 1, 1, "selected", "confidence", 0.6),
     ]
     assert "fastcontext" not in json.dumps(mixed_preflight, sort_keys=True)
 
@@ -2506,25 +2392,10 @@ def test_memory_bias_prioritizes_previously_useful_sources():
             action="test hot", confidence=0.82,
         ),
     ]
+    observation = {"failed": 0, "last_seen_at": "2026-06-13T00:00:00Z"}
     memory = GrowthMemory(
-        repositories={
-            "example/hot": {
-                "seen": 4,
-                "useful_signals": 8,
-                "validated": 2,
-                "failed": 0,
-                "last_seen_at": "2026-06-13T00:00:00Z",
-            }
-        },
-        topics={
-            "agent": {
-                "seen": 5,
-                "useful_signals": 6,
-                "validated": 1,
-                "failed": 0,
-                "last_seen_at": "2026-06-13T00:00:00Z",
-            }
-        },
+        repositories={"example/hot": dict(observation, seen=4, useful_signals=8, validated=2)},
+        topics={"agent": dict(observation, seen=5, useful_signals=6, validated=1)},
     )
 
     proposals = build_proposals(signals, memory=memory)
@@ -2535,39 +2406,20 @@ def test_memory_bias_prioritizes_previously_useful_sources():
 
 def test_memory_theme_window_carries_capability_focus_across_passes():
     memory = GrowthMemory()
-    first_digest = {
-        "digest_id": "github-growth-theme-1",
-        "generated_at": "2026-06-12T00:00:00Z",
-        "repositories": ["example/repo"],
-        "items": [],
-        "proposals": [
-            {
-                "proposal_id": "runner-replay",
-                "kind": "test",
-                "summary": "Add runner harness replay coverage for interrupted workflows.",
-                "evidence_urls": ["https://github.com/example/repo/pull/1"],
-                "requires_approval": False,
-            }
-        ],
-    }
-    second_digest = {
-        "digest_id": "github-growth-theme-2",
-        "generated_at": "2026-06-12T01:00:00Z",
-        "repositories": ["example/repo"],
-        "items": [],
-        "proposals": [
-            {
-                "proposal_id": "provider-preflight",
-                "kind": "test",
-                "summary": "Add provider config preflight tests.",
-                "evidence_urls": ["https://github.com/example/repo/pull/2"],
-                "requires_approval": False,
-            }
-        ],
-    }
 
-    github_growth.update_memory_from_digest(memory, first_digest)
-    github_growth.update_memory_from_digest(memory, second_digest)
+    def learn(number, stamp, proposal_id, summary):
+        digest = evidence_digest(f"github-growth-theme-{number}", stamp)
+        digest["repositories"] = ["example/repo"]
+        digest["proposals"] = [{
+            "proposal_id": proposal_id, "kind": "test", "summary": summary, "requires_approval": False,
+            "evidence_urls": [f"https://github.com/example/repo/pull/{number}"],
+        }]
+        github_growth.update_memory_from_digest(memory, digest)
+        return digest
+
+    first_digest = learn(1, "2026-06-12T00:00:00Z", "runner-replay",
+                         "Add runner harness replay coverage for interrupted workflows.")
+    second_digest = learn(2, "2026-06-12T01:00:00Z", "provider-preflight", "Add provider config preflight tests.")
 
     assert first_digest["capability_theme_window"]["theme_id"] == "runner-harness-control"
     assert first_digest["capability_theme_window"]["planned_passes"] == 1

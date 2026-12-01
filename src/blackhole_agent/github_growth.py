@@ -23,6 +23,7 @@ from blackhole_agent.file_guard import atomic_write_text, file_guard, json_text
 from blackhole_agent.github_event_pages import UnmatchedEventPage, discard_partial_page_writes, get_event_page
 from blackhole_agent.github_quota import GitHubQuota
 from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt
+from blackhole_agent.growth_feedback import promotion_bias, promotion_outcomes
 from blackhole_agent.intake_publication import next_digest_archive, publish_intake_batch, recover_intake_batch
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel
@@ -403,6 +404,7 @@ class GrowthMemory:
     topics: dict[str, dict[str, Any]] = field(default_factory=dict)
     lessons: list[dict[str, Any]] = field(default_factory=list)
     theme_window: dict[str, Any] = field(default_factory=dict)
+    promotion_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrowthMemory":
@@ -412,6 +414,7 @@ class GrowthMemory:
             topics={str(topic): dict(stats) for topic, stats in dict(data.get("topics", {})).items()},
             lessons=[dict(lesson) for lesson in data.get("lessons", []) if isinstance(lesson, dict)],
             theme_window=dict(data.get("theme_window") or {}),
+            promotion_outcomes=dict(data.get("promotion_outcomes") or {}),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -421,6 +424,7 @@ class GrowthMemory:
             "topics": dict(sorted(self.topics.items())),
             "lessons": self.lessons,
             "theme_window": dict(self.theme_window),
+            "promotion_outcomes": self.promotion_outcomes,
         }
 
 
@@ -1341,6 +1345,10 @@ def build_digest(
         }
         for signal in signals
     ]
+    if memory and memory.promotion_outcomes:
+        for item, signal in zip(items, signals):
+            if counts := memory.promotion_outcomes.get(signal.repo.casefold()):
+                item["promotion_outcomes"] = dict(counts)
     digest = {
         "digest_id": digest_id + digest_id_suffix,
         "generated_at": generated_at,
@@ -2184,17 +2192,16 @@ def rank_signals_with_memory(
     memory: GrowthMemory | None = None,
 ) -> list[GrowthSignal]:
     review_activity_by_repo = signal_review_activity_counts(signals)
-    indexed = list(enumerate(signals))
-    indexed.sort(
-        key=lambda item: (
-            -signal_safety_review_priority(item[1]),
-            -signal_direct_action_priority(item[1]),
-            -memory_bias_for_signal(item[1], memory),
-            -signal_adjusted_confidence(item[1], review_activity_by_repo=review_activity_by_repo),
-            item[0],
+    outcomes = memory.promotion_outcomes if memory else {}
+    return sorted(
+        signals, key=lambda signal: (
+            -signal_safety_review_priority(signal),
+            -signal_direct_action_priority(signal),
+            -memory_bias_for_signal(signal, memory),
+            -signal_adjusted_confidence(signal, review_activity_by_repo=review_activity_by_repo),
+            -promotion_bias(outcomes.get(signal.repo.casefold())),
         )
     )
-    return [signal for _, signal in indexed]
 
 
 def signal_safety_review_priority(signal: GrowthSignal) -> int:
@@ -3647,6 +3654,7 @@ def run_intake_once(
     ignore_user_config: bool = True,
     command_runner: Any = subprocess.run,
     allow_partial_feeds: bool = False,
+    promotion_history: Path | None = None,
 ) -> DigestWriteResult:
     repo_specs = repos or []
     if not repo_specs and trend_config is None:
@@ -3668,6 +3676,14 @@ def run_intake_once(
             github = github._for_intake(state_file, memory_file, output_dir)
         state = load_state(state_file)
         memory = load_memory(memory_file)
+        archive = output_dir.resolve()
+        if promotion_history is None and archive.name.casefold() == "growth":
+            if any(archive.parent.glob("supervisor-pass-*.json")):
+                promotion_history = archive.parent
+        if promotion_history is not None:
+            if not promotion_history.is_dir():
+                raise ValueError(f"Supervisor history directory does not exist: {promotion_history}")
+            memory.promotion_outcomes = promotion_outcomes(promotion_history, output_dir)
         poll_started_at = datetime.now(timezone.utc)
         generated_at = poll_started_at.isoformat().replace("+00:00", "Z")
         trend_events: list[GitHubEvent] = []
@@ -3856,6 +3872,7 @@ def main(
     output_dir: Path = typer.Option(Path(".blackhole-agent/github-growth"), "--output-dir", "-o", help="Directory for digest and state files."),
     state_path: Path | None = typer.Option(None, "--state", help="State file path. Defaults to <output-dir>/state.json."),
     memory_path: Path | None = typer.Option(None, "--memory", help="Memory file path. Defaults to <output-dir>/memory.json."),
+    promotion_history: Path | None = typer.Option(None, "--promotion-history", exists=True, file_okay=False, help="Supervisor pass archive for ranking. Automatically discovered for the supervisor's growth directory."),
     token_env: str = typer.Option("GITHUB_TOKEN", "--token-env", help="Environment variable containing a GitHub token."),
     topics: str = typer.Option("", "--topics", help="Comma-separated relevance terms. Defaults to agent/workflow/test/security topics."),
     lookback_hours: int = typer.Option(24, "--lookback-hours", min=1, help="Hours to look back from each repository's last successful poll, or from now on its first poll."),
@@ -3913,6 +3930,7 @@ def main(
 
     for result in _scheduled_intakes(
         interval_seconds, repos=repo_list, output_dir=output_dir, state_path=state_path, memory_path=memory_path,
+        promotion_history=promotion_history,
         token=token, topics=topic_list, lookback_hours=lookback_hours, max_events_per_repo=max_events_per_repo,
         trend_config=trend_config, repo_path=repo_path.resolve(), self_model_path=self_model_path,
         proposal_mode=proposal_mode, proposal_model=proposal_model or model, proposal_profile=profile,

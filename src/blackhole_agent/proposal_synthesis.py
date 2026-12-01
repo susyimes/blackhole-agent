@@ -4,11 +4,13 @@ import hashlib
 import json
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from blackhole_agent.growth_feedback import promotion_bias
 
 PROPOSAL_SYNTHESIS_SCHEMA_VERSION = 1
 PROPOSAL_MODES = {"heuristic", "llm", "hybrid"}
@@ -248,7 +250,9 @@ def build_proposal_evidence_package(
             "input_item_count": len(all_digest_items) if isinstance(all_digest_items, list) else 0,
             "items_truncated": len(ranked_digest_items) > max_items,
             "item_selection_strategy": (
-                "risk_flags_then_direct_detail_then_confidence_with_review_activity_and_generic_activity_dedup_then_original_order"
+                "risk_flags_then_direct_detail_then_adjusted_confidence_then_promotion_outcomes_then_original_order"
+                if any(item.get("promotion_outcomes") for item in valid_digest_items)
+                else "risk_flags_then_direct_detail_then_confidence_with_review_activity_and_generic_activity_dedup_then_original_order"
             ),
             "selected_item_ids": selected_item_ids,
             "truncated_item_ids": truncated_item_ids,
@@ -539,9 +543,9 @@ def rank_digest_item_entries_for_context_budget(items: Any) -> list[tuple[int, d
     review_activity_by_repo = digest_review_activity_counts(items)
     generic_pr_cluster_counts = digest_generic_pr_cluster_counts(items)
     generic_push_cluster_counts = digest_generic_push_cluster_counts(items)
-    generic_pr_cluster_seen: dict[str, int] = {}
-    generic_push_cluster_seen: dict[str, int] = {}
-    ranked: list[tuple[tuple[int, int, float, int], int, dict[str, Any]]] = []
+    pr_seen: Counter[str] = Counter()
+    push_seen: Counter[str] = Counter()
+    ranked = []
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             continue
@@ -551,41 +555,17 @@ def rank_digest_item_entries_for_context_budget(items: Any) -> list[tuple[int, d
             confidence = float(item.get("confidence") or 0.0)
         except (TypeError, ValueError):
             confidence = 0.0
-        generic_pr_cluster_key = digest_generic_pr_cluster_key(item)
-        generic_pr_cluster_seen[generic_pr_cluster_key] = generic_pr_cluster_seen.get(generic_pr_cluster_key, 0) + 1
-        generic_pr_duplicate_ordinal = generic_pr_cluster_seen[generic_pr_cluster_key]
-        generic_push_cluster_key = digest_generic_push_cluster_key(item)
-        generic_push_cluster_seen[generic_push_cluster_key] = (
-            generic_push_cluster_seen.get(generic_push_cluster_key, 0) + 1
-        )
-        generic_push_duplicate_ordinal = generic_push_cluster_seen[generic_push_cluster_key]
-        adjusted_confidence = confidence + digest_review_activity_confidence_bonus(
-            item,
-            review_activity_by_repo=review_activity_by_repo,
-        ) - digest_generic_pr_duplicate_penalty(
-            item,
-            generic_pr_cluster_counts=generic_pr_cluster_counts,
-            duplicate_ordinal=generic_pr_duplicate_ordinal,
-        ) - digest_generic_push_duplicate_penalty(
-            item,
-            generic_push_cluster_counts=generic_push_cluster_counts,
-            duplicate_ordinal=generic_push_duplicate_ordinal,
-        )
-        ranked.append(
-            (
-                (
-                    0 if has_risk_flags else 1,
-                    -digest_item_direct_action_priority(
-                        item,
-                        generic_pr_cluster_counts=generic_pr_cluster_counts,
-                    ),
-                    -adjusted_confidence,
-                    index,
-                ),
-                index,
-                item,
-            )
-        )
+        pr, push = digest_generic_pr_cluster_key(item), digest_generic_push_cluster_key(item)
+        pr_seen[pr] += 1
+        push_seen[push] += 1
+        confidence += digest_review_activity_confidence_bonus(item, review_activity_by_repo=review_activity_by_repo)
+        confidence -= digest_generic_pr_duplicate_penalty(item, generic_pr_cluster_counts=generic_pr_cluster_counts,
+                                                          duplicate_ordinal=pr_seen[pr])
+        confidence -= digest_generic_push_duplicate_penalty(item, generic_push_cluster_counts=generic_push_cluster_counts,
+                                                            duplicate_ordinal=push_seen[push])
+        key = (not has_risk_flags, -digest_item_direct_action_priority(item), -confidence,
+               -promotion_bias(item.get("promotion_outcomes")), index)
+        ranked.append((key, index, item))
     return [(index, item) for _, index, item in sorted(ranked, key=lambda entry: entry[0])]
 
 
@@ -617,55 +597,36 @@ def digest_review_activity_confidence_bonus(
 
 
 def digest_generic_pr_cluster_counts(items: list[Any]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        cluster_key = digest_generic_pr_cluster_key(item)
-        if cluster_key:
-            counts[cluster_key] = counts.get(cluster_key, 0) + 1
-    return counts
-
-
-def digest_generic_pr_duplicate_penalty(
-    item: dict[str, Any],
-    *,
-    generic_pr_cluster_counts: dict[str, int],
-    duplicate_ordinal: int = 1,
-) -> float:
-    cluster_key = digest_generic_pr_cluster_key(item)
-    duplicate_count = generic_pr_cluster_counts.get(cluster_key, 0) if cluster_key else 0
-    if duplicate_count < 2:
-        return 0.0
-    cluster_penalty = min(0.36, 0.12 * (duplicate_count - 1))
-    ordinal_penalty = max(0, duplicate_ordinal - 1) * 0.18
-    return min(0.72, cluster_penalty + ordinal_penalty)
+    keys = (digest_generic_pr_cluster_key(item) for item in items if isinstance(item, dict))
+    return dict(Counter(filter(None, keys)))
 
 
 def digest_generic_push_cluster_counts(items: list[Any]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        cluster_key = digest_generic_push_cluster_key(item)
-        if cluster_key:
-            counts[cluster_key] = counts.get(cluster_key, 0) + 1
-    return counts
+    keys = (digest_generic_push_cluster_key(item) for item in items if isinstance(item, dict))
+    return dict(Counter(filter(None, keys)))
+
+
+def digest_generic_pr_duplicate_penalty(
+    item: dict[str, Any], *, generic_pr_cluster_counts: dict[str, int], duplicate_ordinal: int = 1,
+) -> float:
+    key = digest_generic_pr_cluster_key(item)
+    return _duplicate_penalty(generic_pr_cluster_counts.get(key, 0) if key else 0, duplicate_ordinal,
+                              cluster_step=0.12, repeat_step=0.18, cluster_cap=0.36, cap=0.72)
 
 
 def digest_generic_push_duplicate_penalty(
-    item: dict[str, Any],
-    *,
-    generic_push_cluster_counts: dict[str, int],
-    duplicate_ordinal: int = 1,
+    item: dict[str, Any], *, generic_push_cluster_counts: dict[str, int], duplicate_ordinal: int = 1,
 ) -> float:
-    cluster_key = digest_generic_push_cluster_key(item)
-    duplicate_count = generic_push_cluster_counts.get(cluster_key, 0) if cluster_key else 0
-    if duplicate_count < 2:
+    key = digest_generic_push_cluster_key(item)
+    return _duplicate_penalty(generic_push_cluster_counts.get(key, 0) if key else 0, duplicate_ordinal,
+                              cluster_step=0.10, repeat_step=0.15, cluster_cap=0.30, cap=0.60)
+
+
+def _duplicate_penalty(count: int, ordinal: int, *, cluster_step: float, repeat_step: float,
+                       cluster_cap: float, cap: float) -> float:
+    if count < 2:
         return 0.0
-    cluster_penalty = min(0.30, 0.10 * (duplicate_count - 1))
-    ordinal_penalty = max(0, duplicate_ordinal - 1) * 0.15
-    return min(0.60, cluster_penalty + ordinal_penalty)
+    return min(cap, min(cluster_cap, cluster_step * (count - 1)) + repeat_step * max(0, ordinal - 1))
 
 
 def digest_item_repo(item: dict[str, Any]) -> str:
@@ -884,88 +845,46 @@ def build_evidence_truncation_uncertainty(
 ) -> dict[str, Any]:
     """Describe inference limits introduced by context truncation without copying URLs or text."""
 
-    if not isinstance(raw_items, list):
-        return {
-            "missing_detail_risk": False,
-            "reasons": ["digest_items_not_a_list"],
-            "selected_event_kind_counts": {},
-            "truncated_event_kind_counts": {},
-            "selected_generic_pr_count": 0,
-            "truncated_generic_pr_count": 0,
-            "selected_generic_pr_cluster_count": 0,
-            "truncated_generic_pr_cluster_count": 0,
-            "repeated_generic_pr_cluster_count": 0,
-            "max_generic_pr_cluster_size": 0,
-            "citation_scope": "cite_selected_item_ids_only",
-            "url_policy": "do_not_add_urls",
-        }
-
-    selected_event_kind_counts: dict[str, int] = {}
-    truncated_event_kind_counts: dict[str, int] = {}
-    selected_generic_pr_count = 0
-    truncated_generic_pr_count = 0
-    selected_generic_push_count = 0
-    truncated_generic_push_count = 0
-    selected_generic_pr_cluster_keys: set[str] = set()
-    truncated_generic_pr_cluster_keys: set[str] = set()
-    generic_pr_cluster_counts = digest_generic_pr_cluster_counts(raw_items)
-
-    for original_index, raw_item in enumerate(raw_items):
-        if not isinstance(raw_item, dict):
+    groups: dict[str, list[dict]] = {"selected": [], "truncated": []}
+    valid = isinstance(raw_items, list)
+    for index, item in enumerate(raw_items if valid else []):
+        if not isinstance(item, dict):
             continue
-        item_id = item_ids_by_original_index.get(original_index, digest_item_id(raw_item, original_index))
-        event_kind = str(raw_item.get("event_kind") or "unknown")
+        item_id = item_ids_by_original_index.get(index, digest_item_id(item, index))
         if item_id in selected_item_ids:
-            selected_event_kind_counts[event_kind] = selected_event_kind_counts.get(event_kind, 0) + 1
-            if digest_item_has_generic_pull_request_detail(raw_item):
-                selected_generic_pr_count += 1
-                cluster_key = digest_generic_pr_cluster_key(raw_item)
-                if cluster_key:
-                    selected_generic_pr_cluster_keys.add(cluster_key)
-            if digest_item_has_generic_push_detail(raw_item):
-                selected_generic_push_count += 1
+            groups["selected"].append(item)
         elif item_id in truncated_item_ids:
-            truncated_event_kind_counts[event_kind] = truncated_event_kind_counts.get(event_kind, 0) + 1
-            if digest_item_has_generic_pull_request_detail(raw_item):
-                truncated_generic_pr_count += 1
-                cluster_key = digest_generic_pr_cluster_key(raw_item)
-                if cluster_key:
-                    truncated_generic_pr_cluster_keys.add(cluster_key)
-            if digest_item_has_generic_push_detail(raw_item):
-                truncated_generic_push_count += 1
+            groups["truncated"].append(item)
 
-    truncated_pr_activity_count = sum(
-        count for kind, count in truncated_event_kind_counts.items() if kind in PR_ACTIVITY_EVENT_KINDS
-    )
+    counts = digest_generic_pr_cluster_counts(raw_items) if valid else {}
+    details = {
+        "citation_scope": "cite_selected_item_ids_only", "url_policy": "do_not_add_urls",
+        "repeated_generic_pr_cluster_count": sum(count > 1 for count in counts.values()),
+        "max_generic_pr_cluster_size": max(counts.values(), default=0),
+    }
+    for label, items in groups.items():
+        kinds = Counter(str(item.get("event_kind") or "unknown") for item in items)
+        details[f"{label}_event_kind_counts"] = dict(sorted(kinds.items()))
+        details[f"{label}_generic_pr_count"] = sum(digest_item_has_generic_pull_request_detail(item) for item in items)
+        details[f"{label}_generic_pr_cluster_count"] = len(digest_generic_pr_cluster_counts(items))
+        if valid:
+            details[f"{label}_generic_push_count"] = sum(digest_item_has_generic_push_detail(item) for item in items)
+
+    if not valid:
+        return {**details, "missing_detail_risk": False, "reasons": ["digest_items_not_a_list"]}
     reasons: list[str] = []
     if truncated_item_ids:
         reasons.append("max_items_omitted_whole_digest_items")
-    if truncated_pr_activity_count:
+    if PR_ACTIVITY_EVENT_KINDS.intersection(details["truncated_event_kind_counts"]):
         reasons.append("truncated_pull_request_activity_may_hide_pr_specific_details")
-    if selected_generic_pr_count or truncated_generic_pr_count:
+    if details["selected_generic_pr_count"] or details["truncated_generic_pr_count"]:
         reasons.append("generic_or_untitled_pull_request_items_have_missing_title_context")
-    if selected_generic_push_count or truncated_generic_push_count:
+    if details["selected_generic_push_count"] or details["truncated_generic_push_count"]:
         reasons.append("generic_push_items_have_missing_validation_or_route_detail")
-    repeated_generic_pr_cluster_count = sum(1 for count in generic_pr_cluster_counts.values() if count > 1)
-    if repeated_generic_pr_cluster_count:
+    if details["repeated_generic_pr_cluster_count"]:
         reasons.append("repeated_generic_pull_request_metadata_clustered_and_downweighted")
+    return {**details, "missing_detail_risk": bool(reasons), "reasons": reasons}
 
-    return {
-        "missing_detail_risk": bool(reasons),
-        "reasons": reasons,
-        "selected_event_kind_counts": dict(sorted(selected_event_kind_counts.items())),
-        "truncated_event_kind_counts": dict(sorted(truncated_event_kind_counts.items())),
-        "selected_generic_pr_count": selected_generic_pr_count,
-        "truncated_generic_pr_count": truncated_generic_pr_count,
-        "selected_generic_push_count": selected_generic_push_count,
-        "truncated_generic_push_count": truncated_generic_push_count,
-        "selected_generic_pr_cluster_count": len(selected_generic_pr_cluster_keys),
-        "truncated_generic_pr_cluster_count": len(truncated_generic_pr_cluster_keys),
-        "repeated_generic_pr_cluster_count": repeated_generic_pr_cluster_count,
-        "max_generic_pr_cluster_size": max(generic_pr_cluster_counts.values(), default=0),
-        "citation_scope": "cite_selected_item_ids_only",
-        "url_policy": "do_not_add_urls",
-    }
 
 
 def digest_item_has_generic_pull_request_detail(item: dict[str, Any]) -> bool:
