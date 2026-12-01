@@ -1,10 +1,11 @@
-"""Replay-style local checks for frozen proposal evidence packages."""
+"""Evaluate frozen proposal evidence and recover reviewed proposals from archived replies."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +13,11 @@ from blackhole_agent.github_growth import GrowthSignal, clamp_llm_candidates_to_
 from blackhole_agent.github_growth import proposal_validation_preflight
 from blackhole_agent.proposal_synthesis import (
     HIGH_RISK_FLAGS,
+    INVALID_PROPOSAL_JSON,
     build_context_budget_preflight,
     build_proposal_evidence_package,
     review_llm_proposal_response,
+    stable_hash,
 )
 
 
@@ -51,33 +54,7 @@ class ProposalBenchmarkReport:
     case_results: list[ProposalReplayResult]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "suite_name": self.suite_name,
-            "passed": self.passed,
-            "case_count": self.case_count,
-            "passed_count": self.passed_count,
-            "failed_count": self.failed_count,
-            "accepted_count": self.accepted_count,
-            "rejected_count": self.rejected_count,
-            "failure_counts": self.failure_counts,
-            "case_results": [
-                {
-                    "name": result.name,
-                    "passed": result.passed,
-                    "failures": result.failures,
-                    "review_status": result.review_status,
-                    "accepted_count": result.accepted_count,
-                    "rejected_count": result.rejected_count,
-                    "selected_item_ids": result.selected_item_ids,
-                    "truncated_item_ids": result.truncated_item_ids,
-                    "context_budget_preflight": result.context_budget_preflight,
-                    "proposal_controls": result.proposal_controls,
-                    "proposal_validation_preflights": result.proposal_validation_preflights,
-                    "rejected_errors": result.rejected_errors,
-                }
-                for result in self.case_results
-            ],
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -92,33 +69,72 @@ class ProposalReplayManifestReport:
     failures: list[str]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "suite_name": self.suite_name,
-            "passed": self.passed,
-            "case_count": self.case_count,
-            "fixture_names": self.fixture_names,
-            "evidence_urls": self.evidence_urls,
-            "failures": self.failures,
-        }
+        return asdict(self)
+
+
+def _read_object(path: Path) -> dict[str, Any]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return payload
 
 
 def load_proposal_replay_case(path: Path) -> dict[str, Any]:
     """Load a replay case from JSON."""
-
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"{path} must contain a JSON object")
+    payload = _read_object(path)
     payload.setdefault("name", path.stem)
     return payload
 
 
 def load_proposal_replay_manifest(path: Path) -> dict[str, Any]:
     """Load a replay-suite manifest from JSON."""
+    return _read_object(path)
 
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"{path} must contain a JSON object")
-    return payload
+
+def _find_archived_reply(directory: Path, output_hash: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", output_hash):
+        raise ValueError("Review has no recorded reply hash")
+    for path in directory.glob("*-last-message-*.md"):
+        try:
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
+        except OSError:
+            continue
+        # Grok and Kimi write text with native newlines. Codex reads with universal newlines.
+        variants = [data]
+        if b"\r\n" in data:
+            variants.append(data.replace(b"\r\n", b"\n"))
+        if b"\r" in variants[-1]:
+            variants.append(variants[-1].replace(b"\r", b"\n"))
+        for raw in variants:
+            if hashlib.sha256(raw).hexdigest() == output_hash:
+                return raw.decode("utf-8")
+    raise ValueError("No readable archived reply matches the review's output hash")
+
+
+def recover_archived_proposals(path: Path) -> dict[str, Any]:
+    """Recover a reply rejected during JSON parsing and apply current proposal controls."""
+    if not (path.name.startswith("llm-proposal-review-") or path.name == "latest-llm-proposal-review.json"):
+        raise ValueError("Expected an archived llm-proposal-review JSON file")
+    receipt = _read_object(path)
+    if receipt.get("status") != "rejected" or receipt.get("mode") not in ("llm", "hybrid"):
+        raise ValueError("Expected a rejected LLM or hybrid proposal review")
+    if not str(receipt.get("reason") or "").startswith(INVALID_PROPOSAL_JSON):
+        raise ValueError("Review did not record a JSON parsing failure")
+    evidence = _read_object(path.with_name(path.name.replace("llm-proposal-review", "proposal-evidence-package", 1)))
+    digest_id = receipt.get("input_digest_id")
+    if not digest_id or evidence.get("digest_id") != digest_id or stable_hash(evidence) != receipt.get("input_hash"):
+        raise ValueError("Evidence package does not match the recorded digest and input hash")
+    reply = _find_archived_reply(path.parent / "proposal-synthesis", str(receipt.get("output_hash") or ""))
+    review = review_llm_proposal_response(reply, evidence, mode=receipt["mode"])
+    if review.status != "accepted":
+        raise ValueError(review.reason)
+    proposals = clamp_llm_candidates_to_proposals(
+        review.accepted_candidates, signals_from_digest_items(evidence, frozen=True), limit=review.accepted_count,
+    )
+    return {"ok": True, "digest_id": digest_id, "input_hash": review.input_hash,
+            "output_hash": review.output_hash, "proposals": proposals}
 
 
 def validate_proposal_replay_manifest(path: Path) -> ProposalReplayManifestReport:
@@ -385,36 +401,14 @@ def collect_proposal_replay_failures(
         if cited_truncated_refs:
             failures.append(f"{name}: accepted proposal {candidate_id} cited truncated refs {cited_truncated_refs}")
 
-    failures.extend(compare_expected_scalar(name, "status", review.status, expected))
-    failures.extend(compare_expected_scalar(name, "accepted_count", review.accepted_count, expected))
-    failures.extend(compare_expected_scalar(name, "rejected_count", review.rejected_count, expected))
-    failures.extend(
-        compare_expected_sequence(
-            name,
-            "selected_item_ids",
-            list(evidence_package["context_budget"]["selected_item_ids"]),
-            expected,
-        )
-    )
-    failures.extend(
-        compare_expected_sequence(
-            name,
-            "truncated_item_ids",
-            list(evidence_package["context_budget"]["truncated_item_ids"]),
-            expected,
-        )
-    )
+    for key in ("status", "accepted_count", "rejected_count"):
+        failures.extend(compare_expected_scalar(name, key, getattr(review, key), expected))
+    for key in ("selected_item_ids", "truncated_item_ids"):
+        failures.extend(compare_expected_sequence(name, key, list(evidence_package["context_budget"][key]), expected))
     failures.extend(compare_expected_accepted_refs(name, review.accepted_candidates, expected))
     failures.extend(compare_expected_rejected_errors(name, review.rejected_candidates, expected))
     failures.extend(compare_expected_proposal_controls(name, proposal_controls, expected))
-    failures.extend(
-        compare_expected_mapping_subset(
-            name,
-            "context_budget_preflight",
-            context_budget_preflight,
-            expected,
-        )
-    )
+    failures.extend(compare_expected_mapping_subset(name, "context_budget_preflight", context_budget_preflight, expected))
     return failures
 
 
@@ -624,8 +618,8 @@ def build_proposal_validation_preflights(
     }
 
 
-def signals_from_digest_items(digest: dict[str, Any]) -> list[GrowthSignal]:
-    """Build minimal GrowthSignal objects from frozen digest items for control classification."""
+def signals_from_digest_items(digest: dict[str, Any], *, frozen: bool = False) -> list[GrowthSignal]:
+    """Rebuild signal controls from digest items or their reviewed evidence-package representation."""
 
     items = digest.get("items") if isinstance(digest.get("items"), list) else []
     signals: list[GrowthSignal] = []
@@ -633,6 +627,9 @@ def signals_from_digest_items(digest: dict[str, Any]) -> list[GrowthSignal]:
         if not isinstance(item, dict):
             continue
         source_url = str(item.get("source_url") or "")
+        flags, confidence = item.get("risk_flags", []), item.get("confidence")
+        if frozen:
+            flags, confidence = item.get("rule_risk_flags", flags), item.get("rule_confidence", confidence)
         signals.append(
             GrowthSignal(
                 event_id=str(item.get("item_id") or f"item-{index + 1}"),
@@ -641,9 +638,9 @@ def signals_from_digest_items(digest: dict[str, Any]) -> list[GrowthSignal]:
                 title=str(item.get("summary") or ""),
                 url=source_url,
                 relevance_reason=str(item.get("relevance_reason") or ""),
-                risk_flags=[str(flag) for flag in item.get("risk_flags", []) if str(flag).strip()],
+                risk_flags=[str(flag) for flag in flags if str(flag).strip()],
                 recommended_action=str(item.get("recommended_action") or "replay frozen proposal case"),
-                confidence=float(item.get("confidence") or 0.0),
+                confidence=float(confidence or 0.0),
             )
         )
     return signals

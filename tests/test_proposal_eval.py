@@ -21,20 +21,20 @@ MANIFEST_PATH = FIXTURE_DIR / "manifest.json"
 CASE_PATHS = sorted(path for path in FIXTURE_DIR.glob("*.json") if path.name != "manifest.json")
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+def test_review_only_consumes_one_complete_proposal_document():
+    case = load_proposal_replay_case(FIXTURE_DIR / "benign_agent_harness.json")
+    package = build_proposal_evidence_package(case["digest"])
+    case["raw_response"]["run_interpretation"] = "Example syntax: ```json { ... } ```"
+    body = json.dumps(case["raw_response"])
+    frame = "```json\n" + body + "\n```"
+    for text in (body, frame, "Read the source." + frame):
+        review = review_llm_proposal_response(text, package, mode=case["mode"])
+        assert review.status == "accepted"
+        assert review.interpretation["run_interpretation"] == case["raw_response"]["run_interpretation"]
+    for text in (body + frame, frame + frame, "Working on it.", frame + " pending", "```json\n" + body):
+        review = review_llm_proposal_response(text, package, mode=case["mode"])
+        assert review.status == "rejected"
+        assert review.accepted_candidates == []
 
 
 def test_proposal_replay_manifest_detects_evidence_source_drift(tmp_path):
@@ -93,40 +93,6 @@ def test_proposal_replay_case_rejects_candidate_supplied_evidence_urls():
     }
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_omnigent_governance_policy_hint_bounds_local_validation_lanes():
     case = load_proposal_replay_case(FIXTURE_DIR / "omnigent_route_contract.json")
     evidence_package = build_proposal_evidence_package(
@@ -149,42 +115,14 @@ def test_omnigent_governance_policy_hint_bounds_local_validation_lanes():
     assert preflight["governance_policy_lanes"] == ["documentation", "config", "test", "code_patch"]
 
     valid_proposal = case["raw_response"]["proposals"][0]
-    allowed_review = review_llm_proposal_response(
-        json.dumps(
-            {
-                **case["raw_response"],
-                "proposals": [
-                    {
-                        **valid_proposal,
-                        "proposal_id": "omnigent-governance-documentation-lane",
-                        "kind": "documentation",
-                        "evidence_refs": ["omnigent-trend"],
-                    }
-                ],
-            }
-        ),
-        evidence_package,
-        mode=case["mode"],
-    )
-    assert allowed_review.status == "accepted"
 
-    escaped_review = review_llm_proposal_response(
-        json.dumps(
-            {
-                **case["raw_response"],
-                "proposals": [
-                    {
-                        **valid_proposal,
-                        "proposal_id": "omnigent-governance-follow-up-lane",
-                        "kind": "follow_up_issue",
-                        "evidence_refs": ["omnigent-trend"],
-                    }
-                ],
-            }
-        ),
-        evidence_package,
-        mode=case["mode"],
-    )
+    def review_kind(kind):
+        proposal = {**valid_proposal, "kind": kind, "evidence_refs": ["omnigent-trend"]}
+        reply = json.dumps({**case["raw_response"], "proposals": [proposal]})
+        return review_llm_proposal_response(reply, evidence_package, mode=case["mode"])
+
+    assert review_kind("documentation").status == "accepted"
+    escaped_review = review_kind("follow_up_issue")
     assert escaped_review.status == "rejected"
     assert "governance_policy proposals must use one of: documentation, config, test, code_patch" in (
         escaped_review.rejected_candidates[0]["errors"]

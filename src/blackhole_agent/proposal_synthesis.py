@@ -15,6 +15,7 @@ from blackhole_agent.growth_feedback import promotion_bias
 PROPOSAL_SYNTHESIS_SCHEMA_VERSION = 1
 PROPOSAL_MODES = {"heuristic", "llm", "hybrid"}
 DEFAULT_PROPOSAL_MODE = "hybrid"
+INVALID_PROPOSAL_JSON = "LLM proposal response was not valid JSON: "
 DEFAULT_MAX_ITEM_TEXT_CHARS = 1200
 REVIEW_ACTIVITY_EVENT_KINDS = {
     "PullRequestReviewCommentEvent",
@@ -136,21 +137,7 @@ class ProposalSynthesisReview:
     self_model_reading: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "mode": self.mode,
-            "status": self.status,
-            "reason": self.reason,
-            "input_digest_id": self.input_digest_id,
-            "input_hash": self.input_hash,
-            "output_hash": self.output_hash,
-            "accepted_count": self.accepted_count,
-            "rejected_count": self.rejected_count,
-            "accepted_candidates": self.accepted_candidates,
-            "rejected_candidates": self.rejected_candidates,
-            "interpretation": self.interpretation,
-            "self_model_reading": self.self_model_reading,
-        }
+        return vars(self).copy()
 
 
 def validate_proposal_mode(mode: str) -> str:
@@ -1146,46 +1133,25 @@ def review_llm_proposal_response(
 ) -> ProposalSynthesisReview:
     """Validate an LLM response and return accepted candidates plus replay metadata."""
 
-    normalized_mode = validate_proposal_mode(mode)
-    input_digest_id = str(evidence_package.get("digest_id") or "")
-    input_hash = stable_hash(evidence_package)
-    output_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+    identity = {
+        "mode": validate_proposal_mode(mode),
+        "input_digest_id": str(evidence_package.get("digest_id") or ""),
+        "input_hash": stable_hash(evidence_package),
+        "output_hash": hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
+    }
     route_hint_preflight = build_route_hint_policy_preflight(evidence_package)
     if not route_hint_preflight["ok"]:
-        return rejected_review(
-            mode=normalized_mode,
-            reason="route_hint_policy_preflight failed: " + "; ".join(route_hint_preflight["diagnostics"]),
-            input_digest_id=input_digest_id,
-            input_hash=input_hash,
-            output_hash=output_hash,
-        )
+        reason = "route_hint_policy_preflight failed: " + "; ".join(route_hint_preflight["diagnostics"])
+        return rejected_review(reason=reason, **identity)
     try:
         payload = extract_json_object(raw_text)
     except ValueError as error:
-        return rejected_review(
-            mode=normalized_mode,
-            reason=str(error),
-            input_digest_id=input_digest_id,
-            input_hash=input_hash,
-            output_hash=output_hash,
-        )
+        return rejected_review(reason=str(error), **identity)
 
     if int(payload.get("schema_version") or 0) != PROPOSAL_SYNTHESIS_SCHEMA_VERSION:
-        return rejected_review(
-            mode=normalized_mode,
-            reason="schema_version must be 1",
-            input_digest_id=input_digest_id,
-            input_hash=input_hash,
-            output_hash=output_hash,
-        )
-    if str(payload.get("input_digest_id") or "") != input_digest_id:
-        return rejected_review(
-            mode=normalized_mode,
-            reason="input_digest_id does not match evidence package",
-            input_digest_id=input_digest_id,
-            input_hash=input_hash,
-            output_hash=output_hash,
-        )
+        return rejected_review(reason="schema_version must be 1", **identity)
+    if str(payload.get("input_digest_id") or "") != identity["input_digest_id"]:
+        return rejected_review(reason="input_digest_id does not match evidence package", **identity)
 
     items_by_id = {str(item.get("item_id")): item for item in evidence_package.get("items", [])}
     context_budget = evidence_package.get("context_budget")
@@ -1197,21 +1163,9 @@ def review_llm_proposal_response(
     max_proposals = int(evidence_package.get("policy", {}).get("max_proposals") or 5)
     candidates = payload.get("proposals")
     if not isinstance(candidates, list):
-        return rejected_review(
-            mode=normalized_mode,
-            reason="proposals must be a list",
-            input_digest_id=input_digest_id,
-            input_hash=input_hash,
-            output_hash=output_hash,
-        )
+        return rejected_review(reason="proposals must be a list", **identity)
     if len(candidates) > max_proposals:
-        return rejected_review(
-            mode=normalized_mode,
-            reason=f"proposal count exceeds max_proposals={max_proposals}",
-            input_digest_id=input_digest_id,
-            input_hash=input_hash,
-            output_hash=output_hash,
-        )
+        return rejected_review(reason=f"proposal count exceeds max_proposals={max_proposals}", **identity)
 
     accepted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
@@ -1242,12 +1196,9 @@ def review_llm_proposal_response(
     reason = "accepted" if accepted else "no valid proposals"
     return ProposalSynthesisReview(
         schema_version=PROPOSAL_SYNTHESIS_SCHEMA_VERSION,
-        mode=normalized_mode,
+        **identity,
         status=status,
         reason=reason,
-        input_digest_id=input_digest_id,
-        input_hash=input_hash,
-        output_hash=output_hash,
         accepted_count=len(accepted),
         rejected_count=len(rejected),
         accepted_candidates=accepted,
@@ -1493,13 +1444,15 @@ def rejected_review(
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     stripped = raw_text.strip()
-    if stripped.startswith("```"):
-        stripped = re.sub(r"^```(?:json)?\s*", "", stripped)
-        stripped = re.sub(r"\s*```$", "", stripped)
+    # Grok can concatenate a progress sentence directly onto the opening fence.
+    # Decode the entire frame so a second answer or a truncated reply cannot win.
+    preface, opening, rest = stripped.partition("```")
+    if opening and rest.endswith("```") and "{" not in preface and "[" not in preface:
+        stripped = re.sub(r"^(?i:json)", "", rest[:-3]).strip()
     try:
         payload = json.loads(stripped)
     except json.JSONDecodeError as error:
-        raise ValueError(f"LLM proposal response was not valid JSON: {error}") from error
+        raise ValueError(f"{INVALID_PROPOSAL_JSON}{error}") from error
     if not isinstance(payload, dict):
         raise ValueError("LLM proposal response must be a JSON object")
     return payload

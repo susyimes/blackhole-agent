@@ -3896,6 +3896,7 @@ def main(
     state_path: Path | None = typer.Option(None, "--state", help="State file path. Defaults to <output-dir>/state.json."),
     memory_path: Path | None = typer.Option(None, "--memory", help="Memory file path. Defaults to <output-dir>/memory.json."),
     promotion_history: Path | None = typer.Option(None, "--promotion-history", exists=True, file_okay=False, help="Supervisor pass archive for ranking. Automatically discovered for the supervisor's growth directory."),
+    recover_proposal_review: Path | None = typer.Option(None, "--recover-proposal-review", help="Recover proposals offline from a review that failed JSON parsing."),
     token_env: str = typer.Option("GITHUB_TOKEN", "--token-env", help="Environment variable containing a GitHub token."),
     topics: str = typer.Option("", "--topics", help="Comma-separated relevance terms. Defaults to agent/workflow/test/security topics."),
     lookback_hours: int = typer.Option(24, "--lookback-hours", min=1, help="Hours to look back from each repository's last successful poll, or from now on its first poll."),
@@ -3924,6 +3925,16 @@ def main(
     extra_instruction: str = typer.Option("", "--extra-instruction", help="Additional instruction appended to the self-evolution task."),
 ) -> None:
     # fmt: on
+    if recover_proposal_review is not None:
+        from blackhole_agent.proposal_eval import recover_archived_proposals
+
+        try:
+            recovered = recover_archived_proposals(recover_proposal_review)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            typer.echo(json.dumps({"ok": False, "error": str(error), "proposals": []}))
+            raise typer.Exit(1) from None
+        typer.echo(json.dumps(recovered))
+        return
     repo_list = parse_comma_separated(repos)
     if evolution_mode not in {"digest", "plan", "codex"}:
         raise typer.BadParameter("--evolution-mode must be one of: digest, plan, codex")

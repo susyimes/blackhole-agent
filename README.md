@@ -193,6 +193,18 @@ and self-model context into candidate growth routes before deterministic review
 finalizes the proposals. Use `--proposal-mode heuristic` only when you want the
 older deterministic proposal path.
 
+To recover a saved reply that failed JSON parsing, pass its review receipt to the growth CLI.
+
+```bash
+uv run blackhole --recover-proposal-review .blackhole-agent/github-growth/latest-llm-proposal-review.json
+```
+
+The command reads the matching evidence package and finds the saved reply in
+`proposal-synthesis/` by its recorded hash. It applies the current proposal rules offline and
+prints proposals with their source URLs, implementation scopes, and validation
+gates. A missing match or a rejected reply produces an empty proposal list and
+exit code 1. Timestamped review files work the same way.
+
 Manual repository mode remains available for focused experiments:
 
 ```bash
