@@ -52,6 +52,7 @@ SCRATCH_INFIXES = (
     "/.forage-deps/",
     "/extracted/",
 )
+ABSORBED_PREFIX = "capabilities/absorbed/"
 
 # Last recorded instance paths. The repair must not name or delete them.
 INSTANCE_PATCH_MARKERS = (
@@ -91,7 +92,10 @@ def is_tree_walking_git_add(command: Sequence[str]) -> bool:
 
 
 def is_regenerable_scratch(path: str) -> bool:
-    lowered = str(path or "").strip().replace("\\", "/").lstrip("./").lower()
+    lowered = str(path or "").strip().replace("\\", "/").removeprefix("./").lower()
+    # The installed copy runs from the checkout, including .forage-deps and extracted resources.
+    if lowered.startswith(ABSORBED_PREFIX):
+        return False
     return lowered.startswith(SCRATCH_PREFIXES) or any(infix in f"/{lowered}" for infix in SCRATCH_INFIXES)
 
 
@@ -148,18 +152,20 @@ def stage_milestone_paths(
 ) -> dict[str, list[str]]:
     """Stage listed paths without ``git add -A``.
 
-    Unreadable or regenerable scratch is skipped. A behavior path that cannot
-    be staged still fails the milestone.
+    Installed tool resources are required even when their names look like documentation.
     """
 
     from blackhole_agent.unbound import is_behavior_path
+
+    def required(path: str) -> bool:
+        return path.lower().startswith(ABSORBED_PREFIX) or is_behavior_path(path)
 
     ensure_git_longpaths(workspace, command_runner=command_runner)
     skipped: list[str] = []
     pending: list[str] = []
     unique = dict.fromkeys(str(path).replace(os.sep, "/").removeprefix("./") for path in paths if path)
     for path in filter(None, unique):
-        if is_regenerable_scratch(path) or (not is_behavior_path(path) and _is_workspace_dir(workspace, path)):
+        if is_regenerable_scratch(path) or (not required(path) and _is_workspace_dir(workspace, path)):
             skipped.append(path)
         else:
             pending.append(path)
@@ -175,7 +181,7 @@ def stage_milestone_paths(
         try:
             run_git_pathspec(workspace, ["add"], [path], command_runner=command_runner, env=env)
         except RuntimeError as error:
-            if is_behavior_path(path) or not is_unreadable_tree_error(str(error)):
+            if required(path) or not is_unreadable_tree_error(str(error)):
                 raise
             skipped.append(path)
         else:
@@ -336,37 +342,23 @@ def poison_tree_walking_git_add(
 
 
 def _init_repo(path: Path) -> None:
-    subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True, text=True)
-    subprocess.run(["git", "config", "user.name", "Blackhole Test"], cwd=path, check=True)
-    subprocess.run(["git", "config", "user.email", "blackhole@example.invalid"], cwd=path, check=True)
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=path, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Blackhole Test")
+    git("config", "user.email", "blackhole@example.invalid")
     (path / "src").mkdir()
     (path / "src" / "seed.py").write_text("VALUE = 1\n", encoding="utf-8")
-    (path / ".gitignore").write_text(
-        "artifacts/capability-foraging/extracted/\nartifacts/tmp-*\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["git", "add", "."], cwd=path, check=True, capture_output=True, text=True)
-    subprocess.run(
-        ["git", "commit", "-m", "seed"],
-        cwd=path,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    (path / ".gitignore").write_text("artifacts/capability-foraging/extracted/\nartifacts/tmp-*\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "seed")
 
 
 def _write_later_occurrence_scratch(root: Path) -> Path:
-    """A different extract than the recorded airflow instance.
-
-    The recorded class is Git walking that tree, not the exact depth. A later
-    sdist name is enough to prove the repair is not ``delete the airflow
-    extract``. Path creation stays under Windows MAX_PATH so the proof itself
-    can run; ``poison_tree_walking_git_add`` reproduces the long-path failure.
-    """
-
-    deep = root.joinpath(*_LATER_OCCURRENCE_EXTRACT.split("/"))
-    deep.mkdir(parents=True, exist_ok=True)
-    leaf = deep / "leaf.txt"
+    """Seed a different sdist. The injected Git runner reproduces the historical long-path failure."""
+    leaf = root / _LATER_OCCURRENCE_EXTRACT / "leaf.txt"
+    leaf.parent.mkdir(parents=True, exist_ok=True)
     leaf.write_text("later occurrence scratch; not the airflow instance\n", encoding="utf-8")
     return leaf
 

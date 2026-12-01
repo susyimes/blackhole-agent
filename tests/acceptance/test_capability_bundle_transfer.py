@@ -1,24 +1,10 @@
-"""Acceptance probe: proved capabilities transfer between checkouts as sealed bundles.
-
-The controller replays probes via runpy from a temp copy with only the
-implementation ``src`` on sys.path (isolated ``python -I``), so this probe is
-fully self-contained: it builds a minimal source workspace (a ledger plus a
-vendored absorbed tool), exports the capability as a bundle, imports it into
-a bare target workspace that has no ledger and no vendored tools, invokes the
-imported capability through the real governed invocation machinery on a novel
-input, and confirms a tampered copy of the bundle is refused without writing
-anything into another bare target.
-
-Prints JSON with boolean passed and nonempty observed. Exits 0 for both met
-and unmet outcomes so the controller can replay the same probe on baseline
-and candidate source trees (baseline lacks the bundle module and reports
-passed=false instead of crashing).
-"""
+"""Invoke a transferred capability and check refusal of damaged and misbehaving bundles."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
-import sys
 import tempfile
 from pathlib import Path
 
@@ -45,33 +31,34 @@ _MANIFEST = {
     ],
 }
 
-_LEDGER_ENTRY = {
-    "id": "capability.absorbed-text-reverser",
-    "name": "Absorbed external capability: Text Reverser",
-    "kind": "python",
-    "description": "Absorbed fixture tool providing reversed_text.",
-    "last_proof_exit_code": 0,
-    "last_proved_at": "2026-09-13T00:00:00Z",
-}
+REVERSER = "capability.absorbed-text-reverser"
 
 
-def _write_source_workspace(root: Path) -> None:
+def write_source_workspace(root: Path, *, proof_exit_code: int = 0) -> None:
     tool_root = root / "capabilities" / "absorbed" / "text-reverser"
     tool_root.mkdir(parents=True)
     (tool_root / "absorption.json").write_text(json.dumps(_MANIFEST, indent=2), encoding="utf-8")
     (tool_root / "tool.py").write_text(_TOOL_PY, encoding="utf-8")
-    (root / "capabilities").mkdir(exist_ok=True)
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "capabilities": {"capability.absorbed-text-reverser": _LEDGER_ENTRY},
-                "schema_version": 1,
-                "updated_at": "2026-09-13T00:00:00Z",
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    entry = {
+        "id": REVERSER, "name": "Absorbed external capability: Text Reverser", "kind": "python",
+        "description": "Absorbed fixture tool providing reversed_text.", "last_proof_exit_code": proof_exit_code,
+        "last_proved_at": "2026-09-13T00:00:00Z",
+    }
+    ledger = {"capabilities": {REVERSER: entry}, "schema_version": 1, "updated_at": entry["last_proved_at"]}
+    (root / "capabilities/ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+
+
+def reseal_bundle(bundle: dict) -> dict:
+    payload = {key: value for key, value in bundle.items() if key != "bundle_digest"}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return {**payload, "bundle_digest": hashlib.sha256(canonical.encode("utf-8")).hexdigest()}
+
+
+def misbehaving_bundle(bundle: dict) -> dict:
+    # The seal covers the replacement, but the replacement fails the original reversal cases.
+    tool = b"import json,sys\nprint(json.dumps({'reversed_text': json.loads(sys.stdin.read())['raw_text']}))\n"
+    replacement = {"sha256": hashlib.sha256(tool).hexdigest(), "content_b64": base64.b64encode(tool).decode("ascii")}
+    return reseal_bundle({**bundle, "files": {**bundle["files"], "tool.py": replacement}})
 
 
 def main() -> dict[str, object]:
@@ -84,32 +71,20 @@ def main() -> dict[str, object]:
             import_capability_bundle,
         )
         from blackhole_agent.capability_service import invoke_capability
-    except ImportError as exc:
-        observed["error"] = f"module unavailable: {exc}"
-        return {"passed": False, "observed": observed}
-    try:
         with tempfile.TemporaryDirectory(prefix="capability-bundle-") as directory:
             base = Path(directory)
-            source = base / "source"
-            target = base / "target"
-            tampered_target = base / "tampered-target"
-            source.mkdir()
+            source, target = base / "source", base / "target"
+            bundle_path = base / "reverser.bundle.json"
             target.mkdir()
-            tampered_target.mkdir()
-            _write_source_workspace(source)
-
-            exported = export_capability_bundle(
-                source, "capability.absorbed-text-reverser", base / "reverser.bundle.json"
-            )
+            write_source_workspace(source)
+            exported = export_capability_bundle(source, REVERSER, bundle_path)
             checks["export_ok"] = exported.get("ok") is True
 
-            imported = import_capability_bundle(base / "reverser.bundle.json", target)
+            imported = import_capability_bundle(bundle_path, target)
             checks["import_ok"] = imported.get("ok") is True
             checks["import_reproved"] = imported.get("reproof") == {"cases_passed": 2, "cases_total": 2}
-            target_ledger = json.loads(
-                (target / "capabilities" / "ledger.json").read_text(encoding="utf-8")
-            )
-            target_entry = target_ledger["capabilities"].get("capability.absorbed-text-reverser")
+            target_ledger = json.loads((target / "capabilities/ledger.json").read_bytes())
+            target_entry = target_ledger["capabilities"].get(REVERSER)
             checks["registered_proved"] = (
                 isinstance(target_entry, dict)
                 and target_entry.get("last_proof_exit_code") == 0
@@ -117,55 +92,33 @@ def main() -> dict[str, object]:
                 and isinstance(target_entry.get("import_reproof"), dict)
             )
 
-            invoked = invoke_capability(target, "capability.absorbed-text-reverser", {"raw_text": "transferable"})
+            invoked = invoke_capability(target, REVERSER, {"raw_text": "transferable"})
             checks["novel_input_executes"] = invoked.get("output", {}).get("reversed_text") == "elbarefsnart"
 
-            tampered = json.loads((base / "reverser.bundle.json").read_text(encoding="utf-8"))
+            def try_import(name, document):
+                destination = base / name
+                destination.mkdir()
+                path = base / f"{name}.json"
+                path.write_text(json.dumps(document), encoding="utf-8")
+                try:
+                    import_capability_bundle(path, destination)
+                except BundleError as exc:
+                    return destination, exc.verdict
+                return destination, "imported"
+
+            tampered = json.loads(bundle_path.read_bytes())
             record = tampered["files"]["tool.py"]
             record["content_b64"] = ("A" if record["content_b64"][0] != "A" else "B") + record["content_b64"][1:]
-            (base / "tampered.bundle.json").write_text(json.dumps(tampered), encoding="utf-8")
-            try:
-                import_capability_bundle(base / "tampered.bundle.json", tampered_target)
-                checks["tamper_refused"] = False
-                observed["tamper_verdict"] = "imported"
-            except BundleError as exc:
-                checks["tamper_refused"] = exc.verdict in {"tampered", "malformed"}
-                observed["tamper_verdict"] = exc.verdict
+            tampered_target, observed["tamper_verdict"] = try_import("tampered", tampered)
+            checks["tamper_refused"] = observed["tamper_verdict"] in {"tampered", "malformed"}
             checks["tamper_left_nothing"] = not (tampered_target / "capabilities").exists()
 
-            # A legitimately sealed bundle whose tool contradicts its frozen
-            # cases must be refused by import-time re-proof, leaving the
-            # target exactly as it was.
-            import base64
-            import hashlib
-
-            misbehaving_target = base / "misbehaving-target"
-            misbehaving_target.mkdir()
-            original = json.loads((base / "reverser.bundle.json").read_text(encoding="utf-8"))
-            payload = {key: value for key, value in original.items() if key != "bundle_digest"}
-            bad_tool = (
-                b"import json,sys\n"
-                b"print(json.dumps({'reversed_text': json.loads(sys.stdin.read())['raw_text']}))\n"
-            )
-            payload["files"]["tool.py"] = {
-                "sha256": hashlib.sha256(bad_tool).hexdigest(),
-                "content_b64": base64.b64encode(bad_tool).decode("ascii"),
-            }
-            canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-            payload["bundle_digest"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            (base / "misbehaving.bundle.json").write_text(json.dumps(payload), encoding="utf-8")
-            try:
-                import_capability_bundle(base / "misbehaving.bundle.json", misbehaving_target)
-                checks["reproof_refused"] = False
-                observed["reproof_verdict"] = "imported"
-            except BundleError as exc:
-                checks["reproof_refused"] = exc.verdict == "reproof_failed"
-                observed["reproof_verdict"] = exc.verdict
-            absorbed_dir = misbehaving_target / "capabilities" / "absorbed"
-            checks["reproof_left_nothing"] = not (misbehaving_target / "capabilities" / "ledger.json").exists() and (
-                not absorbed_dir.exists()
-                or [p for p in absorbed_dir.iterdir()] == []
-            )
+            bad = misbehaving_bundle(json.loads(bundle_path.read_bytes()))
+            refused, observed["reproof_verdict"] = try_import("misbehaving", bad)
+            checks["reproof_refused"] = observed["reproof_verdict"] == "reproof_failed"
+            installed = refused / "capabilities/absorbed"
+            checks["reproof_left_nothing"] = (not (refused / "capabilities/ledger.json").exists()
+                                              and (not installed.exists() or not any(installed.iterdir())))
     except Exception as exc:
         observed["error"] = f"{type(exc).__name__}: {exc}"
         observed["checks"] = checks
@@ -177,12 +130,4 @@ def main() -> dict[str, object]:
 
 
 if __name__ == "__main__":
-    try:
-        outcome = main()
-    except Exception as error:  # an unmet outcome must exit 0, not crash
-        outcome = {
-            "passed": False,
-            "observed": {"family": "capability-bundle-transfer", "error": type(error).__name__, "detail": str(error)},
-        }
-    print(json.dumps(outcome, sort_keys=True))
-    sys.exit(0)
+    print(json.dumps(main(), sort_keys=True))

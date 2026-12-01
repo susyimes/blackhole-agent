@@ -1,5 +1,7 @@
 __pycache__/
 *.py[cod]
+# Installed Windows extension modules are runtime dependencies.
+!capabilities/absorbed/**/*.pyd
 *.egg-info/
 .pytest_cache/
 .ruff_cache/

@@ -89,13 +89,15 @@ def test_commit_milestone_survives_poisoned_git_add_all(tmp_path):
 def test_unreadable_path_fallback_keeps_literal_selection(tmp_path):
     _init_repo(tmp_path)
     selected, neighbor = "src/part[1].py", "src/part1.py"
-    (tmp_path / "docs").mkdir()
-    for path in (selected, neighbor, "docs/long.txt", "src/long.py"):
-        (tmp_path / path).write_bytes(b"keep")
+    resource = "capabilities/absorbed/tool/.forage-deps/data/README.md"
+    for name in (selected, neighbor, "docs/long.txt", "src/long.py", resource):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
 
     def unreadable(command, **kwargs):
         paths = (kwargs.get("input") or b"").split(b"\0")
-        if b"docs/long.txt" in paths or b"src/long.py" in paths:
+        if {b"docs/long.txt", b"src/long.py", resource.encode()}.intersection(paths):
             return subprocess.CompletedProcess(command, 128, b"", b"Filename too long")
         return subprocess.run(command, **kwargs)
 
@@ -103,5 +105,6 @@ def test_unreadable_path_fallback_keeps_literal_selection(tmp_path):
     assert result == {"staged": [selected], "skipped": ["docs/long.txt"]}
     staged = subprocess.check_output(["git", "diff", "--cached", "--name-only", "-z"], cwd=tmp_path)
     assert staged == selected.encode() + b"\0"
-    with pytest.raises(RuntimeError, match="Filename too long"):
-        stage_milestone_paths(tmp_path, ["src/long.py"], command_runner=unreadable)
+    for required in ("src/long.py", resource):
+        with pytest.raises(RuntimeError, match="Filename too long"):
+            stage_milestone_paths(tmp_path, [required], command_runner=unreadable)

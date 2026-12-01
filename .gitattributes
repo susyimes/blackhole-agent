@@ -1,7 +1,6 @@
-# Digest-sealed trees must check out byte-identical on every host.
-# CRLF conversion breaks vendored tree digests, repair evidence hashes,
-# and unified-diff context matching.
-capabilities/absorbed/** text eol=lf
+# Absorption seals the incoming bytes, including CRLF sources and binary data.
+capabilities/absorbed/** -text
+# Repair patches use LF context on every host.
 stewardship/** text eol=lf
 # Absorption fixtures are re-vendored into sealed trees: they must also
 # check out byte-identical, or re-absorption on CRLF hosts corrupts digests.
