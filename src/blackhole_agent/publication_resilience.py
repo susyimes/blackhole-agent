@@ -311,6 +311,11 @@ def deliver_reviewed_ref(
                 error = (pushed.stderr or pushed.stdout or "").strip() or f"git push exited {pushed.returncode}"
             retryable = (
                 is_http_transport_abort(error) or is_schannel_handshake_failure(error) or is_post_buffer_overflow(error)
+                # Match Git's status for this ref. Hook stderr alone can contain the same diagnostic.
+                or re.search(
+                    rf"(?m)^[ \t]*! \[remote rejected\][^\r\n]* -> {re.escape(branch)}"
+                    r" \(fatal error in commit_refs_rules[ \t]*(?:\r?\n[ \t]*)?\)[ \t]*\r?$", error,
+                ) is not None
             )
         observed, read_error = remote_branch_head(
             repo, remote, branch, push_url=receiver.read_url, command_runner=command_runner,
@@ -456,29 +461,21 @@ def builtin_publication_resilience_proof() -> dict[str, Any]:
     )
     from blackhole_agent.unbound import publish_lineage, remote_head_is_fast_forward
 
-    checks: dict[str, bool] = {}
-    checks["denylists_self"] = PUBLICATION_RESILIENCE_ID in LOCAL_DENYLIST
-    checks["leftover_marker"] = leftover_marker_ids(PUBLICATION_RESILIENCE_GOAL) == (
-        PUBLICATION_RESILIENCE_ID,
-    )
-    checks["detects_classified_mismatch"] = is_remote_head_mismatch(
-        f"{REMOTE_HEAD_MISMATCH_PREFIX}: abc is not a fast-forward ancestor of def"
-    )
-    checks["detects_git_non_fast_forward"] = is_terminal_publication_error(
-        "! [rejected] sha -> main (non-fast-forward)"
-    )
-    checks["ignores_transient_transport"] = not is_terminal_publication_error(
-        "simulated remote failure"
-    )
-
     pending = {"pending_publish_ref": "abc", "pending_publish_mission_id": "m1"}
     mismatch = f"{REMOTE_HEAD_MISMATCH_PREFIX}: abc is not a fast-forward ancestor of def"
-    checks["terminal_mismatch_drops_pending"] = apply_publication_failure(pending.copy(), mismatch) == {
-        "pending_publish_ref": "", "pending_publish_mission_id": "", "last_publish_error": mismatch,
-    }
     transient = "simulated remote failure"
-    checks["transient_error_keeps_pending"] = apply_publication_failure(pending.copy(), transient) == {
-        **pending, "last_publish_error": transient,
+    checks = {
+        "denylists_self": PUBLICATION_RESILIENCE_ID in LOCAL_DENYLIST,
+        "leftover_marker": leftover_marker_ids(PUBLICATION_RESILIENCE_GOAL) == (PUBLICATION_RESILIENCE_ID,),
+        "detects_classified_mismatch": is_remote_head_mismatch(mismatch),
+        "detects_git_non_fast_forward": is_terminal_publication_error("! [rejected] sha -> main (non-fast-forward)"),
+        "ignores_transient_transport": not is_terminal_publication_error(transient),
+        "terminal_mismatch_drops_pending": apply_publication_failure(pending.copy(), mismatch) == {
+            "pending_publish_ref": "", "pending_publish_mission_id": "", "last_publish_error": mismatch,
+        },
+        "transient_error_keeps_pending": apply_publication_failure(pending.copy(), transient) == {
+            **pending, "last_publish_error": transient,
+        },
     }
 
     with tempfile.TemporaryDirectory(prefix="publication-peers-") as tmp:
