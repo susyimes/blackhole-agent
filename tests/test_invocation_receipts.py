@@ -1,6 +1,8 @@
 """Failure-window checks for durable invocation admission."""
 
-from contextlib import contextmanager
+import json
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -84,35 +86,75 @@ def test_unexpected_failure_after_effect_remains_unknown(tmp_path):
     assert effects == ["written"]
 
 
-def test_completion_storage_failure_does_not_acknowledge_or_repeat(tmp_path, monkeypatch):
+@pytest.mark.parametrize("damage", ["unwritable", "truncated", "wrong_attempt", "wrong_digest"])
+def test_lost_or_unrelated_result_cannot_complete_a_reservation(tmp_path, monkeypatch, damage):
     receipts = InvocationReceipts(tmp_path)
-    database = receipts._database
-    transactions = 0
     effects = []
 
-    @contextmanager
-    def fail_completion():
-        nonlocal transactions
-        transactions += 1
-        if transactions == 2:
-            raise ReceiptError(503, "receipt_store_unavailable", "injected full disk")
-        with database() as connection:
-            yield connection
+    def full_disk(*args):
+        raise OSError("injected full disk")
 
     def operation():
         effects.append("written")
+        with closing(sqlite3.connect(receipts.path)) as db:
+            db.execute("CREATE TRIGGER unavailable BEFORE UPDATE ON receipts BEGIN SELECT RAISE(ABORT, 'full'); END")
         return 200, {"saved": True}
 
-    monkeypatch.setattr(receipts, "_database", fail_completion)
+    if damage == "unwritable":
+        monkeypatch.setattr("blackhole_agent.invocation_receipts.atomic_write_text", full_disk)
     with pytest.raises(ReceiptError) as caught:
         receipts.execute("work", "cap", {}, operation)
     assert caught.value.status == 503
+    with closing(sqlite3.connect(receipts.path)) as db:
+        db.execute("DROP TRIGGER unavailable")
+    if damage != "unwritable":
+        journal, = receipts.path.parent.glob("invocation-result-*.json")
+        record = json.loads(journal.read_bytes())
+        record[0 if damage == "wrong_attempt" else 1] = "unrelated"
+        journal.write_text("[" if damage == "truncated" else json.dumps(record), encoding="utf-8")
     restarted = InvocationReceipts(tmp_path)
     assert restarted.lookup("work")["state"] == "outcome_unknown"
     with pytest.raises(ReceiptError) as replay:
         restarted.execute("work", "cap", {}, operation)
     assert replay.value.status == 409
     assert effects == ["written"]
+
+
+@pytest.mark.parametrize("lookup_first", [True, False])
+def test_failed_admission_cleanup_releases_only_the_refused_attempt(tmp_path, lookup_first):
+    receipts = InvocationReceipts(tmp_path)
+
+    def at_capacity():
+        with closing(sqlite3.connect(receipts.path)) as db:
+            db.execute("CREATE TRIGGER unavailable BEFORE DELETE ON receipts BEGIN SELECT RAISE(ABORT, 'full'); END")
+        return 429, {"retry_after": 1}
+
+    with pytest.raises(ReceiptError, match="storage unavailable"):
+        receipts.execute("job", "cap", {}, at_capacity)
+    with closing(sqlite3.connect(receipts.path)) as db:
+        db.execute("DROP TRIGGER unavailable")
+    if lookup_first:
+        with pytest.raises(ReceiptError) as missing:
+            receipts.lookup("job")
+        assert missing.value.status == 404
+    assert receipts.execute("job", "different", {}, lambda: (200, {"new": True})) == (200, {"new": True}, False)
+    assert receipts.lookup("job")["response"] == {"new": True}
+    assert not list(receipts.path.parent.glob("invocation-result-*.json"))
+
+
+def test_existing_receipt_database_keeps_completed_and_unknown_results(tmp_path):
+    receipts = InvocationReceipts(tmp_path)
+    receipts.path.parent.mkdir()
+    with closing(sqlite3.connect(receipts.path)) as db:
+        db.execute("CREATE TABLE receipts (key TEXT PRIMARY KEY, request_digest TEXT, status_code INTEGER, response TEXT)")
+        db.executemany("INSERT INTO receipts VALUES (?, ?, ?, ?)",
+                       [("finished", "past", 502, '{"error":"after append"}'), ("interrupted", "past", None, None)])
+        db.commit()
+    assert receipts.execute_digest("finished", "past", pytest.fail) == (502, {"error": "after append"}, True)
+    assert receipts.lookup("interrupted")["state"] == "outcome_unknown"
+    with pytest.raises(ReceiptError) as unknown:
+        receipts.execute_digest("interrupted", "past", pytest.fail)
+    assert unknown.value.payload["code"] == "outcome_unknown"
 
 
 def test_solve_and_mcp_digests_are_isolated_from_invoke(tmp_path):

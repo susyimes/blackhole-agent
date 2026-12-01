@@ -68,19 +68,7 @@ _ENV_ECHO_TOOL = (
 
 
 def _write_env_echo_tool(root: Path) -> None:
-    _write_tool(
-        root,
-        "env-echo",
-        _ENV_ECHO_TOOL,
-        requires=["raw_text"],
-        provides=["reversed_text", "seen_probe_keys", "has_path"],
-    )
-    ledger_path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    ledger["capabilities"]["capability.absorbed-env-echo"] = _ledger_entry(
-        "capability.absorbed-env-echo"
-    )
-    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    _write_tool(root, "env-echo", _ENV_ECHO_TOOL, provides=["reversed_text", "seen_probe_keys", "has_path"])
 
 
 def _write_tool(
@@ -90,7 +78,9 @@ def _write_tool(
     *,
     requires: list[str] | None = None,
     provides: list[str] | None = None,
-) -> None:
+    cases: list[dict] | None = None,
+    executable: str = "python",
+) -> str:
     requires = requires or ["raw_text"]
     provides = provides or ["reversed_text"]
     tool_dir = root / "capabilities" / "absorbed" / slug
@@ -100,10 +90,10 @@ def _write_tool(
         "schema_version": 1,
         "slug": slug,
         "name": f"fixture {slug}",
-        "command": ["python", "tool.py"],
+        "command": [executable, "tool.py"],
         "requires": requires,
         "provides": provides,
-        "cases": [
+        "cases": cases if cases is not None else [
             {
                 "input": {key: value for key in requires},
                 "expect": {key: "x" for key in provides},
@@ -112,22 +102,13 @@ def _write_tool(
         ],
     }
     (tool_dir / "absorption.json").write_text(json.dumps(manifest), encoding="utf-8")
+    capability_id = f"capability.absorbed-{slug}"
+    _register_entry(root, capability_id)
+    return capability_id
 
 
 def _write_chain_tool(root: Path) -> None:
-    _write_tool(
-        root,
-        "loud-shouter",
-        _CHAIN_TOOL,
-        requires=["reversed_text"],
-        provides=["loud_text"],
-    )
-    ledger_path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    ledger["capabilities"]["capability.absorbed-loud-shouter"] = _ledger_entry(
-        "capability.absorbed-loud-shouter"
-    )
-    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    _write_tool(root, "loud-shouter", _CHAIN_TOOL, requires=["reversed_text"], provides=["loud_text"])
 
 
 def _ledger_entry(capability_id: str, *, proved: bool = True) -> dict:
@@ -149,26 +130,27 @@ def _ledger_entry(capability_id: str, *, proved: bool = True) -> dict:
     }
 
 
+def _register_entry(root: Path, capability_id: str, **fields) -> None:
+    path = root / "capabilities/ledger.json"
+    ledger = json.loads(path.read_bytes())
+    ledger["capabilities"][capability_id] = {**_ledger_entry(capability_id), **fields}
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+
+
 def _fixture_root(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
-    root.mkdir()
-    _write_tool(root, "text-reverser")
-    _write_tool(root, "snake-case", requires=["raw_text"], provides=["snake_text"])
-    _write_tool(
-        root, "broken-tool", _FAILING_TOOL, requires=["raw_text"], provides=["broken_text"]
-    )
     capabilities = {
-        "capability.absorbed-text-reverser": _ledger_entry("capability.absorbed-text-reverser"),
-        "capability.absorbed-snake-case": _ledger_entry("capability.absorbed-snake-case"),
-        "capability.absorbed-broken-tool": _ledger_entry("capability.absorbed-broken-tool"),
         "capability.absorbed-unproved": _ledger_entry("capability.absorbed-unproved", proved=False),
         "repo.import-health": _ledger_entry("repo.import-health"),
     }
-    (root / "capabilities").mkdir(exist_ok=True)
+    (root / "capabilities").mkdir(parents=True)
     (root / "capabilities" / "ledger.json").write_text(
         json.dumps({"schema_version": 1, "updated_at": "", "capabilities": capabilities}),
         encoding="utf-8",
     )
+    _write_tool(root, "text-reverser")
+    _write_tool(root, "snake-case", provides=["snake_text"])
+    _write_tool(root, "broken-tool", _FAILING_TOOL, provides=["broken_text"])
     return root
 
 
@@ -652,12 +634,7 @@ def _write_program_capability(root: Path) -> None:
     (root / "fixture_unit_cap.py").write_text(
         "def run():\n    return {'ok': True, 'echo': 'fixture'}\n", encoding="utf-8"
     )
-    ledger_path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    entry = _ledger_entry("capability.fixture-program")
-    entry["entry"] = "fixture_unit_cap:run"
-    ledger["capabilities"]["capability.fixture-program"] = entry
-    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    _register_entry(root, "capability.fixture-program", entry="fixture_unit_cap:run")
 
 
 def test_contract_endpoint_machine_checks_done_when(server) -> None:
@@ -718,13 +695,14 @@ def test_evaluate_contract_request_direct(tmp_path: Path) -> None:
     assert excinfo.value.status == 422
 
 
+def _solve(base: str, state: dict, goal: str, *, headers=None, **options):
+    body = {"initial_state": state, "goal": [goal], **options}
+    return _request("POST", f"{base}/solve", body, headers=headers)
+
+
 def test_solve_derives_and_executes_single_step(server) -> None:
     _, base = server
-    status, result = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "blackhole"}, "goal": ["reversed_text"]},
-    )
+    status, result = _solve(base, {"raw_text": "blackhole"}, "reversed_text")
     assert status == 200
     assert result["ok"] is True and result["solved"] is True
     assert result["plan"] == ["capability.absorbed-text-reverser"]
@@ -737,11 +715,7 @@ def test_solve_derives_and_executes_single_step(server) -> None:
 def test_solve_derives_multi_step_chain_with_threaded_state(server) -> None:
     root, base = server
     _write_chain_tool(root)
-    status, result = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "blackhole"}, "goal": ["loud_text"]},
-    )
+    status, result = _solve(base, {"raw_text": "blackhole"}, "loud_text")
     assert status == 200
     assert result["solved"] is True
     assert result["plan"] == [
@@ -755,11 +729,7 @@ def test_solve_derives_multi_step_chain_with_threaded_state(server) -> None:
 
 def test_solve_reports_unsolvable_goal_honestly(server) -> None:
     _, base = server
-    status, result = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "blackhole"}, "goal": ["no_such_key"]},
-    )
+    status, result = _solve(base, {"raw_text": "blackhole"}, "no_such_key")
     assert status == 200
     assert result["ok"] is True and result["solved"] is False
     assert result["plan"] is None
@@ -768,11 +738,7 @@ def test_solve_reports_unsolvable_goal_honestly(server) -> None:
 
 def test_solve_satisfied_goal_needs_no_subprocess(server) -> None:
     _, base = server
-    status, result = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"reversed_text": "elohkcalb"}, "goal": ["reversed_text"]},
-    )
+    status, result = _solve(base, {"reversed_text": "elohkcalb"}, "reversed_text")
     assert status == 200
     assert result["solved"] is True
     assert result["plan"] == [] and result["steps"] == []
@@ -797,11 +763,7 @@ def test_solve_refuses_malformed_requests(server) -> None:
 
 def test_solve_ignores_unproved_capabilities(server) -> None:
     _, base = server
-    status, result = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "blackhole"}, "goal": ["reversed_text"]},
-    )
+    status, result = _solve(base, {"raw_text": "blackhole"}, "reversed_text")
     assert status == 200
     assert "capability.absorbed-unproved" not in result["plan"]
 
@@ -814,32 +776,10 @@ _HEAL_TOOL = (
 
 
 def _write_healable_tool(root: Path) -> str:
-    tool_dir = root / "capabilities" / "absorbed" / "heal-reverser"
-    tool_dir.mkdir(parents=True)
-    (tool_dir / "tool.py").write_text(_HEAL_TOOL, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "heal-reverser",
-                "name": "fixture heal-reverser",
-                "command": ["python", "tool.py"],
-                "requires": ["raw_text"],
-                "provides": ["healed_text"],
-                "cases": [
-                    {"input": {"raw_text": "ab"}, "expect": {"healed_text": "ba"}},
-                    {"input": {"raw_text": "cd"}, "expect": {"healed_text": "dc"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
+    return _write_tool(
+        root, "heal-reverser", _HEAL_TOOL, provides=["healed_text"],
+        cases=[{"input": {"raw_text": word}, "expect": {"healed_text": word[::-1]}} for word in ("ab", "cd")],
     )
-    capability_id = "capability.absorbed-heal-reverser"
-    ledger_path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    ledger["capabilities"][capability_id] = _ledger_entry(capability_id)
-    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
-    return capability_id
 
 
 def _quarantine(root: Path, capability_id: str) -> None:
@@ -854,11 +794,7 @@ def test_solve_self_heals_quarantined_blocker(server) -> None:
     root, base = server
     capability_id = _write_healable_tool(root)
     _quarantine(root, capability_id)
-    status, result = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "unbound"}, "goal": ["healed_text"]},
-    )
+    status, result = _solve(base, {"raw_text": "unbound"}, "healed_text")
     assert status == 200
     assert result["solved"] is True
     assert result["plan"] == [capability_id]
@@ -881,11 +817,7 @@ def test_solve_unhealable_blocker_keeps_quarantine(server) -> None:
     root, base = server
     capability_id = "capability.absorbed-broken-tool"
     _quarantine(root, capability_id)
-    status, result = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "unbound"}, "goal": ["broken_text"]},
-    )
+    status, result = _solve(base, {"raw_text": "unbound"}, "broken_text")
     assert status == 200
     assert result["solved"] is False
     assert capability_id in result["reason"]
@@ -898,11 +830,7 @@ def test_solve_unhealable_blocker_keeps_quarantine(server) -> None:
 
 def test_solve_healthy_goal_reports_no_healing(server) -> None:
     _, base = server
-    status, result = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "blackhole"}, "goal": ["reversed_text"]},
-    )
+    status, result = _solve(base, {"raw_text": "blackhole"}, "reversed_text")
     assert status == 200
     assert result["solved"] is True
     assert result["healing"] == []
@@ -928,55 +856,15 @@ _LATE_TOOL = (
 
 
 def _write_midexec_chain(root: Path) -> None:
-    taint_dir = root / "capabilities" / "absorbed" / "tainter"
-    taint_dir.mkdir(parents=True)
-    (taint_dir / "tool.py").write_text(_HOLD_TOOL, encoding="utf-8")
-    (taint_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "tainter",
-                "name": "fixture tainter",
-                "command": ["python", "tool.py"],
-                "requires": ["raw_text", "hold_seconds"],
-                "provides": ["tainted_text"],
-                "cases": [
-                    {
-                        "input": {"raw_text": v, "hold_seconds": "0"},
-                        "expect": {"tainted_text": v},
-                    }
-                    for v in ("ab", "cd")
-                ],
-            }
-        ),
-        encoding="utf-8",
+    _write_tool(
+        root, "tainter", _HOLD_TOOL, requires=["raw_text", "hold_seconds"], provides=["tainted_text"],
+        cases=[{"input": {"raw_text": word, "hold_seconds": "0"}, "expect": {"tainted_text": word}}
+               for word in ("ab", "cd")],
     )
-    late_dir = root / "capabilities" / "absorbed" / "late-reverser"
-    late_dir.mkdir(parents=True)
-    (late_dir / "tool.py").write_text(_LATE_TOOL, encoding="utf-8")
-    (late_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "late-reverser",
-                "name": "fixture late-reverser",
-                "command": ["python", "tool.py"],
-                "requires": ["tainted_text"],
-                "provides": ["final_text"],
-                "cases": [
-                    {"input": {"tainted_text": "ab"}, "expect": {"final_text": "ba"}},
-                    {"input": {"tainted_text": "cd"}, "expect": {"final_text": "dc"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
+    _write_tool(
+        root, "late-reverser", _LATE_TOOL, requires=["tainted_text"], provides=["final_text"],
+        cases=[{"input": {"tainted_text": word}, "expect": {"final_text": word[::-1]}} for word in ("ab", "cd")],
     )
-    ledger_path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    for slug in ("tainter", "late-reverser"):
-        capability_id = f"capability.absorbed-{slug}"
-        ledger["capabilities"][capability_id] = _ledger_entry(capability_id)
-    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
 
 
 def test_solve_heals_mid_execution_quarantine(server) -> None:
@@ -985,17 +873,10 @@ def test_solve_heals_mid_execution_quarantine(server) -> None:
     artifacts = root / ".blackhole-agent" / "invocation-artifacts"
     box: dict[str, object] = {}
 
-    def _solve() -> None:
-        box["status"], box["result"] = _request(
-            "POST",
-            f"{base}/solve",
-            {
-                "initial_state": {"raw_text": "ab", "hold_seconds": "2"},
-                "goal": ["final_text"],
-            },
-        )
+    def run_solve() -> None:
+        box["status"], box["result"] = _solve(base, {"raw_text": "ab", "hold_seconds": "2"}, "final_text")
 
-    worker = threading.Thread(target=_solve)
+    worker = threading.Thread(target=run_solve)
     worker.start()
     deadline = time.monotonic() + 10
     ready = None
@@ -1055,19 +936,10 @@ def test_solve_dry_run_returns_plan_without_executing(tmp_path: Path) -> None:
         ),
         requires=["events", "label"],
         provides=["saved"],
+        executable=sys.executable,
     )
     tool_dir = root / "capabilities" / "absorbed" / "append-event"
-    manifest_path = tool_dir / "absorption.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["command"] = [sys.executable, "tool.py"]
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     canary = tool_dir / "effects.txt"
-    ledger_path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    ledger["capabilities"]["capability.absorbed-append-event"] = _ledger_entry(
-        "capability.absorbed-append-event"
-    )
-    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
     preview = solve_goal_request(
         root,
         {"events": str(canary), "label": "preview-should-not-write"},
@@ -1119,38 +991,21 @@ def test_solve_http_preview_and_prefer_header(server) -> None:
     status, health = _request("GET", f"{base}/health")
     assert status == 200
     assert health["solve_plan_preview"] is True
-    status, preview = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "blackhole"}, "goal": ["reversed_text"], "dry_run": True},
-    )
+    status, preview = _solve(base, {"raw_text": "blackhole"}, "reversed_text", dry_run=True)
     assert status == 200
     assert preview["dry_run"] is True
     assert preview["solved"] is True
     assert preview["plan"] == ["capability.absorbed-text-reverser"]
     assert preview["steps"] == []
-    status, via_prefer = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "blackhole"}, "goal": ["reversed_text"]},
-        headers={"Prefer": "solve=preview"},
-    )
+    status, via_prefer = _solve(base, {"raw_text": "blackhole"}, "reversed_text", headers={"Prefer": "solve=preview"})
     assert status == 200
     assert via_prefer["dry_run"] is True
     assert via_prefer["plan"] == ["capability.absorbed-text-reverser"]
-    status, live = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "blackhole"}, "goal": ["reversed_text"]},
-    )
+    status, live = _solve(base, {"raw_text": "blackhole"}, "reversed_text")
     assert status == 200
     assert live.get("dry_run") is not True
     assert live["outcome"]["reversed_text"] == "elohkcalb"
-    status, bad = _request(
-        "POST",
-        f"{base}/solve",
-        {"initial_state": {"raw_text": "blackhole"}, "goal": ["reversed_text"], "dry_run": "yes"},
-    )
+    status, bad = _solve(base, {"raw_text": "blackhole"}, "reversed_text", dry_run="yes")
     assert status == 422
     from blackhole_agent.capability_console import console_html
 
@@ -1194,86 +1049,48 @@ def test_tool_execution_env_scrubs_ambient_secrets(monkeypatch) -> None:
     assert "BH_PROBE_SECRET" not in with_extra
 
 
+def _mcp_request(url, request_id, method, params, headers=None):
+    message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+    return _request_full("POST", url, message, headers=headers)
+
+
+def _initialize_mcp(url):
+    params = {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "pytest", "version": "1"}}
+    status, handshake, headers = _mcp_request(url, 1, "initialize", params)
+    assert status == 200
+    assert handshake["result"]["serverInfo"]["name"] == "blackhole-capability-mcp"
+    assert headers["mcp-session-id"]
+    return headers["mcp-session-id"]
+
+
 def test_mcp_streamable_http_executes_absorbed_tool_and_keeps_rest(server) -> None:
     _, base = server
     mcp = f"{base}/mcp"
-    status, handshake, headers = _request_full(
-        "POST",
-        mcp,
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "pytest", "version": "1"},
-            },
-        },
-    )
-    session = headers.get("mcp-session-id") or ""
-    assert status == 200
-    assert session
-    assert handshake["result"]["serverInfo"]["name"] == "blackhole-capability-mcp"
+    session = _initialize_mcp(mcp)
     hdr = {"Mcp-Session-Id": session}
 
-    status, listed = _request(
-        "POST", mcp, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, headers=hdr
-    )
+    status, listed, _ = _mcp_request(mcp, 2, "tools/list", {}, hdr)
     names = [item["name"] for item in listed["result"]["tools"]]
     assert "text-reverser" in names
     assert "solve_goal" in names
 
     probe_text = "mcp-http-92080663"
-    status, called = _request(
-        "POST",
-        mcp,
-        {
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {"name": "text-reverser", "arguments": {"raw_text": probe_text}},
-        },
-        headers=hdr,
-    )
+    reverse = {"name": "text-reverser", "arguments": {"raw_text": probe_text}}
+    status, called, _ = _mcp_request(mcp, 3, "tools/call", reverse, hdr)
     assert status == 200
     assert called["result"]["isError"] is False
     assert called["result"]["structuredContent"] == {"reversed_text": probe_text[::-1]}
 
-    status, unknown = _request(
-        "POST",
-        mcp,
-        {
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {"name": "not-a-real-tool", "arguments": {}},
-        },
-        headers=hdr,
-    )
+    status, unknown, _ = _mcp_request(mcp, 4, "tools/call", {"name": "not-a-real-tool", "arguments": {}}, hdr)
     assert status == 200
     assert unknown["error"]["code"] == -32602
 
-    status, missing = _request(
-        "POST", mcp, {"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}}
-    )
+    status, missing, _ = _mcp_request(mcp, 5, "tools/list", {})
     assert status == 404
     assert missing["error"] == "mcp_session_unknown"
 
-    status, solved = _request(
-        "POST",
-        mcp,
-        {
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "solve_goal",
-                "arguments": {"initial_state": {"raw_text": probe_text}, "goal": ["reversed_text"]},
-            },
-        },
-        headers=hdr,
-    )
+    goal = {"initial_state": {"raw_text": probe_text}, "goal": ["reversed_text"]}
+    status, solved, _ = _mcp_request(mcp, 6, "tools/call", {"name": "solve_goal", "arguments": goal}, hdr)
     assert status == 200
     assert solved["result"]["structuredContent"]["solved"] is True
     assert solved["result"]["structuredContent"]["outcome"]["reversed_text"] == probe_text[::-1]
@@ -1287,9 +1104,7 @@ def test_mcp_streamable_http_executes_absorbed_tool_and_keeps_rest(server) -> No
 
     status, closed = _request("DELETE", mcp, headers=hdr)
     assert status == 200 and closed["closed"] is True
-    status, after = _request(
-        "POST", mcp, {"jsonrpc": "2.0", "id": 7, "method": "ping", "params": {}}, headers=hdr
-    )
+    status, _, _ = _mcp_request(mcp, 7, "ping", {}, hdr)
     assert status == 404
 
     status, invoked = _request(
@@ -1392,19 +1207,7 @@ def test_mcp_http_get_sse_progress_and_cross_post_cancel(tmp_path: Path) -> None
         "    time.sleep(0.05)\n"
         "print(json.dumps({'beats': n}))\n"
     )
-    _write_tool(
-        root,
-        "heartbeat-hold",
-        slow,
-        requires=["heartbeat_path"],
-        provides=["beats"],
-    )
-    ledger_path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    ledger["capabilities"]["capability.absorbed-heartbeat-hold"] = _ledger_entry(
-        "capability.absorbed-heartbeat-hold"
-    )
-    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    _write_tool(root, "heartbeat-hold", slow, requires=["heartbeat_path"], provides=["beats"])
     heartbeat = root / "capabilities" / "absorbed" / "heartbeat-hold" / "heartbeat.txt"
     artifacts = root / ".blackhole-agent" / "invocation-artifacts"
 
@@ -1426,22 +1229,7 @@ def test_mcp_http_get_sse_progress_and_cross_post_cancel(tmp_path: Path) -> None
         host = "127.0.0.1"
         port = httpd.server_address[1]
         mcp = f"http://{host}:{port}/mcp"
-        status, handshake, headers = _request_full(
-            "POST",
-            mcp,
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "pytest", "version": "1"},
-                },
-            },
-        )
-        session = headers.get("mcp-session-id") or ""
-        assert status == 200 and session
+        session = _initialize_mcp(mcp)
         hdr = {"Mcp-Session-Id": session}
 
         sse_sock = socket.create_connection((host, port), timeout=10)
@@ -1495,21 +1283,9 @@ def test_mcp_http_get_sse_progress_and_cross_post_cancel(tmp_path: Path) -> None
         call_box: dict[str, object] = {}
 
         def _call() -> None:
-            call_box["status"], call_box["body"] = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 42,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "heartbeat-hold",
-                        "arguments": {"heartbeat_path": str(heartbeat)},
-                        "_meta": {"progressToken": "probe-progress"},
-                    },
-                },
-                headers=hdr,
-            )
+            params = {"name": "heartbeat-hold", "arguments": {"heartbeat_path": str(heartbeat)},
+                      "_meta": {"progressToken": "probe-progress"}}
+            call_box["status"], call_box["body"], _ = _mcp_request(mcp, 42, "tools/call", params, hdr)
 
         caller = threading.Thread(target=_call, daemon=True)
         caller.start()

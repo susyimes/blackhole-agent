@@ -9,8 +9,9 @@ import sqlite3
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from uuid import uuid4
 
-from blackhole_agent.file_guard import file_guard, try_file_guard
+from blackhole_agent.file_guard import atomic_write_text, file_guard, try_file_guard
 from blackhole_agent.process_capture import ProcessCancelled
 
 KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
@@ -84,8 +85,10 @@ class InvocationReceipts:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS receipts ("
                 "key TEXT PRIMARY KEY, request_digest TEXT NOT NULL, "
-                "status_code INTEGER, response TEXT)"
+                "status_code INTEGER, response TEXT, attempt_id TEXT)"
             )
+            if "attempt_id" not in {column[1] for column in connection.execute("PRAGMA table_info(receipts)")}:
+                connection.execute("ALTER TABLE receipts ADD COLUMN attempt_id TEXT")
             yield connection
             connection.commit()
         except (sqlite3.Error, OSError) as exc:
@@ -120,22 +123,69 @@ class InvocationReceipts:
         self._discard_owner(owner)
         return "outcome_unknown"
 
+    def _journal(self, attempt: str) -> Path:
+        return self.path.with_name(f"invocation-result-{attempt}.json")
+
+    @staticmethod
+    def _settle(db: sqlite3.Connection, key: str, attempt: str, status: int, response: str | None) -> None:
+        reservation = " WHERE key = ? AND attempt_id = ? AND response IS NULL"
+        if status == 429:
+            # Admission refused before dispatch. The key can be reserved again.
+            written = db.execute("DELETE FROM receipts" + reservation, (key, attempt))
+        else:
+            written = db.execute("UPDATE receipts SET status_code = ?, response = ?" + reservation,
+                                 (status, response, key, attempt))
+        if written.rowcount != 1:
+            raise ReceiptError(503, "receipt_store_unavailable", "the original receipt reservation is unavailable")
+
+    def _read_journal(self, row: sqlite3.Row) -> tuple[int, str | None] | None:
+        try:
+            attempt, digest, status, payload = json.loads(self._journal(row["attempt_id"]).read_bytes())
+            if (attempt == row["attempt_id"] and digest == row["request_digest"]
+                    and type(status) is int and 100 <= status < 600):
+                if status == 429 and payload is None:
+                    return status, None
+                if status != 429 and isinstance(payload, dict):
+                    return status, json.dumps(payload, sort_keys=True, allow_nan=False)
+        except (FileNotFoundError, ValueError, TypeError):
+            pass
+        return None
+
+    @contextmanager
+    def _record(self, key: str) -> Iterator[tuple[sqlite3.Connection, sqlite3.Row | None, str]]:
+        retire = None
+        with self._database() as connection:
+            query = "SELECT * FROM receipts WHERE key = ?"
+            row = connection.execute(query, (key,)).fetchone()
+            state = "completed"
+            if row is not None:
+                attempt = row["attempt_id"]
+                if not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt):
+                    attempt = None
+                if row["response"] is None:
+                    state = self._pending_state(key)
+                    if state == "outcome_unknown" and attempt and (outcome := self._read_journal(row)):
+                        self._settle(connection, key, attempt, *outcome)
+                        row = connection.execute(query, (key,)).fetchone()
+                        state = "completed"
+                if state == "completed" and attempt:
+                    retire = self._journal(attempt)
+            yield connection, row, state
+        # An old 429 and a new reservation can share a key. Each owns its own journal.
+        if retire is not None:
+            with suppress(OSError):
+                retire.unlink(missing_ok=True)
+
     def lookup(self, key: str) -> dict[str, Any]:
         validate_key(key)
-        with self._database() as connection:
-            row = connection.execute("SELECT * FROM receipts WHERE key = ?", (key,)).fetchone()
-            if row is None:
-                raise ReceiptError(404, "unknown_invocation", "no invocation exists for this key")
-            completed = row["response"] is not None
-            state = "completed" if completed else self._pending_state(key)
-        return {
-            "ok": True,
-            "idempotency_key": key,
-            "request_digest": row["request_digest"],
-            "state": state,
-            "status_code": row["status_code"],
-            "response": json.loads(row["response"]) if completed else None,
-        }
+        with self._record(key) as (_, row, state):
+            if row is not None:
+                return {
+                    "ok": True, "idempotency_key": key, "request_digest": row["request_digest"],
+                    "state": state, "status_code": row["status_code"],
+                    "response": json.loads(row["response"]) if state == "completed" else None,
+                }
+        raise ReceiptError(404, "unknown_invocation", "no invocation exists for this key")
 
     def execute(
         self,
@@ -160,34 +210,36 @@ class InvocationReceipts:
             raise ReceiptError(400, "invalid_invocation", "request digest must be a nonempty string")
         owner = self._owner(key)
         with ExitStack() as lease:
-            with self._database() as connection:
-                row = connection.execute("SELECT * FROM receipts WHERE key = ?", (key,)).fetchone()
+            with self._record(key) as (connection, row, state):
                 if row is not None:
                     if row["request_digest"] != digest:
                         raise ReceiptError(409, "idempotency_conflict", "key is already bound to a different invocation")
                     if row["response"] is not None:
                         return row["status_code"], json.loads(row["response"]), True
-                    state = self._pending_state(key)
                     raise ReceiptError(
                         409, state,
                         "invocation is still executing" if state == "in_progress" else
                         "execution may already have had side effects; reconcile its outcome before using a new key",
                     )
                 lease.enter_context(file_guard(owner, timeout=0))
-                connection.execute("INSERT INTO receipts (key, request_digest) VALUES (?, ?)", (key, digest))
+                attempt = uuid4().hex
+                connection.execute("INSERT INTO receipts (key, request_digest, attempt_id) VALUES (?, ?, ?)",
+                                   (key, digest, attempt))
             try:
                 status, payload = operation()
                 response = None if status == 429 else json.dumps(payload, sort_keys=True, allow_nan=False)
+                journal = self._journal(attempt)
+                # Close the result file before waiting for SQLite. Losing this process during
+                # that wait leaves the successor both the reservation and the exact response.
+                with suppress(OSError):
+                    atomic_write_text(journal, json.dumps([attempt, digest, status, payload if status != 429 else None],
+                                                          allow_nan=False))
                 with self._database() as connection:
-                    if response is None:
-                        # Admission refused before a tool ran, so a later retry can use the key.
-                        connection.execute("DELETE FROM receipts WHERE key = ?", (key,))
-                    else:
-                        connection.execute(
-                            "UPDATE receipts SET status_code = ?, response = ? WHERE key = ?", (status, response, key),
-                        )
+                    self._settle(connection, key, attempt, status, response)
                     lease.close()
                     self._discard_owner(owner)
+                with suppress(OSError):
+                    journal.unlink(missing_ok=True)
                 return status, payload, False
             except (ProcessCancelled, ReceiptError):
                 raise

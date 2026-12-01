@@ -40,7 +40,7 @@ input. A missing key returns 404.
 | `in_progress` | An HTTP or MCP worker serving this root still owns the invocation. A repeat POST returns 409. Poll the receipt from any replica. |
 | `outcome_unknown` | The receipt has a reservation and lacks both a saved response and a live owner. A repeat POST returns 409. Reconcile the external effect before submitting new work. Workers from older releases may still be running without an ownership lock. |
 | `idempotency_conflict` | The key belongs to a different capability ID or input. POST returns 409 and performs no work. |
-| `receipt_store_unavailable` | Persistence failed. HTTP 503 may occur before execution or while recording its result. Keep the same key when checking recovery. |
+| `receipt_store_unavailable` | Retry with the same key when storage recovers. A lookup or retry on any replica can recover a completed tool's original response, including an error returned after a side effect. |
 
 Keys accept 1–128 ASCII letters, digits, `.`, `_`, `:`, and `-`. Empty,
 invalid, or multiple key headers return 400 on supported routes. A solve key binds initial state plus goal,
@@ -55,20 +55,19 @@ full, retry the same key after the HTTP `Retry-After` delay or the number
 of seconds in the MCP result's `_meta.admission.retry_after`. Previews,
 goals already satisfied by the input, and saved responses consume no slot.
 
-Reservations and results are stored in
-`<root>/.blackhole-agent/invocation-receipts.sqlite3`. SQLite transactions
-with full synchronization commit each reservation before execution and
-each response before delivery. The database lock is released while the
-tool runs, so independent keys continue executing. Records contain the
-request digest and response, not a second copy of the input. Response data
-may itself contain values returned by the tool.
+SQLite commits the reservation in `<root>/.blackhole-agent/invocation-receipts.sqlite3`
+before execution and releases its lock while the tool runs. When the tool
+returns, the worker saves the response in a temporary `invocation-result-*.json`
+journal beside the database before committing the response in SQLite.
+Keep the result journals with the database when moving or restoring the service
+root. They can contain data returned by the tool. Completed receipts persist
+for the lifetime of the database.
 
-Receipts have no automatic expiration, deletion, or retry. Preserve the
-database with the service root: removing it also removes retry protection.
-An interrupted reservation cannot guarantee whether the external side
-effect happened, so the service never clears it automatically or promises
-exactly-once effects inside arbitrary tools. After reconciling an unknown
-outcome, an operator may deliberately issue new work with a new key.
+If the worker exits during that commit, the next lookup or retry for the key
+settles the matching attempt and removes its journal. An admission refusal
+before dispatch releases the key for a fresh attempt. If the worker exits
+before saving any result, the key stays reserved with `outcome_unknown`.
+An operator can reconcile the effect before issuing new work.
 
 Acceptance: `uv run python tests/acceptance/test_durable_invocation.py`
 starts independent service processes, executes an actual append tool,
