@@ -373,7 +373,8 @@ def kernel_login_retry(repo: Path, kernel: str, *, trip: int | None = None) -> d
             record["kernels"][kernel].update(state=state, cooldown_until=breaker.cooldown_until)
             atomic_write_json(path, {**record, "updated_at": max(health.updated_at, breaker.cooldown_until)})
         return {"kernel": kernel, "state": state, "trip_count": breaker.trip_count,
-                "class_id": breaker.class_id, "cooldown_until": breaker.cooldown_until}
+                "class_id": breaker.class_id, "cooldown_until": breaker.cooldown_until,
+                "login_retry_required": state == "open" and breaker.class_id == "auth_failed" and not breaker.cooldown_until}
 
 
 @contextmanager
@@ -423,6 +424,7 @@ def trip_kernel(
     class_id: str,
     evidence: str = "",
     *,
+    requires_login: bool = False,
     now: datetime | None = None,
 ) -> KernelBreaker:
     if kernel == LOCAL_KERNEL:
@@ -434,7 +436,10 @@ def trip_kernel(
     current.auth_trial_required = current.auth_trial_required or class_id == "auth_failed"
     current.class_id = class_id
     current.tripped_at = _iso(moment)
-    current.cooldown_until = _iso(moment + timedelta(seconds=cooldown_seconds(class_id, current.trip_count)))
+    # An explicit sign-in refusal has no time-based recovery. retry-login releases this trip.
+    current.cooldown_until = "" if requires_login else _iso(
+        moment + timedelta(seconds=cooldown_seconds(class_id, current.trip_count))
+    )
     current.last_evidence = (evidence or "")[:400]
     health.kernels[kernel] = current
     health.updated_at = _iso(moment)

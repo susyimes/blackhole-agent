@@ -244,6 +244,7 @@ class KernelFailureClass:
     class_id: str
     retryable: bool
     evidence: str
+    requires_login: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -258,6 +259,7 @@ class KernelSalvage:
     failover_kernel: str
     evidence: str
     artifact_path: str
+    requires_login: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -349,7 +351,7 @@ def classify_kernel_failure(
         line.lstrip().startswith("error: authentication required.") and "agent login" in line and "cursor_api_key" in line
         for line in stderr_tail.lower().splitlines()
     ):
-        return KernelFailureClass("auth_failed", False, evidence)
+        return KernelFailureClass("auth_failed", False, evidence, requires_login=True)
 
     def mentions(*phrases: str) -> bool:
         return all(phrase in blob for phrase in phrases)
@@ -647,6 +649,7 @@ def salvage_kernel_failure(
         failover_kernel=failover,
         evidence=failure.evidence,
         artifact_path=str(artifact.get("_artifact_path") or ""),
+        requires_login=failure.requires_login,
     )
 
 
@@ -1013,7 +1016,8 @@ def execute_kernel_turn_with_salvage(
                 circuit = model_circuit if salvaged.class_id == MODEL_UNAVAILABLE else provider
                 if (provider != LOCAL_KERNEL and salvaged.class_id in FAILOVER_CLASSES
                         and breaker_status(store.kernels.get(circuit), now=now) in {"closed", "half_open"}):
-                    trip_kernel(store, circuit, salvaged.class_id, salvaged.evidence, now=now)
+                    trip_kernel(store, circuit, salvaged.class_id, salvaged.evidence,
+                                requires_login=salvaged.requires_login, now=now)
                 # A different turn may have taken our next provider out of service during dispatch.
                 persist()
                 if salvaged.source == "message":

@@ -117,9 +117,11 @@ recovery trial while overlapping turns use an available fallback. A successful
 version banner cannot establish recovery. Mission prompts retain the
 single-agent/no-delegation rule; Cursor has no documented `--no-subagents` flag.
 
-After restoring the controller's login, inspect the current trip and request an
-early trial from the main Blackhole repository. Substitute the reported
-`trip_count` for `9` in this example.
+If Cursor explicitly reports that it needs a login or API key, later missions
+use a fallback until an operator requests a trial. The inspection command shows
+`login_retry_required: true` in that case. After restoring the controller's
+login, run these commands from the main Blackhole repository. Substitute the
+reported `trip_count` for `9` in this example.
 
 ```powershell
 uv run blackhole-unbound retry-login cursor --repo-path .
@@ -127,8 +129,9 @@ uv run blackhole-unbound retry-login cursor --repo-path . --trip 9
 ```
 
 The request makes the provider eligible for a single guarded trial on the next
-eligible turn. Overlapping turns use their fallback, and a fresh refusal starts
-a new cooldown. Stale trip numbers and quota cooldowns are rejected.
+eligible turn. Overlapping turns use their fallback. Another explicit sign-in
+refusal requires authorization for the new trip. Other authentication refusals
+use a timed cooldown. Stale trip numbers and quota cooldowns are rejected.
 
 Official interfaces: [parameters](https://cursor.com/docs/cli/reference/parameters),
 [output format](https://cursor.com/docs/cli/reference/output-format).

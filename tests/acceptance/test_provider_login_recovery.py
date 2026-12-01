@@ -21,6 +21,13 @@ from blackhole_agent.unbound import KernelTurnResult, app, invoke_kernel_turn
 SIGN_IN = "Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY environment variable."
 START = datetime(2026, 11, 28, tzinfo=timezone.utc)
 REFUSED_MODEL = "retired-model"
+REFUSALS = {
+    "refuse": SIGN_IN,
+    "unauthorized": "401 Unauthorized",
+    "model_refusal": f"Cannot use this model: {REFUSED_MODEL}",
+    "quota": "402 Payment Required: usage balance exhausted",
+    "disconnected": "Client network socket disconnected before secure TLS connection was established",
+}
 
 
 def deliver(root, label, minute, *, requested="cursor", mode="serve", prepare=None):
@@ -36,15 +43,8 @@ def deliver(root, label, minute, *, requested="cursor", mode="serve", prepare=No
 
     def transport(argv, *, input, **kwargs):
         trace.append("cursor")
-        if mode == "refuse":
-            return subprocess.CompletedProcess(argv, 1, "", SIGN_IN)
-        if mode == "model_refusal":
-            return subprocess.CompletedProcess(argv, 1, "", f"Cannot use this model: {REFUSED_MODEL}")
-        if mode == "quota":
-            return subprocess.CompletedProcess(argv, 1, "", "402 Payment Required: usage balance exhausted")
-        if mode == "disconnected":
-            error = "Client network socket disconnected before secure TLS connection was established"
-            return subprocess.CompletedProcess(argv, 1, "", error)
+        if mode in REFUSALS:
+            return subprocess.CompletedProcess(argv, 1, "", REFUSALS[mode])
         if mode == "hold":
             (root / (label + ".entered")).touch()
             deadline = time.monotonic() + 12
@@ -76,6 +76,12 @@ def deliver(root, label, minute, *, requested="cursor", mode="serve", prepare=No
         local_action=local_tick, peer_probe=ping, now=START + timedelta(minutes=minute), refresh_prompt=prepare,
     )
     return {"calls": trace, "delivered_by": state.kernel, "reply": decision.summary}
+
+
+def fresh_delivery(root, label, minute, mode):
+    result = subprocess.run([sys.executable, __file__, str(root), label, str(minute), mode],
+                            capture_output=True, text=True, check=True, timeout=12)
+    return json.loads(result.stdout)
 
 
 @contextmanager
@@ -110,17 +116,13 @@ def observe(root):
     def run(label, minute, **options):
         rows[label] = deliver(root, label, minute, **options)
 
-    run("refused", 0, mode="refuse")
-    fresh = subprocess.run(
-        [sys.executable, __file__, str(root), "fresh_wake", "5", "refuse"],
-        capture_output=True, text=True, check=True, timeout=12,
-    )
-    rows["fresh_wake"] = json.loads(fresh.stdout)
+    run("refused", 0, mode="unauthorized")
+    rows["fresh_wake"] = fresh_delivery(root, "fresh_wake", 5, "refuse")
     run("background_ping", 61, requested="codex")
     with holding(root, "aborted_trial", 62):
         run("overlapping_request", 63)
         run("overlapping_failover", 63, requested="codex", mode="peer_failed")
-    run("trial_after_crash", 64, mode="refuse")
+    run("trial_after_crash", 64, mode="unauthorized")
     run("renewed_cooldown", 65, mode="refuse")
     run("malformed_trial", 190, mode="malformed")
     run("disconnected_trial", 191, mode="disconnected")
@@ -153,43 +155,48 @@ def observe(root):
 def early_login(root):
     root.mkdir()
     observed, expected = {}, {}
+    after_cooldown = 7 * 24 * 60
 
-    def cli(label, minute, trip=None, *, expect=(0, "open", 1)):
+    def cli(label, minute, trip=None, *, expect=(0, "open", 1, True)):
         args = ["retry-login", "cursor", "--repo-path", str(root)]
         if trip is not None:
             args += ["--trip", str(trip)]
         with patch(
-            "blackhole_agent.kernel_health._utc_now", side_effect=lambda now=None: now or START + timedelta(minutes=minute)
+            "blackhole_agent.kernel_health._utc_now",
+            side_effect=lambda now=None: now or START + timedelta(minutes=after_cooldown + minute),
         ):
             result = CliRunner().invoke(app, args)
         data = json.loads(result.stdout) if result.exit_code == 0 else {}
-        observed[label] = (result.exit_code, data.get("state"), data.get("trip_count"))
+        observed[label] = (result.exit_code, data.get("state"), data.get("trip_count"), data.get("login_retry_required"))
         expected[label] = expect
         return result.exit_code == 0
 
-    def task(label, minute, calls, **options):
-        observed[label] = deliver(root, label, minute, **options)
+    def task(label, minute, calls, *, run=deliver, mode="serve"):
+        observed[label] = run(root, label, after_cooldown + minute, mode=mode)
         expected[label] = {"calls": calls, "delivered_by": calls[-1], "reply": label}
 
-    task("initial_refusal", 0, ["cursor", "codex"], mode="refuse")
+    task("initial_refusal", -after_cooldown, ["cursor", "codex"], mode="refuse")
+    task("late_wake", 3, ["codex"], run=fresh_delivery, mode="refuse")
     cli("inspect", 4)
     task("inspect_is_read_only", 5, ["codex"])
-    cli("authorize_trip_1", 6, 1, expect=(0, "half_open", 1))
+    cli("authorize_trip_1", 6, 1, expect=(0, "half_open", 1, False))
     task("refuses_early", 7, ["cursor", "codex"], mode="refuse")
-    cli("stale_trip", 8, 1, expect=(2, None, None))
+    cli("stale_trip", 8, 1, expect=(2, None, None, None))
+    cli("new_trip_requires_login", 8, expect=(0, "open", 2, True))
     task("still_cooling", 9, ["codex"])
-    if cli("authorize_trip_2", 10, 2, expect=(0, "half_open", 2)):
-        with holding(root, "early_reply", 11) as owner:
-            cli("duplicate_request", 12, 2, expect=(2, None, None))
+    if cli("authorize_trip_2", 10, 2, expect=(0, "half_open", 2, False)):
+        with holding(root, "early_reply", after_cooldown + 11) as owner:
+            cli("duplicate_request", 12, 2, expect=(2, None, None, None))
             task("concurrent_wake", 12, ["codex"])
             (root / "early_reply.release").touch()
             observed["early_reply"] = json.loads(owner.communicate(timeout=8)[0])
     else:
-        observed["early_reply"] = deliver(root, "early_reply", 11)
+        observed["early_reply"] = deliver(root, "early_reply", after_cooldown + 11)
     expected["early_reply"] = {"calls": ["cursor"], "delivered_by": "cursor", "reply": "early_reply"}
-    task("quota_refusal", 13, ["cursor", "codex"], mode="quota")
-    cli("cannot_release_quota", 14, 3, expect=(2, None, None))
-    task("quota_remains_open", 15, ["codex"])
+    task("served_after_login", 13, ["cursor"], run=fresh_delivery)
+    task("quota_refusal", 14, ["cursor", "codex"], mode="quota")
+    cli("cannot_release_quota", 15, 3, expect=(2, None, None, None))
+    task("quota_remains_open", 16, ["codex"])
     return {"passed": observed == expected, "observed": observed}
 
 
@@ -202,11 +209,7 @@ def overlapping_refusals(root):
 
         def prepare():
             if "refusal" not in rows:
-                refusal = subprocess.run(
-                    [sys.executable, __file__, str(directory), "refusal", "5", mode],
-                    capture_output=True, text=True, check=True, timeout=12,
-                )
-                rows["refusal"] = json.loads(refusal.stdout)
+                rows["refusal"] = fresh_delivery(directory, "refusal", 5, mode)
             return "invoice total 42"
 
         rows["waiting_task"] = deliver(directory, "pending invoices", 5, requested="codex", prepare=prepare)
