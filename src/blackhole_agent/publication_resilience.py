@@ -1,10 +1,4 @@
-"""Inspect receiving Git histories and recover publishable lineage commits.
-
-In August 2026 the loop retried a protected-path refusal 222 times. In
-November it discarded a clean sibling of a newly published soul.md edit.
-Local ancestry and protected-path review determine which changes can land.
-An unreadable receiver leaves the publication pending for a later attempt.
-"""
+"""Inspect and reconcile receiving Git histories before publishing a lineage."""
 
 from __future__ import annotations
 
@@ -39,8 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 REMOTE_HEAD_MISMATCH_PREFIX = "remote-head mismatch"
 STALE_PUBLICATION = "Receiving branch changed during publication"
 RECEIVER_FETCH_ERROR = "Unable to fetch receiver commit"
-# Harvested 2026-08-17..2026-08-22. The same SHA was retried 222 times.
-# The gate still refuses the push; only the hopeless pending retry is dropped.
+# The August 2026 loop retried the same protected-path refusal 222 times.
 PROTECTED_PATH_REFUSAL_MARKER = "protected paths require operator acknowledgment"
 TERMINAL_PUBLICATION_MARKERS = (
     REMOTE_HEAD_MISMATCH_PREFIX,
@@ -80,13 +73,7 @@ def is_remote_head_mismatch(error: str) -> bool:
 
 
 def is_terminal_publication_error(error: str) -> bool:
-    """True when retrying the same SHA cannot publish.
-
-    A diverged remote and a protected-path acknowledgment refusal are terminal.
-    DNS, connect, empty-reply, schannel, and http.postBuffer failures are not:
-    those can succeed on a later attempt.
-    """
-
+    """Identify publication refusals that require a new review."""
     text = str(error or "").lower()
     if text.startswith(STALE_PUBLICATION.lower()):
         return True
@@ -95,15 +82,10 @@ def is_terminal_publication_error(error: str) -> bool:
     return any(marker in text for marker in TERMINAL_PUBLICATION_MARKERS)
 
 
-# Harvested 2026-08-23 continuous-loop publication. Git asked for a larger
-# HTTP buffer after curl 65 and a sideband disconnect. A schannel handshake
-# failure does not contain this phrase and is retried as its own class.
+# Git requested a larger buffer after an August 2026 sideband disconnect.
 POST_BUFFER_OVERFLOW_MARKER = "http.postbuffer"
 POST_BUFFER_RETRY_BYTES = 524288000
-# Harvested continuous-loop publications from 2026-07-29 through 2026-10-29.
-# Git died in Windows schannel before or during the push, and the error did
-# not ask for a larger buffer. The postBuffer rewind text also mentions
-# "server closed abruptly"; that class keeps the enlarged-buffer retry.
+# A postBuffer rewind can also report that the server closed abruptly.
 _SCHANNEL_HANDSHAKE_MARKERS = (
     "failed to receive handshake",
     "server closed abruptly",
@@ -126,9 +108,7 @@ def is_schannel_handshake_failure(error: str) -> bool:
     return any(marker in text for marker in _SCHANNEL_HANDSHAKE_MARKERS)
 
 
-# Harvested continuous-loop publications. 2026-10-15 died with curl's empty
-# reply. 2026-08-11 died with a connect timeout and with DNS failure. None of
-# those asked for a larger buffer or named schannel. Each is retried once.
+# Observed in the August DNS and connect failures and the October empty reply.
 _HTTP_TRANSPORT_ABORT_MARKERS = (
     "empty reply from server",
     "could not connect to",
@@ -137,12 +117,7 @@ _HTTP_TRANSPORT_ABORT_MARKERS = (
 
 
 def is_http_transport_abort(error: str) -> bool:
-    """True for a harvested GitHub HTTP abort that is not schannel or postBuffer.
-
-    Empty reply, connect failure, and DNS failure share one retry. A schannel
-    handshake and an http.postBuffer request keep their own paths.
-    """
-
+    """Identify HTTP abortions eligible for a retry with the same settings."""
     text = str(error or "").lower()
     if POST_BUFFER_OVERFLOW_MARKER in text or "schannel:" in text:
         return False

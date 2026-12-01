@@ -703,7 +703,11 @@ def publish_lineage(
     before = review.before if review else current
     remote_before = before[0]
     publish_sha = review.tip if review else commit_sha
-    if review and not remote_head_is_fast_forward(repo_path, commit_sha, publish_sha, command_runner=command_runner):
+
+    def fast_forward(head: str, tip: str) -> bool:
+        return remote_head_is_fast_forward(repo_path, head, tip, command_runner=command_runner)
+
+    if review and not fast_forward(commit_sha, publish_sha):
         return receipt(f"{STALE_PUBLICATION}: saved release tip is unavailable or no longer descends from {commit_sha}")
 
     def contains_release(index: int, head: str) -> tuple[bool, str]:
@@ -724,19 +728,27 @@ def publish_lineage(
             return receipt(f"{STALE_PUBLICATION}: destination {index + 1} expected "
                            f"{expected or '(missing)'}, observed {head or '(missing)'}")
         pending.add(index)
-        if not remote_head_is_fast_forward(repo_path, head, publish_sha, command_runner=command_runner):
-            merged = ""
+    if review is None and any(not fast_forward(current[index], publish_sha) for index in pending):
+        # Once reconciliation is needed, include every head in the same reviewed tip.
+        for head in dict.fromkeys(current):
+            if fast_forward(head, publish_sha):
+                continue
+            if fast_forward(publish_sha, head):
+                publish_sha = head
+                continue
             try:
-                if review is None and head == remote_before:
-                    merged = integrate_clean_divergence(repo_path, head, publish_sha, command_runner=command_runner)
+                merged = integrate_clean_divergence(repo_path, head, publish_sha, command_runner=command_runner)
             except ValueError as exc:
                 return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: capabilities/ledger.json: {exc}")
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 return receipt(f"Unable to integrate receiving history: {exc}")
-            if not merged or not remote_head_is_fast_forward(repo_path, head, merged, command_runner=command_runner):
+            if not merged:
                 return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: {head} is not a fast-forward ancestor of {publish_sha}")
             publish_sha = merged
+        pending = {index for index, head in enumerate(current) if head != publish_sha}
     for head in dict.fromkeys(before[index] for index in sorted(pending)):
+        if not fast_forward(head, publish_sha):
+            return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: {head} is not a fast-forward ancestor of {publish_sha}")
         if head:
             protected = evaluate_candidate_protected_paths(
                 target_repo_path=repo_path, candidate_repo_path=repo_path,
