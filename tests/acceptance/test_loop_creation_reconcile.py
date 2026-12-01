@@ -69,9 +69,11 @@ def main() -> dict:
         (state_dir / "state.json").write_text("{}", encoding="utf-8")
 
         first = reconcile_interrupted_creations(repo, worktree_parent=parent)
+        receipt = orphan_inventory_path(repo)
+        original = receipt.read_bytes()
         second = reconcile_interrupted_creations(repo, worktree_parent=parent)
 
-        inventory = json.loads(orphan_inventory_path(repo).read_text(encoding="utf-8"))
+        inventory = json.loads(original)
         events_path = continuous_loop_events_path(repo)
         events = [
             json.loads(line)
@@ -90,6 +92,10 @@ def main() -> dict:
             "orphan_branch_preserved": orphan_branch in git(repo, "branch", "--list", orphan_branch),
             "registered_workspace_preserved": live_workspace.is_dir(),
             "registered_skipped": second["registered_skipped"],
+            "receipt_stable": receipt.read_bytes() == original and second["known_orphans"] == 1,
+            "registered_orphan_recorded": first["ok"] and first["scanned"] == 2 and first["new_orphans"] ==
+            inventory["orphans"] and inventory["orphans"][0]["git_registered"],
+            "event_names_workspace": len(interrupted) == 1 and interrupted[0]["workspace"] == str(orphan_workspace),
         }
         observed["passed"] = bool(
             observed["new_orphans_first"] == [orphan_id]
@@ -102,8 +108,14 @@ def main() -> dict:
             and observed["orphan_branch_preserved"]
             and observed["registered_workspace_preserved"]
             and observed["registered_skipped"] == 1
+            and observed["receipt_stable"] and observed["registered_orphan_recorded"] and observed["event_names_workspace"]
         )
         return {"passed": observed["passed"], "observed": observed}
+
+
+def test_creation_reconciliation():
+    result = main()
+    assert result["passed"], result["observed"]
 
 
 if __name__ == "__main__":

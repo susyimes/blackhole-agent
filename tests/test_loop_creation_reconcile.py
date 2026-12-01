@@ -17,7 +17,6 @@ from blackhole_agent.loop_creation_reconcile import (
 from blackhole_agent.unbound import (
     continuous_loop_events_path,
     load_mission,
-    mission_root,
     run_continuous_loop,
     save_mission,
 )
@@ -55,44 +54,6 @@ def read_events(repo: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-
-
-def test_stateless_worktree_is_recorded_once_and_preserved(repository):
-    repo, parent = repository
-    mission_id = "20260910T191600Z-deadbeef"
-    workspace, branch = add_orphan_worktree(repo, parent, mission_id)
-    report = reconcile_interrupted_creations(repo, worktree_parent=parent)
-    assert report["ok"] and report["scanned"] == 1
-    (entry,) = report["new_orphans"]
-    assert entry["mission_id"] == mission_id
-    assert entry["branch"] == branch
-    assert entry["git_registered"] is True
-    inventory_path = orphan_inventory_path(repo)
-    inventory_before = inventory_path.read_bytes()
-    assert json.loads(inventory_before)["orphans"] == [entry]
-    second = reconcile_interrupted_creations(repo, worktree_parent=parent)
-    assert second["new_orphans"] == []
-    assert second["known_orphans"] == 1
-    assert inventory_path.read_bytes() == inventory_before
-    (event,) = [event for event in read_events(repo) if event["event"] == INTERRUPTED_EVENT]
-    assert event["workspace"] == str(workspace)
-    assert workspace.is_dir() and branch in git(repo, "branch", "--list", branch)
-
-
-def test_registered_mission_worktree_is_untouched(repository):
-    repo, parent = repository
-    workspace, _branch = add_orphan_worktree(repo, parent, "20260912T000000Z-livebeef")
-    state_dir = mission_root(repo) / "missions" / "20260912T000000Z-livebeef"
-    state_dir.mkdir(parents=True)
-    (state_dir / "state.json").write_text("{}", encoding="utf-8")
-
-    report = reconcile_interrupted_creations(repo, worktree_parent=parent)
-
-    assert report["registered_skipped"] == 1
-    assert report["new_orphans"] == []
-    assert not orphan_inventory_path(repo).exists()
-    assert read_events(repo) == []
-    assert workspace.is_dir()
 
 
 def test_empty_or_missing_worktree_parent_is_a_noop(repository):

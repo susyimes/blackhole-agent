@@ -580,26 +580,6 @@ def remote_head_is_fast_forward(
     ).returncode == 0
 
 
-def worktree_checkout_is_ready(
-    workspace: Path,
-    *,
-    expected_branch: str,
-    expected_head: str,
-    command_runner: Callable[..., Any] = subprocess.run,
-) -> bool:
-    """Return whether a timed-out worktree add nevertheless completed cleanly."""
-
-    if not workspace.is_dir():
-        return False
-    try:
-        status = git_text(workspace, ["git", "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-                          command_runner=command_runner).splitlines()
-    except Exception:
-        return False
-    return (f"# branch.oid {expected_head}" in status and f"# branch.head {expected_branch}" in status
-            and all(line.startswith("# ") for line in status))
-
-
 def remote_branch_head(
     repo_path: Path,
     remote: str,
@@ -964,8 +944,7 @@ def create_mission(
                     run_command([*command, "worktree", "add", "-b", state.branch, str(workspace), state.base_head],
                                 cwd=repo_path, command_runner=command_runner, timeout=WORKTREE_SETUP_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired:
-                    if not worktree_checkout_is_ready(workspace, expected_branch=state.branch,
-                                                      expected_head=state.base_head, command_runner=command_runner):
+                    if not _recover_mission_checkout(repo_path, workspace, state, command_runner):
                         raise
                     recovered = True
                 if git_head(workspace, command_runner=command_runner) != state.base_head:
@@ -993,6 +972,29 @@ def new_mission_id() -> str:
     return f"{compact_utc_timestamp()}-{uuid.uuid4().hex[:8]}"
 
 
+def _authorize_checkout(repo_path: Path, target_ref: str, command_runner: Callable[..., Any]) -> dict[str, Any]:
+    from blackhole_agent.controller_adoption import reimport_published_storage_budget
+
+    try:
+        storage_budget = reimport_published_storage_budget(repo_path, command_runner=command_runner)
+    except Exception:
+        import blackhole_agent.storage_budget as storage_budget
+    return storage_budget.authorize_mission_worktree(repo_path, target_ref, command_runner=command_runner)
+
+
+def _recover_mission_checkout(
+    repo_path: Path, workspace: Path, state: UnboundMission, command_runner: Callable[..., Any],
+) -> bool:
+    from blackhole_agent.revision_checkout import resume_checkout
+
+    def git(*args: str, cwd: Path, **kwargs: Any) -> str:
+        return run_command(["git", "--no-optional-locks", *args], cwd=cwd,
+                           command_runner=command_runner, exact_stdout=True, **kwargs).stdout
+
+    return resume_checkout(repo_path, workspace, state.branch, state.base_head, git,
+                           partial(_authorize_checkout, repo_path, state.base_head, command_runner))
+
+
 def _prepare_mission_creation(
     *, repo_path: Path, workspace: Path, intent_path: Path, mission_id: str,
     target_branch: str, branch_prefix: str, goal: str, done_when: str,
@@ -1007,28 +1009,14 @@ def _prepare_mission_creation(
             raise ValueError("Creation intent does not match the pending checkout")
         target_branch = state.base_head
         if workspace.exists() or workspace.is_symlink():
-            records = git_text(repo_path, ["git", "worktree", "list", "--porcelain", "-z"],
-                               command_runner=command_runner).split("\0\0")
-            expected = [f"HEAD {state.base_head}", f"branch refs/heads/{state.branch}"]
-            for path, *attributes in (record.split("\0") for record in records):
-                if (path.startswith("worktree ") and Path(path[9:]) == workspace and attributes == expected
-                        and workspace.resolve() == workspace and worktree_checkout_is_ready(
-                            workspace, expected_branch=state.branch, expected_head=state.base_head,
-                            command_runner=command_runner,
-                        )):
-                    return state, intent["kernel_resolution"], True
+            if _recover_mission_checkout(repo_path, workspace, state, command_runner):
+                return state, intent["kernel_resolution"], True
             raise RuntimeError(f"Interrupted checkout is incomplete or changed. Preserved at {workspace}")
     else:
         intent = None
         kernel, resolution = kernel_resolver(kernel)
 
-    from blackhole_agent.controller_adoption import reimport_published_storage_budget
-
-    try:
-        storage_budget = reimport_published_storage_budget(repo_path, command_runner=command_runner)
-    except Exception:
-        import blackhole_agent.storage_budget as storage_budget
-    admission = storage_budget.authorize_mission_worktree(repo_path, target_branch, command_runner=command_runner)
+    admission = _authorize_checkout(repo_path, target_branch, command_runner)
     if intent is not None:
         return state, intent["kernel_resolution"], False
     base_head = admission["expansion"]["checkout_commit"]

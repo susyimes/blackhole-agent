@@ -15,6 +15,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from blackhole_agent.revision_checkout import parse_worktrees
+
 SCHEMA_VERSION = 1
 ORPHAN_INVENTORY_NAME = "orphaned-creations.json"
 INTERRUPTED_EVENT = "continuous_loop.mission_create_interrupted"
@@ -38,10 +40,6 @@ def orphan_inventory_path(repo_path: Path, output_dir: Path | None = None) -> Pa
     return root / ORPHAN_INVENTORY_NAME
 
 
-def _default_worktree_parent(repo_path: Path) -> Path:
-    return repo_path.parent / f".{repo_path.name}-unbound-worktrees"
-
-
 def _load_inventory(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -53,32 +51,8 @@ def _load_inventory(path: Path) -> dict[str, Any]:
     return {"schema_version": SCHEMA_VERSION, "orphans": orphans}
 
 
-def _git_text(
-    repo_path: Path,
-    args: list[str],
-    *,
-    command_runner: Callable[..., Any],
-) -> str:
-    result = _git_run(repo_path, args, command_runner=command_runner)
-    if getattr(result, "returncode", 1) != 0:
-        return ""
-    return str(getattr(result, "stdout", "") or "").strip()
-
-
-def _git_run(
-    repo_path: Path,
-    args: list[str],
-    *,
-    command_runner: Callable[..., Any],
-) -> Any:
-    return command_runner(
-        args,
-        cwd=repo_path,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+def _git(repo_path: Path, command_runner: Callable[..., Any], *args: str) -> subprocess.CompletedProcess:
+    return command_runner(["git", *args], cwd=repo_path, capture_output=True, text=True, timeout=60, check=False)
 
 
 def _same_path(left: str | Path, right: str | Path) -> bool:
@@ -94,31 +68,6 @@ def _is_reparse(path: Path) -> bool:
         return False
     attributes = getattr(info, "st_file_attributes", 0)
     return bool(attributes & _REPARSE_ATTRIBUTE) or path.is_symlink()
-
-
-def _parse_worktree_porcelain(text: str) -> list[dict[str, str]]:
-    records: list[dict[str, str]] = []
-    current: dict[str, str] | None = None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith("worktree "):
-            if current is not None:
-                records.append(current)
-            current = {"path": line[len("worktree ") :].strip(), "locked": "", "branch": "", "head": "", "prunable": ""}
-            continue
-        if current is None or not line:
-            continue
-        if line.startswith("locked"):
-            current["locked"] = line[len("locked") :].strip()
-        elif line.startswith("branch "):
-            current["branch"] = line[len("branch ") :].strip()
-        elif line.startswith("HEAD "):
-            current["head"] = line[len("HEAD ") :].strip()
-        elif line.startswith("prunable"):
-            current["prunable"] = line[len("prunable") :].strip() or "prunable"
-    if current is not None:
-        records.append(current)
-    return records
 
 
 def _inside_parent(parent: Path, candidate: str) -> bool:
@@ -168,36 +117,25 @@ def _release_missing_initializing_registrations(
     parent: Path,
     missions_dir: Path,
     pending_creation_id: str,
+    records: list[dict[str, str]],
     *,
     command_runner: Callable[..., Any],
 ) -> list[dict[str, str]]:
     """Release missing, stateless registrations with an initializing lock or prunable marker."""
 
-    if _is_reparse(parent) or not parent.is_dir():
+    if not records or _is_reparse(parent) or not parent.is_dir():
         return []
-    porcelain = _git_text(
-        repo_path,
-        ["git", "worktree", "list", "--porcelain"],
-        command_runner=command_runner,
-    )
-    common_text = _git_text(
-        repo_path,
-        ["git", "rev-parse", "--git-common-dir"],
-        command_runner=command_runner,
-    )
-    if not porcelain or not common_text:
+    common = _git(repo_path, command_runner, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common.returncode or not common.stdout.strip():
         return []
-    common_dir = Path(common_text)
-    if not common_dir.is_absolute():
-        common_dir = repo_path / common_dir
-    common_dir = common_dir.resolve()
+    common_dir = Path(common.stdout.strip()).resolve()
     released: list[dict[str, str]] = []
-    for record in _parse_worktree_porcelain(porcelain):
-        workspace_text = record["path"]
-        initializing = record["locked"] == _INITIALIZING_LOCK
+    for record in records:
+        workspace_text = record["worktree"]
+        initializing = record.get("locked") == _INITIALIZING_LOCK
         # A previous unlock can leave the entry prunable. Drop that admin
         # entry too, still only when the directory is already gone.
-        already_prunable = record["locked"] == "" and bool(record["prunable"])
+        already_prunable = "locked" not in record and "prunable" in record
         if not initializing and not already_prunable:
             continue
         if not _inside_parent(parent, workspace_text):
@@ -211,24 +149,19 @@ def _release_missing_initializing_registrations(
         if admin is None:
             continue
         if initializing:
-            unlocked = _git_run(
-                repo_path,
-                ["git", "worktree", "unlock", str(workspace)],
-                command_runner=command_runner,
-            )
-            if getattr(unlocked, "returncode", 1) != 0:
+            unlocked = _git(repo_path, command_runner, "worktree", "unlock", str(workspace))
+            if unlocked.returncode:
                 continue
             if (admin / "locked").exists() or workspace.exists():
                 continue
         if not _drop_worktree_admin(common_dir, admin):
             continue
-        branch = record["branch"].removeprefix("refs/heads/")
         released.append(
             {
                 "mission_id": workspace.name,
                 "workspace": str(workspace),
-                "branch": branch,
-                "head": record["head"],
+                "branch": record.get("branch", "").removeprefix("refs/heads/"),
+                "head": record.get("HEAD", ""),
             }
         )
     return released
@@ -255,10 +188,8 @@ def reconcile_interrupted_creations(
 
     repo_path = Path(repo_path).resolve()
     output = DEFAULT_OUTPUT_DIR if output_dir is None else output_dir
-    parent = (
-        Path(worktree_parent).resolve()
-        if worktree_parent is not None
-        else _default_worktree_parent(repo_path)
+    parent = Path(worktree_parent).resolve() if worktree_parent is not None else (
+        repo_path.parent / f".{repo_path.name}-unbound-worktrees"
     )
     missions_dir = mission_root(repo_path, output) / "missions"
     inventory_path = orphan_inventory_path(repo_path, output)
@@ -282,6 +213,9 @@ def reconcile_interrupted_creations(
     if not parent.is_dir():
         return report
 
+    listing = _git(repo_path, command_runner, "worktree", "list", "--porcelain", "-z")
+    records = parse_worktrees(listing.stdout) if listing.returncode == 0 else []
+    registered = {Path(record["worktree"]): record for record in records}
     now = utc_now_iso()
     for workspace in sorted(parent.iterdir()):
         if not workspace.is_dir():
@@ -296,22 +230,13 @@ def reconcile_interrupted_creations(
         if mission_id in known:
             report["known_orphans"] += 1
             continue
-        branch = _git_text(
-            repo_path,
-            ["git", "-C", str(workspace), "rev-parse", "--abbrev-ref", "HEAD"],
-            command_runner=command_runner,
-        )
-        head = _git_text(
-            repo_path,
-            ["git", "-C", str(workspace), "rev-parse", "HEAD"],
-            command_runner=command_runner,
-        )
+        record = registered.get(workspace, {})
         registration = {
             "mission_id": mission_id,
             "workspace": str(workspace),
-            "branch": branch,
-            "head": head,
-            "git_registered": bool(branch),
+            "branch": record.get("branch", "HEAD" if "detached" in record else "").removeprefix("refs/heads/"),
+            "head": record.get("HEAD", ""),
+            "git_registered": bool(record),
         }
         entry = {**registration, "first_seen_at": now}
         inventory["orphans"].append(entry)
@@ -327,6 +252,7 @@ def reconcile_interrupted_creations(
         parent,
         missions_dir,
         pending_creation_id,
+        records,
         command_runner=command_runner,
     )
     report["released_registrations"] = released

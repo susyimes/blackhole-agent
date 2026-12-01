@@ -6,8 +6,82 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import BinaryIO
+
+
+def parse_worktrees(listing: str) -> list[dict[str, str]]:
+    return [dict(field.partition(" ")[::2] for field in record.split("\0"))
+            for record in listing.split("\0\0") if record]
+
+
+def resume_checkout(
+    repo: Path, workspace: Path, branch: str, head: str, run_git: Callable[..., str], approve: Callable[[], object],
+) -> bool:
+    gitfile = workspace / ".git"
+    if workspace.resolve() != workspace or not gitfile.is_file() or gitfile.is_symlink():
+        return False
+    records = parse_worktrees(run_git("worktree", "list", "--porcelain", "-z", cwd=repo))
+    record = next((row for row in records if Path(row["worktree"]) == workspace), {})
+    if record.get("HEAD") != head or record.get("branch") != f"refs/heads/{branch}" or "prunable" in record:
+        return False
+    initializing = record.get("locked") == "initializing"
+    if "locked" in record and not initializing:
+        return False
+    if not _restore_checkout_files(workspace, branch, head, run_git, approve):
+        return False
+    if initializing:
+        run_git("worktree", "unlock", str(workspace), cwd=repo)
+    return True
+
+
+def _restore_checkout_files(
+    workspace: Path, branch: str, head: str, run_git: Callable[..., str], approve: Callable[[], object],
+) -> bool:
+    """Finish an interrupted checkout whose only changes are absent tracked files."""
+    def git(*args: str, **kwargs) -> str:
+        return run_git(*args, cwd=workspace, **kwargs)
+
+    index = Path(git("rev-parse", "--path-format=absolute", "--git-path", "index").rstrip("\r\n"))
+    lock = index.with_name("index.lock")
+    if os.path.lexists(lock) or index.is_symlink():
+        return False
+    missing_index = not index.exists()
+    scratch = tempfile.TemporaryDirectory(prefix="resume-", dir=index.parent) if missing_index else nullcontext()
+    status_args = ("status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=none")
+    headers = {f"# branch.oid {head}", f"# branch.head {branch}"}
+    with scratch as folder:
+        staged = Path(folder) / "index" if folder else index
+        env = {**os.environ, "GIT_INDEX_FILE": str(staged), "GIT_ATTR_SOURCE": head}
+        if missing_index:
+            git("read-tree", "--no-sparse-checkout", head, env=env)
+        status = git(*status_args, "--ignored=matching", env=env).split("\0")[:-1]
+        if not headers.issubset(status):
+            return False
+        changes = [record for record in status if not record.startswith(("# ", "! "))]
+        if not changes and not missing_index:
+            return True
+        if any(record.startswith("! ") for record in status):
+            return False
+        missing = []
+        for record in changes:
+            if not record.startswith("1 .D N... "):
+                return False
+            name = record.split(" ", 8)[8]
+            target = workspace / name
+            if target.parent.resolve() != target.parent or os.path.lexists(target):
+                return False
+            missing.append(name)
+        approve()
+        if os.path.lexists(lock):
+            return False
+        if missing:
+            git("checkout-index", "-z", "--stdin", env=env, input_bytes=("\0".join(missing) + "\0").encode())
+        if missing_index:
+            os.link(staged, index)  # Fail if a concurrent writer installed an index.
+        final = git(*status_args).split("\0")[:-1]
+        return headers.issubset(final) and all(record.startswith("# ") for record in final)
 
 
 def _no_smudge(git: Callable[..., bytes]) -> list[str]:
