@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
+from blackhole_agent.revision_checkout import parse_worktrees
+
 POLICY_ID = "BA_LOCAL_STORAGE_BUDGET_V1"
 SCHEMA_VERSION = 1
 SIZE_KIND = "logical_file_size"
@@ -567,10 +569,7 @@ def supervisor_evolution_parent(repo_path: Path) -> Path:
 def _registered_worktrees(repo: Path, runner: Callable[..., Any] = subprocess.run) -> list[dict[str, str]]:
     result = runner(["git", "worktree", "list", "--porcelain", "-z"], cwd=repo, capture_output=True,
                     timeout=30, check=True)
-    return [
-        dict(field.partition(" ")[::2] for field in record.split("\0"))
-        for record in os.fsdecode(result.stdout).split("\0\0") if record
-    ]
+    return parse_worktrees(os.fsdecode(result.stdout))
 
 
 def reclaim_supervisor_evolution_checkouts(
@@ -959,18 +958,14 @@ def reclaim_process_attributable_temps(
     )
 
 
-def _unavailable_checkout_blobs(repo: Path, commit: str) -> dict[str, str]:
-    # ls-files stops at the first unavailable size. ls-tree reports all of them with their paths.
-    try:
-        listing = subprocess.check_output(
-            ["git", "ls-tree", "-rlz", commit], cwd=repo, stderr=subprocess.PIPE, timeout=120,
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {}  # Keep the original pricing diagnostic if the tree itself cannot be inspected.
+def unavailable_checkout_blobs(repo: Path, commit: str, *, env: dict[str, str] | None = None) -> dict[str, str]:
+    """List every path with a missing blob. Propagate errors reading the tree itself."""
+    offline = {**(os.environ if env is None else env), "GIT_NO_LAZY_FETCH": "1"}
+    listing = subprocess.check_output(["git", "ls-tree", "-rlz", commit], cwd=repo,
+                                      stderr=subprocess.PIPE, timeout=120, env=offline)
     unavailable = {}
     for entry in listing.split(b"\0")[:-1]:
-        metadata, _, name = entry.partition(b"\t")
+        metadata, name = entry.split(b"\t", 1)
         _, kind, oid, size = metadata.split()
         if kind == b"blob" and size == b"BAD":
             unavailable[os.fsdecode(name)] = oid.decode("ascii")
@@ -1003,9 +998,15 @@ def authorize_mission_worktree(
         detail = getattr(error, "stderr", None)
         pricing_details["pricing_error"] = (detail.decode(errors="replace").strip() if detail else str(error))[-500:]
         if isinstance(error, subprocess.CalledProcessError) and "ls-files" in error.cmd:
-            unavailable = _unavailable_checkout_blobs(repo, target_head)
+            try:
+                unavailable = unavailable_checkout_blobs(repo, target_head)
+            except (OSError, subprocess.SubprocessError):
+                unavailable = {}  # Preserve the original error if the tree itself is unreadable.
             if unavailable:
                 pricing_details["unavailable_blobs"] = unavailable
+                pricing_details["repair_command"] = [
+                    "blackhole-unbound", "repair-checkout-blobs", target_head, "--repo-path", str(repo.resolve()),
+                ]
                 pricing_details["pricing_error"] = (
                     f"Unavailable Git blobs for {len(unavailable)} checkout path(s), including {next(iter(unavailable))!r}"
                 )

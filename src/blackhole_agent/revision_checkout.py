@@ -84,9 +84,10 @@ def _restore_checkout_files(
         return headers.issubset(final) and all(record.startswith("# ") for record in final)
 
 
-def _no_smudge(git: Callable[..., bytes]) -> list[str]:
+def disabled_git_filters(git: Callable[..., bytes], operation: str) -> list[str]:
+    """Keep Git's built-in conversions and refuse files requiring an external driver."""
     try:
-        config = git("config", "--null", "--get-regexp", r"^filter\..*\.(smudge|process)$")
+        config = git("config", "--null", "--get-regexp", rf"^filter\..*\.({operation}|process)$")
     except subprocess.CalledProcessError as error:
         if error.returncode == 1:  # No configured checkout drivers.
             return []
@@ -100,7 +101,7 @@ def _no_smudge(git: Callable[..., bytes]) -> list[str]:
     for driver in sorted(drivers):
         if "=" in driver:
             raise ValueError("unsupported Git filter name")
-        for setting in ("process=", "smudge=", "required=true"):
+        for setting in ("process=", f"{operation}=", "required=true"):
             options.extend(["-c", f"{driver}.{setting}"])
     return options
 
@@ -195,7 +196,7 @@ class RevisionCheckout:
             "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false",
         ]
         # A snapshot may apply Git's built-in conversions but cannot run a smudge program.
-        self._options.extend(_no_smudge(self.git))
+        self._options.extend(disabled_git_filters(self.git, "smudge"))
         self.git("read-tree", "--no-sparse-checkout", commit)
 
     def git(self, *args: str, paths: Iterable[bytes] = (), tree: Path | None = None) -> bytes:

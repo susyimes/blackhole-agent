@@ -403,6 +403,23 @@ A Git pricing timeout triggers one retry against the same commit, with a shared
 two-minute deadline across the retry's Git commands. The receipt records it in
 `expansion.pricing_retried`. A second timeout refuses the checkout.
 
+If the receipt lists `expansion.unavailable_blobs`, `expansion.repair_command`
+gives the arguments for recovering its pinned commit from surviving local worktrees.
+
+```bash
+blackhole-unbound repair-checkout-blobs <checkout_commit> --repo-path .
+```
+
+The command looks for each missing object ID in registered worktree indexes.
+A tracked regular file can supply the object under a different name. Git checks
+its literal bytes and built-in conversions, including line endings and `ident`.
+An exact match goes into the Git object store. Branches, indexes, and working
+files keep their contents. The command runs offline with external filters disabled.
+The JSON result identifies each recovered object's source and lists any remaining
+paths under `unavailable_blobs`. Exit code 1 means the repair is incomplete or
+encountered an error. Verified objects from a partial repair are available on
+the next run. After exit code 0, retry mission creation at the same commit.
+
 Worktree creation uses a dedicated 15-minute setup timeout. If Git reports a
 timeout after leaving the expected branch, commit, and clean tracked checkout,
 the mission continues from that verified worktree. Any genuine creation failure

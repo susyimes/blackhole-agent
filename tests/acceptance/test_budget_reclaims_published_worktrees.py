@@ -1,40 +1,25 @@
-"""Outcome probe: preventive storage reclaim removes only verified worktrees.
+"""Replay the original preventive-line checkout reclamation contract.
 
-When the next mission checkout would reach the preventive line,
-``authorize_mission_worktree`` removes the older completed published
-worktree with ``git worktree remove`` and without ``--force``. The newest
-clean completed worktree stays. A dirty completed worktree, an active
-mission, and a completed worktree that is not on ``origin/main`` stay.
-Below that line the same call removes nothing.
-
-The previous milestone authorizes the checkout and leaves every worktree
-on disk, so this probe reports passed=false. Both outcomes exit 0.
+Under pressure the older clean published checkout is removed without force.
+The newest, dirty, active and unpublished checkouts stay. With ample space
+the original policy retains every checkout.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import shutil
-import stat
 import subprocess
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from blackhole_agent.unbound import UnboundMission, mission_root, save_mission
 
 
 def _git(repo: Path, *arguments: str) -> str:
-    completed = subprocess.run(
-        ["git", *arguments],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
-    return (completed.stdout or "").strip()
+    return subprocess.check_output(["git", *arguments], cwd=repo, stderr=subprocess.PIPE,
+                                   encoding="utf-8", errors="replace").strip()
 
 
 def _init_repo(root: Path) -> Path:
@@ -93,30 +78,21 @@ def _make_mission(repo: Path, mission_id: str, created_at: str, *, status: str) 
 
 def _build(root: Path) -> dict[str, Path]:
     repo = _init_repo(root)
-    older = _make_mission(repo, "older", "2026-01-01T00:00:00Z", status="complete")
-    _git(repo, "push", "origin", "HEAD:main")
-    cache = older / "pkg" / "__pycache__"
+    paths = {"repo": repo}
+    for day, name in enumerate(("older", "newer", "dirty", "active", "local-only"), start=1):
+        workspace = _make_mission(repo, name, f"2026-01-{day:02}T00:00:00Z",
+                                  status="active" if name == "active" else "complete")
+        paths[name.replace("-", "_")] = workspace
+        if name != "local-only":
+            _git(repo, "push", "origin", "HEAD:main")
+    (paths["dirty"] / "stray.txt").write_text("unique leftover\n", encoding="utf-8")
+    cache = paths["older"] / "pkg" / "__pycache__"
     cache.mkdir(parents=True)
     (cache / "mod.pyc").write_bytes(b"pyc")
-    egg = older / "pkg.egg-info"
+    egg = paths["older"] / "pkg.egg-info"
     egg.mkdir()
     (egg / "PKG-INFO").write_text("Name: pkg\n", encoding="utf-8")
-    newer = _make_mission(repo, "newer", "2026-01-02T00:00:00Z", status="complete")
-    _git(repo, "push", "origin", "HEAD:main")
-    dirty = _make_mission(repo, "dirty", "2026-01-03T00:00:00Z", status="complete")
-    _git(repo, "push", "origin", "HEAD:main")
-    (dirty / "stray.txt").write_text("unique leftover\n", encoding="utf-8")
-    active = _make_mission(repo, "active", "2026-01-04T00:00:00Z", status="active")
-    _git(repo, "push", "origin", "HEAD:main")
-    local_only = _make_mission(repo, "local-only", "2026-01-05T00:00:00Z", status="complete")
-    return {
-        "repo": repo,
-        "older": older,
-        "newer": newer,
-        "dirty": dirty,
-        "active": active,
-        "local_only": local_only,
-    }
+    return paths
 
 
 def _observe(paths: dict[str, Path], receipt: dict) -> dict[str, object]:
@@ -146,29 +122,16 @@ def _observe(paths: dict[str, Path], receipt: dict) -> dict[str, object]:
 def _authorize(repo: Path, *, cap_bytes: int, preventive_bytes: int) -> dict:
     from blackhole_agent import storage_budget as budget
 
-    budget.CAP_BYTES = cap_bytes
-    budget.PREVENTIVE_BYTES = preventive_bytes
     home = repo.parent / "empty-home"
     temp = repo.parent / "empty-temp"
     home.mkdir(exist_ok=True)
     temp.mkdir(exist_ok=True)
-    previous = {key: os.environ.get(key) for key in ("TEMP", "TMP", "USERPROFILE", "HOME")}
-    os.environ["TEMP"] = str(temp)
-    os.environ["TMP"] = str(temp)
-    os.environ["USERPROFILE"] = str(home)
-    os.environ["HOME"] = str(home)
-    try:
-        return budget.authorize_mission_worktree(repo)
-    except budget.StorageBudgetRefusal as exc:
-        receipt = dict(exc.receipt)
-        receipt["refused"] = exc.reason
-        return receipt
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    with patch.dict(os.environ, TEMP=str(temp), TMP=str(temp), USERPROFILE=str(home), HOME=str(home)), \
+            patch.multiple(budget, CAP_BYTES=cap_bytes, PREVENTIVE_BYTES=preventive_bytes):
+        try:
+            return budget.authorize_mission_worktree(repo)
+        except budget.StorageBudgetRefusal as exc:
+            return {**exc.receipt, "refused": exc.reason}
 
 
 def _pressure(root: Path) -> dict[str, object]:
@@ -190,65 +153,34 @@ def _idle(root: Path) -> dict[str, object]:
 
 
 def _passed(pressure: dict[str, object], idle: dict[str, object]) -> bool:
+    kept = ("allowed", "newer_exists", "dirty_exists", "active_exists", "local_only_exists")
+    for case in (pressure, idle):
+        if any(case.get(key) is not True for key in kept):
+            return False
+        if case.get("stray_text") != "unique leftover\n" or case.get("forced_remove") is not False:
+            return False
     return (
-        pressure.get("allowed") is True
-        and pressure.get("older_exists") is False
-        and pressure.get("newer_exists") is True
-        and pressure.get("dirty_exists") is True
+        pressure.get("older_exists") is False
         and pressure.get("stray_exists") is True
-        and pressure.get("stray_text") == "unique leftover\n"
-        and pressure.get("active_exists") is True
-        and pressure.get("local_only_exists") is True
         and pressure.get("reclaimed_ids") == ["older"]
-        and pressure.get("forced_remove") is False
         and pressure.get("ancestor_refs") == ["origin/main"]
-        and idle.get("allowed") is True
         and idle.get("older_exists") is True
-        and idle.get("newer_exists") is True
-        and idle.get("dirty_exists") is True
-        and idle.get("stray_text") == "unique leftover\n"
-        and idle.get("active_exists") is True
-        and idle.get("local_only_exists") is True
         and idle.get("reclaimed_ids") == []
-        and idle.get("forced_remove") is False
     )
 
 
-def _rmtree(path: Path) -> None:
-    def _onerror(function, target, _exc_info) -> None:
-        try:
-            os.chmod(target, stat.S_IWRITE)
-            function(target)
-        except OSError:
-            pass
-
-    if path.exists():
-        shutil.rmtree(path, onerror=_onerror)
-
-
 def main() -> dict[str, object]:
-    scratch = Path(tempfile.mkdtemp(prefix="ba-budget-wt-"))
     observed: dict[str, object] = {"family": "budget-worktree-reclaim"}
     try:
-        pressure = _pressure(scratch / "pressure")
-        idle = _idle(scratch / "idle")
-        observed["pressure"] = pressure
-        observed["idle"] = idle
+        with tempfile.TemporaryDirectory(prefix="ba-budget-wt-") as scratch:
+            pressure = _pressure(Path(scratch) / "pressure")
+            idle = _idle(Path(scratch) / "idle")
+        observed.update(pressure=pressure, idle=idle)
         return {"passed": _passed(pressure, idle), "observed": observed}
     except Exception as exc:
         observed["error"] = f"{type(exc).__name__}: {exc}"
         return {"passed": False, "observed": observed}
-    finally:
-        _rmtree(scratch)
 
 
 if __name__ == "__main__":
-    try:
-        result = main()
-    except Exception as exc:
-        result = {
-            "passed": False,
-            "observed": {"family": "budget-worktree-reclaim", "error": f"{type(exc).__name__}: {exc}"},
-        }
-    print(json.dumps(result, sort_keys=True))
-    raise SystemExit(0)
+    print(json.dumps(main(), sort_keys=True))

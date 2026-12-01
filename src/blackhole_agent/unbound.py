@@ -3542,8 +3542,7 @@ def storage_budget(
     receipt: Path | None = typer.Option(None, "--receipt", help="Write the measurement receipt to this path."),
     additional_bytes: int = typer.Option(0, "--additional-bytes", help="Logical bytes the next output would add."),
     include_attributable: bool = typer.Option(
-        True,
-        "--include-attributable/--declared-roots-only",
+        True, "--include-attributable/--declared-roots-only",
         help="Include BA temp outputs and attributable Grok session directories.",
     ),
 ) -> None:
@@ -3551,23 +3550,24 @@ def storage_budget(
 
     from blackhole_agent.storage_budget import RepositoryStorage, govern_expansion
 
-    result = govern_expansion(
-        RepositoryStorage(repo_path, include_attributable),
-        additional_bytes=additional_bytes,
-        receipt_path=receipt,
-    )
-    console.print_json(
-        data={
-            "bytes_before": result["bytes_before"],
-            "bytes_after": result["bytes_after"],
-            "cap_bytes": result["cap_bytes"],
-            "preventive_bytes": result["preventive_bytes"],
-            "expansion": result["expansion"],
-            "cleanup_targets": result["cleanup_targets"],
-            "skipped": result["skipped"],
-            "size_kind": result["size_kind"],
-        }
-    )
+    result = govern_expansion(RepositoryStorage(repo_path, include_attributable),
+                              additional_bytes=additional_bytes, receipt_path=receipt)
+    fields = ("bytes_before", "bytes_after", "cap_bytes", "preventive_bytes",
+              "expansion", "cleanup_targets", "skipped", "size_kind")
+    console.print_json(data={key: result[key] for key in fields})
+
+
+@app.command(help="Recover missing Git blobs for a revision from registered local worktrees.")
+def repair_checkout_blobs(revision: str, repo_path: Path = typer.Option(Path("."), "--repo-path")) -> None:
+    from blackhole_agent.checkout_repair import repair_checkout_blobs as repair
+
+    try:
+        result = repair(repo_path, revision)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        detail = (getattr(error, "stderr", None) or b"").decode(errors="replace").strip()
+        result = {"ok": False, "error": detail or str(error)}
+    console.print_json(data=result)
+    raise typer.Exit(0 if result["ok"] else 1)
 
 
 @app.command(help="Restore a reaped orphaned continuous loop after login or reboot.")
