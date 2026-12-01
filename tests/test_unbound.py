@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from blackhole_agent.unbound import (
     TurnDecision,
     UnboundMission,
     build_turn_prompt,
+    continuous_loop_events_path,
     continuous_loop_state_path,
     create_mission,
     evaluate_milestone,
@@ -29,11 +31,21 @@ from blackhole_agent.unbound import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_host_temp(tmp_path_factory, monkeypatch):
+    """Mission admission inventories the host's scratch files while creating a checkout."""
+    scratch = str(tmp_path_factory.mktemp("unbound-host"))
+    for name in ("TEMP", "TMP", "TMPDIR"):
+        monkeypatch.setenv(name, scratch)
+    monkeypatch.setattr(tempfile, "tempdir", scratch)
+
+
 def git(repo: Path, *arguments: str) -> str:
     return subprocess.check_output(["git", *arguments], cwd=repo, text=True).strip()
 
 
-def init_repository(path: Path) -> None:
+def init_repository(path: Path) -> Path:
+    path.mkdir(exist_ok=True)
     git(path, "init", "-b", "main")
     git(path, "config", "user.name", "Blackhole Test")
     git(path, "config", "user.email", "blackhole@example.invalid")
@@ -41,6 +53,7 @@ def init_repository(path: Path) -> None:
     (path / "src" / "seed.py").write_text("VALUE = 1\n", encoding="utf-8")
     git(path, "add", ".")
     git(path, "commit", "-m", "seed")
+    return path
 
 
 def make_state(tmp_path: Path, **overrides) -> UnboundMission:
@@ -345,9 +358,7 @@ def test_unbound_kimi_turn_records_native_session_and_resumes(tmp_path, monkeypa
 
 
 def test_genesis_turn_can_define_the_mission_without_forcing_a_goal_at_start(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
+    repo = init_repository(tmp_path / "repo")
     state_path = create_mission(repo_path=repo, worktree_parent=tmp_path / "worktrees")
 
     def genesis_kernel(state, prompt, turn_dir, **kwargs):
@@ -373,9 +384,7 @@ def test_genesis_turn_can_define_the_mission_without_forcing_a_goal_at_start(tmp
 
 
 def test_genesis_rejects_repetitive_scalar_mission_and_blocks_after_three_attempts(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
+    repo = init_repository(tmp_path / "repo")
     missions = repo / ".blackhole-agent" / "unbound" / "missions"
     for index, level in enumerate(range(145, 151), start=1):
         history_path = missions / f"history-{level}" / "state.json"
@@ -442,9 +451,7 @@ def test_rejected_genesis_restores_workspace_before_the_next_turn():
 def test_interrupted_genesis_rollback_waits_for_its_checkout_and_resumes(tmp_path, pending, hardlinks):
     from blackhole_agent.genesis_rollback import GenesisRollback
 
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
+    repo = init_repository(tmp_path / "repo")
     source = repo / "src/seed.py"
     if pending:
         git(repo, "update-index", "--split-index")
@@ -502,9 +509,7 @@ rollback.GenesisRollback(Path(sys.argv[1]), Path(sys.argv[2]), subprocess.run).b
 def test_pending_file_replaces_rejected_directories_only_after_ignored_contents_are_clear(tmp_path):
     from blackhole_agent.genesis_rollback import GenesisRollback
 
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
+    repo = init_repository(tmp_path / "repo")
     source = repo / "src/seed.py"
     source.write_bytes(b"unfinished\0")
     (repo / ".git/info/exclude").write_text("private.note\n", encoding="utf-8")
@@ -546,9 +551,7 @@ def test_colocated_turn_keeps_its_backup_out_of_git_and_preserves_live_state(tmp
 
 
 def test_create_mission_recovers_when_worktree_add_times_out_after_clean_checkout(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
+    repo = init_repository(tmp_path / "repo")
     worktrees = tmp_path / "worktrees"
 
     def timeout_after_checkout(command, **kwargs):
@@ -611,125 +614,80 @@ def test_mission_turn_lock_preserves_live_owner(tmp_path):
     assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
 
 
-def test_continuous_loop_starts_new_genesis_missions_and_compounds_proven_heads(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
-    worktrees = tmp_path / "worktrees"
-    created_from = []
+def _run_test_loop(repo, runner, **options):
     waits = []
-    completed_heads = []
 
-    def recording_creator(**kwargs):
-        created_from.append(kwargs["target_branch"])
-        return create_mission(**kwargs)
-
-    def completing_runner(state_path, **kwargs):
-        state = load_mission(state_path)
-        workspace = Path(state.workspace_path)
-        capability = workspace / "src" / f"capability_{state.mission_id[-8:]}.py"
-        capability.write_text(f"MISSION_ID = {state.mission_id!r}\n", encoding="utf-8")
-        git(workspace, "add", str(capability))
-        git(workspace, "commit", "-m", f"complete {state.mission_id}")
-        state.status = "complete"
-        state.milestone_count = 1
-        state.last_milestone_head = git_head(workspace)
-        completed_heads.append(state.last_milestone_head)
-        save_mission(state_path, state)
-        return 0
-
-    def recording_waiter(seconds, stop_path):
+    def wait(seconds, stop_path):
         waits.append(seconds)
         return False
 
-    result = run_continuous_loop(
-        repo_path=repo,
-        interval_seconds=DEFAULT_CONTINUOUS_INTERVAL_SECONDS,
-        max_missions=2,
-        resume_latest=False,
-        worktree_parent=worktrees,
-        mission_creator=recording_creator,
-        mission_runner=completing_runner,
-        interval_waiter=recording_waiter,
+    code = run_continuous_loop(
+        repo_path=repo, worktree_parent=repo.parent / "worktrees", resume_latest=False,
+        interval_seconds=DEFAULT_CONTINUOUS_INTERVAL_SECONDS, interval_waiter=wait, mission_runner=runner, **options,
     )
-    loop_state = json.loads(continuous_loop_state_path(repo).read_text(encoding="utf-8"))
+    assert code == 0
+    return json.loads(continuous_loop_state_path(repo).read_bytes()), waits
 
-    assert result == 0
-    assert created_from[0] == "main"
-    assert created_from[1] == completed_heads[0]
+
+def _complete_milestone(state_path, **kwargs):
+    state = load_mission(state_path)
+    workspace = Path(state.workspace_path)
+    capability = workspace / "src" / f"capability_{state.mission_id[-8:]}.py"
+    capability.write_text(f"MISSION_ID = {state.mission_id!r}\n", encoding="utf-8")
+    git(workspace, "add", str(capability))
+    git(workspace, "commit", "-m", f"complete {state.mission_id}")
+    state.status = "complete"
+    state.milestone_count = 1
+    state.last_milestone_head = git_head(workspace)
+    save_mission(state_path, state)
+    return 0
+
+
+def test_continuous_loop_starts_new_genesis_missions_and_compounds_proven_heads(tmp_path):
+    repo = init_repository(tmp_path / "repo")
+    created_from, missions = [], []
+
+    def create(**kwargs):
+        created_from.append(kwargs["target_branch"])
+        missions.append(create_mission(**kwargs))
+        return missions[-1]
+
+    state, waits = _run_test_loop(repo, _complete_milestone, max_missions=2, mission_creator=create)
+    first, second = (load_mission(path).last_milestone_head for path in missions)
+    assert created_from == ["main", first] and state["lineage_ref"] == second
     assert waits == [1800]
-    assert loop_state["mission_count"] == 2
-    assert loop_state["run_count"] == 2
-    assert loop_state["lineage_ref"] == completed_heads[1]
-    assert loop_state["status"] == "stopped"
-    assert loop_state["stop_reason"] == "max_missions_reached"
+    assert state["mission_count"] == state["run_count"] == 2
+    assert state["status"] == "stopped" and state["stop_reason"] == "max_missions_reached"
 
 
 def test_continuous_loop_retries_failed_mission_creation(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
-    worktrees = tmp_path / "worktrees"
-    create_attempts = []
-    waits = []
+    repo = init_repository(tmp_path / "repo")
+    attempts = []
 
-    def flaky_creator(**kwargs):
-        create_attempts.append(kwargs["target_branch"])
-        if len(create_attempts) == 1:
+    def create(**kwargs):
+        attempts.append(kwargs["target_branch"])
+        if len(attempts) == 1:
             raise subprocess.TimeoutExpired(["git", "worktree", "add"], 900)
         return create_mission(**kwargs)
 
-    def completing_runner(state_path, **kwargs):
+    def finish(state_path, **kwargs):
         state = load_mission(state_path)
         state.status = "complete"
         save_mission(state_path, state)
         return 0
 
-    def recording_waiter(seconds, stop_path):
-        waits.append(seconds)
-        return False
-
-    result = run_continuous_loop(
-        repo_path=repo,
-        interval_seconds=DEFAULT_CONTINUOUS_INTERVAL_SECONDS,
-        max_missions=1,
-        resume_latest=False,
-        worktree_parent=worktrees,
-        mission_creator=flaky_creator,
-        mission_runner=completing_runner,
-        interval_waiter=recording_waiter,
-    )
-    loop_state = json.loads(continuous_loop_state_path(repo).read_text(encoding="utf-8"))
-    events = [
-        json.loads(line)
-        for line in (
-            repo / ".blackhole-agent" / "unbound" / "continuous-loop-events.jsonl"
-        )
-        .read_text(encoding="utf-8")
-        .splitlines()
-    ]
-    failure = next(
-        event
-        for event in events
-        if event["event"] == "continuous_loop.mission_create_failed"
-    )
-
-    assert result == 0
-    assert create_attempts == ["main", "main"]
-    assert waits == [1800]
-    assert loop_state["mission_count"] == 1
-    assert loop_state["mission_create_attempt_count"] == 2
-    assert loop_state["mission_create_failure_count"] == 1
-    assert loop_state["last_mission_create_error"] == ""
-    assert failure["error_type"] == "TimeoutExpired"
-    assert failure["base_ref"] == "main"
+    state, waits = _run_test_loop(repo, finish, max_missions=1, mission_creator=create)
+    events = [json.loads(line) for line in continuous_loop_events_path(repo).read_bytes().splitlines()]
+    failure = next(row for row in events if row["event"] == "continuous_loop.mission_create_failed")
+    assert attempts == ["main", "main"] and waits == [1800]
+    assert state["mission_count"] == state["mission_create_failure_count"] == 1
+    assert state["mission_create_attempt_count"] == 2 and state["last_mission_create_error"] == ""
+    assert failure["error_type"] == "TimeoutExpired" and failure["base_ref"] == "main"
 
 
 def test_publish_lineage_verifies_remote_head_and_requires_protected_path_ack(tmp_path):
-    repo = tmp_path / "repo"
+    repo = init_repository(tmp_path / "repo")
     remote = tmp_path / "remote.git"
-    repo.mkdir()
-    init_repository(repo)
     git(tmp_path, "init", "--bare", str(remote))
     commit_sha = git_head(repo)
 
@@ -758,76 +716,26 @@ def test_publish_lineage_verifies_remote_head_and_requires_protected_path_ack(tm
 
 
 def test_continuous_loop_retries_failed_publication_before_creating_another_mission(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
-    worktrees = tmp_path / "worktrees"
-    waits = []
-    publish_attempts = []
-    publish_ack_values = []
-
-    def completing_runner(state_path, **kwargs):
-        state = load_mission(state_path)
-        workspace = Path(state.workspace_path)
-        capability = workspace / "src" / "published_capability.py"
-        capability.write_text("PUBLISHED = True\n", encoding="utf-8")
-        git(workspace, "add", str(capability))
-        git(workspace, "commit", "-m", "complete publishable capability")
-        state.status = "complete"
-        state.milestone_count = 1
-        state.last_milestone_head = git_head(workspace)
-        save_mission(state_path, state)
-        return 0
+    repo = init_repository(tmp_path / "repo")
+    attempts = []
 
     def flaky_publisher(repo_path, commit_sha, remote, branch, **kwargs):
-        publish_attempts.append(commit_sha)
-        publish_ack_values.append(kwargs.get("operator_acknowledged"))
-        if len(publish_attempts) == 1:
+        attempts.append((commit_sha, kwargs["operator_acknowledged"]))
+        if len(attempts) == 1:
             raise RuntimeError("simulated remote failure")
-        return PublicationResult(
-            ok=True,
-            commit_sha=commit_sha,
-            remote=remote,
-            branch=branch,
-            remote_before="",
-            remote_after=commit_sha,
-            error="",
-            command=("git", "push"),
-        )
+        return PublicationResult(ok=True, commit_sha=commit_sha, remote=remote, branch=branch,
+                                 remote_before="", remote_after=commit_sha, error="", command=("git", "push"))
 
-    def recording_waiter(seconds, stop_path):
-        waits.append(seconds)
-        return False
-
-    result = run_continuous_loop(
-        repo_path=repo,
-        interval_seconds=DEFAULT_CONTINUOUS_INTERVAL_SECONDS,
-        max_missions=1,
-        resume_latest=False,
-        publish_remote="origin",
-        worktree_parent=worktrees,
-        mission_runner=completing_runner,
-        lineage_publisher=flaky_publisher,
-        interval_waiter=recording_waiter,
-    )
-    loop_state = json.loads(continuous_loop_state_path(repo).read_text(encoding="utf-8"))
-
-    assert result == 0
-    assert len(publish_attempts) == 2
-    assert publish_ack_values == [False, False]
-    assert waits == [1800]
-    assert loop_state["mission_count"] == 1
-    assert loop_state["publish_attempt_count"] == 2
-    assert loop_state["publish_count"] == 1
-    assert loop_state["pending_publish_ref"] == ""
-    assert loop_state["last_publish_error"] == ""
-    assert loop_state["last_published_ref"] == publish_attempts[-1]
+    state, waits = _run_test_loop(repo, _complete_milestone, max_missions=1, publish_remote="origin",
+                                 lineage_publisher=flaky_publisher)
+    assert attempts == [(state["last_published_ref"], False)] * 2 and waits == [1800]
+    assert state["mission_count"] == state["publish_count"] == 1
+    assert state["publish_attempt_count"] == 2
+    assert state["pending_publish_ref"] == state["last_publish_error"] == ""
 
 
 def test_execution_stage_turn_cannot_weaken_done_when_before_gating(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
+    repo = init_repository(tmp_path / "repo")
     state_path = create_mission(
         repo_path=repo,
         goal="Ship a real capability.",
@@ -858,9 +766,7 @@ def test_execution_stage_turn_cannot_weaken_done_when_before_gating(tmp_path):
 def test_kernel_death_records_structured_decision_instead_of_raising(tmp_path):
     from blackhole_agent.kernel_salvage import HARVESTED_GROK_402
 
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
+    repo = init_repository(tmp_path / "repo")
     state_path = create_mission(
         repo_path=repo,
         goal="Keep going after a kernel 402.",
@@ -939,9 +845,7 @@ def test_resolve_unbound_kernel_auto_fails_closed_with_skip_diagnostics():
 
 
 def test_create_mission_resolves_auto_kernel_and_records_resolution(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
+    repo = init_repository(tmp_path / "repo")
 
     state_path = create_mission(
         repo_path=repo,
@@ -968,9 +872,7 @@ def test_create_mission_resolves_auto_kernel_and_records_resolution(tmp_path):
 
 
 def test_create_mission_rejects_unknown_kernel(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    init_repository(repo)
+    repo = init_repository(tmp_path / "repo")
 
     with pytest.raises(ValueError, match="kernel must be one of"):
         create_mission(repo_path=repo, kernel="not-a-kernel", worktree_parent=tmp_path / "worktrees")

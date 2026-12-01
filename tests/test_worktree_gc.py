@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from blackhole_agent.unbound import (
-    PublicationResult,
+    load_mission,
     UnboundMission,
     continuous_loop_events_path,
     continuous_loop_state_path,
@@ -23,14 +23,7 @@ DEFAULT_OUTPUT_DIR = Path(".blackhole-agent/unbound")
 
 
 def _git(repo: Path, *arguments: str) -> str:
-    completed = subprocess.run(
-        ["git", *arguments],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return (completed.stdout or "").strip()
+    return subprocess.check_output(["git", *arguments], cwd=repo, text=True, stderr=subprocess.PIPE).strip()
 
 
 def _init_repo(tmp_path: Path) -> Path:
@@ -293,145 +286,60 @@ def test_unreadable_state_is_kept_and_reported(tmp_path: Path) -> None:
     assert report["kept"][0]["reason"].startswith("unreadable_state")
 
 
-def test_continuous_loop_runs_worktree_gc_after_publication(tmp_path: Path) -> None:
+def _publish_then_reclaim(tmp_path, reclaimer):
     repo = _init_repo(tmp_path)
-    calls: list[dict[str, object]] = []
+    receiver = tmp_path / "origin.git"
+    _git(repo, "init", "--bare", str(receiver))
+    _git(repo, "remote", "add", "origin", str(receiver))
 
-    def mission_creator(**kwargs) -> Path:
-        _make_mission(
-            repo,
-            "loop-m1",
-            status="active",
-            created_at="2026-01-01T00:00:00Z",
-            milestone=False,
-        )
-        return mission_root(repo, DEFAULT_OUTPUT_DIR) / "missions" / "loop-m1" / "state.json"
+    def create(**kwargs):
+        _make_mission(repo, "loop-m1", status="active", created_at="2026-01-01T00:00:00Z")
+        return mission_root(repo) / "missions" / "loop-m1" / "state.json"
 
-    def mission_runner(state_path: Path, **kwargs) -> int:
-        state_file = Path(state_path)
-        payload = json.loads(state_file.read_text(encoding="utf-8"))
-        payload["status"] = "complete"
-        state_file.write_text(json.dumps(payload), encoding="utf-8")
+    def finish(path, **kwargs):
+        state = load_mission(path)
+        state.status = "complete"
+        state.milestone_count = 1
+        save_mission(path, state)
         return 0
 
-    def lineage_publisher(repo_path: Path, commit_sha: str, remote: str, branch: str, **kwargs) -> PublicationResult:
-        return PublicationResult(
-            ok=True,
-            commit_sha=commit_sha,
-            remote=remote,
-            branch=branch,
-            remote_before="",
-            remote_after=commit_sha,
-            error="",
-            command=(),
-        )
-
-    def worktree_reclaimer(repo_path: Path, **kwargs) -> dict[str, object]:
-        calls.append({"repo_path": Path(repo_path), **kwargs})
-        return {
-            "ok": True,
-            "scanned": 1,
-            "reclaimed": [{"mission_id": "loop-m1", "removed": True}],
-            "kept": [],
-            "errors": [],
-            "pruned_missing": [],
-            "ancestor_refs": list(kwargs.get("ancestor_refs") or ()),
-        }
-
-    exit_code = run_continuous_loop(
-        repo_path=repo,
-        kernel="grok",
-        publish_remote="origin",
-        max_missions=1,
-        wait_first=False,
-        resume_latest=False,
-        worktree_gc_keep_recent=2,
-        mission_creator=mission_creator,
-        mission_runner=mission_runner,
-        lineage_publisher=lineage_publisher,
-        worktree_reclaimer=worktree_reclaimer,
-        interval_waiter=lambda seconds, stop_path: False,
+    result = run_continuous_loop(
+        repo_path=repo, kernel="grok", publish_remote="origin", max_missions=1, resume_latest=False,
+        worktree_gc_keep_recent=2, mission_creator=create, mission_runner=finish, worktree_reclaimer=reclaimer,
+        interval_waiter=lambda *_: False,
     )
+    assert result == 0
+    assert _git(receiver, "rev-parse", "main") == _git(repo, "rev-parse", "main")
+    assert not _git(repo, "for-each-ref", "refs/blackhole-agent/publications")
+    state = json.loads(continuous_loop_state_path(repo).read_bytes())
+    events = [json.loads(line) for line in continuous_loop_events_path(repo).read_bytes().splitlines()]
+    return state, events
 
-    assert exit_code == 0
-    assert len(calls) == 1, calls
-    assert calls[0]["keep_recent"] == 2
-    assert "main" in tuple(calls[0]["ancestor_refs"])
-    assert "origin/main" in tuple(calls[0]["ancestor_refs"])
 
-    loop_state = json.loads(continuous_loop_state_path(repo, DEFAULT_OUTPUT_DIR).read_text(encoding="utf-8"))
-    assert loop_state["worktree_gc_count"] == 1
-    assert loop_state["worktree_reclaimed_count"] == 1
-    assert loop_state["last_worktree_gc_error"] == ""
+def test_continuous_loop_runs_worktree_gc_after_publication(tmp_path: Path) -> None:
+    calls = []
 
-    events = [
-        json.loads(line)
-        for line in continuous_loop_events_path(repo, DEFAULT_OUTPUT_DIR)
-        .read_text(encoding="utf-8")
-        .splitlines()
-        if line.strip()
-    ]
-    gc_events = [event for event in events if event["event"] == "continuous_loop.worktree_gc"]
-    assert len(gc_events) == 1
-    assert gc_events[0]["trigger"] == "publication"
+    def reclaim(repo_path, **kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "scanned": 1, "reclaimed": [{"mission_id": "loop-m1", "removed": True}]}
+
+    state, events = _publish_then_reclaim(tmp_path, reclaim)
+    assert len(calls) == 1 and calls[0]["keep_recent"] == 2
+    assert {"main", "origin/main"} <= set(calls[0]["ancestor_refs"])
+    assert state["worktree_gc_count"] == state["worktree_reclaimed_count"] == 1
+    assert state["last_worktree_gc_error"] == ""
+    gc_events = [row for row in events if row["event"] == "continuous_loop.worktree_gc"]
+    assert len(gc_events) == 1 and gc_events[0]["trigger"] == "publication"
     assert gc_events[0]["reclaimed_ids"] == ["loop-m1"]
 
 
 def test_continuous_loop_gc_failure_never_breaks_the_loop(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
-
-    def mission_creator(**kwargs) -> Path:
-        _make_mission(repo, "loop-m1", status="active", created_at="2026-01-01T00:00:00Z", milestone=False)
-        return mission_root(repo, DEFAULT_OUTPUT_DIR) / "missions" / "loop-m1" / "state.json"
-
-    def mission_runner(state_path: Path, **kwargs) -> int:
-        state_file = Path(state_path)
-        payload = json.loads(state_file.read_text(encoding="utf-8"))
-        payload["status"] = "complete"
-        state_file.write_text(json.dumps(payload), encoding="utf-8")
-        return 0
-
-    def lineage_publisher(repo_path: Path, commit_sha: str, remote: str, branch: str, **kwargs) -> PublicationResult:
-        return PublicationResult(
-            ok=True,
-            commit_sha=commit_sha,
-            remote=remote,
-            branch=branch,
-            remote_before="",
-            remote_after=commit_sha,
-            error="",
-            command=(),
-        )
-
-    def broken_reclaimer(repo_path: Path, **kwargs) -> dict[str, object]:
+    def broken_reclaimer(repo_path, **kwargs):
         raise RuntimeError("gc exploded")
 
-    exit_code = run_continuous_loop(
-        repo_path=repo,
-        kernel="grok",
-        publish_remote="origin",
-        max_missions=1,
-        wait_first=False,
-        resume_latest=False,
-        mission_creator=mission_creator,
-        mission_runner=mission_runner,
-        lineage_publisher=lineage_publisher,
-        worktree_reclaimer=broken_reclaimer,
-        interval_waiter=lambda seconds, stop_path: False,
-    )
-
-    assert exit_code == 0
-    loop_state = json.loads(continuous_loop_state_path(repo, DEFAULT_OUTPUT_DIR).read_text(encoding="utf-8"))
-    assert loop_state["worktree_gc_count"] == 0
-    assert loop_state["last_worktree_gc_error"] == "gc exploded"
-    events = [
-        json.loads(line)
-        for line in continuous_loop_events_path(repo, DEFAULT_OUTPUT_DIR)
-        .read_text(encoding="utf-8")
-        .splitlines()
-        if line.strip()
-    ]
-    assert any(event["event"] == "continuous_loop.worktree_gc_failed" for event in events)
+    state, events = _publish_then_reclaim(tmp_path, broken_reclaimer)
+    assert state["worktree_gc_count"] == 0 and state["last_worktree_gc_error"] == "gc exploded"
+    assert any(row["event"] == "continuous_loop.worktree_gc_failed" for row in events)
 
 
 def test_local_lineage_is_not_enough_when_remote_is_behind(tmp_path: Path) -> None:

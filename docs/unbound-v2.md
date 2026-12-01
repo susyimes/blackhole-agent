@@ -387,9 +387,13 @@ branch tip or its observed absence. A verified delivery succeeds even if the
 reply was lost. A transport failure keeps `pending_publish_ref` for the next
 interval. An observed competing branch change clears that pending publication.
 With multiple push URLs, the publisher checks that Git can select each URL
-individually before the first push. Earlier destinations may already have
-accepted the commit when a later destination refuses it. Success requires
-every destination to advertise the published commit.
+individually before the first push. The saved review holds the exact release
+commit under a local Git ref, so garbage collection can run between attempts.
+A replacement clone with the same review can recover that commit from a
+receiver that already has it, even if its branch has advanced. The publisher
+releases its local ref after verifying that every destination contains the
+reviewed commit. If the commit is unavailable from both the publisher and the
+receivers, publication stops and reports the missing commit ID.
 
 Before creating a mission branch, the storage budget resolves the target commit
 and prices its full tracked checkout with Git's line-ending, encoding, and ident

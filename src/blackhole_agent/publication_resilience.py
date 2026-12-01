@@ -8,7 +8,8 @@ import re
 import subprocess
 import tempfile
 import uuid
-from dataclasses import asdict, dataclass
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable
@@ -22,7 +23,8 @@ from blackhole_agent.capability_compounder import (
     save_ledger,
     utc_now_iso,
 )
-from blackhole_agent.file_guard import atomic_write_json
+from blackhole_agent.file_guard import atomic_write_json, file_guard
+from blackhole_agent.protected_paths import evaluate_candidate_protected_paths
 from blackhole_agent.kernel_leftover import leftover_marker_ids
 from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 
@@ -125,6 +127,23 @@ def is_http_transport_abort(error: str) -> bool:
 
 
 @dataclass(frozen=True)
+class PublicationResult:
+    """Result of publishing one proven lineage commit to a remote branch."""
+
+    ok: bool
+    commit_sha: str
+    remote: str
+    branch: str
+    remote_before: str
+    remote_after: str
+    error: str
+    command: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class PublicationReceiver:
     target: str
     read_url: str | None  # None reads through the named remote and its upload-pack settings.
@@ -140,6 +159,7 @@ class PublicationReview:
     receivers: tuple[str, ...]
     before: tuple[str, ...]
     delivered: int = 0
+    pin_id: str = ""
 
     @classmethod
     def load(cls, path: Path) -> PublicationReview | None:
@@ -147,16 +167,49 @@ class PublicationReview:
             saved = json.loads(path.read_bytes())
         except FileNotFoundError:
             return None
-        review = cls(saved["source"], saved["tip"], tuple(saved["receivers"]), tuple(saved["before"]), saved["delivered"])
+        review = cls(saved["source"], saved["tip"], tuple(saved["receivers"]), tuple(saved["before"]),
+                     saved["delivered"], saved.get("pin_id", ""))
         oids = [review.source, review.tip, *(head for head in review.before if head != "")]
         if (len(review.receivers) != len(review.before) or type(review.delivered) is not int
                 or not 0 <= review.delivered <= len(review.before)
+                or not re.fullmatch(r"(?:[0-9a-f]{64})?", review.pin_id)
                 or any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in oids)):
             raise ValueError("Invalid publication review")
         return review
 
     def save(self, path: Path) -> None:
         atomic_write_json(path, asdict(self))
+
+    def update_pin(self, repo: Path, command_runner: Callable[..., Any], *, delete: bool = False) -> None:
+        """Keep this review's commit graph alive until every receiving branch is verified."""
+        from blackhole_agent.unbound import run_command
+
+        ref = f"refs/blackhole-agent/publications/{self.pin_id}"
+        if delete:
+            # A finished review may be replayed after its local pin was released.
+            exists = run_command(["git", "show-ref", "--verify", "--quiet", ref], cwd=repo,
+                                 command_runner=command_runner, check=False)
+            if exists.returncode == 1:
+                return
+        update = ["-d", ref, self.tip] if delete else [ref, self.tip]
+        run_command(["git", "update-ref", "--no-deref", *update], cwd=repo, command_runner=command_runner)
+
+    def recover_tip(self, repo: Path, remote: str, branch: str, receivers: list[PublicationReceiver],
+                    heads: tuple[str, ...], command_runner: Callable[..., Any]) -> str:
+        """An older receipt or replacement clone can recover the exact merge from a receiving branch."""
+        from blackhole_agent.unbound import git_commit_exists
+
+        if git_commit_exists(repo, self.tip, command_runner=command_runner):
+            return ""
+        for receiver, head in zip(receivers, heads):
+            if not head:
+                continue
+            error = acquire_receiver_head(repo, remote, branch, head, receiver.read_url, command_runner)
+            if error:
+                return error
+            if git_commit_exists(repo, self.tip, command_runner=command_runner):
+                return ""
+        return f"{STALE_PUBLICATION}: saved release tip {self.tip} is unavailable"
 
     @staticmethod
     def path_for(mission_state: Path, remote: str, branch: str) -> Path:
@@ -337,6 +390,181 @@ def deliver_reviewed_ref(
         retried = True
 
 
+def publish_lineage(
+    repo_path: Path,
+    commit_sha: str,
+    remote: str,
+    branch: str,
+    *,
+    command_runner: Callable[..., Any] = subprocess.run,
+    operator_acknowledged: bool = False,
+    review_path: Path | None = None,
+) -> PublicationResult:
+    """Serialize ownership of a durable review through delivery and release of its Git ref."""
+    if review_path is not None:
+        review_path.parent.mkdir(parents=True, exist_ok=True)
+    with file_guard(review_path) if review_path is not None else nullcontext():
+        return _publish_lineage(repo_path, commit_sha, remote, branch, command_runner, operator_acknowledged, review_path)
+
+
+def _publish_lineage(repo_path: Path, commit_sha: str, remote: str, branch: str, command_runner: Callable[..., Any],
+                     operator_acknowledged: bool, review_path: Path | None) -> PublicationResult:
+    from blackhole_agent.unbound import remote_branch_head, remote_head_is_fast_forward, run_command
+
+    remote_before = ""
+    command: tuple[str, ...] = ()
+
+    def receipt(error: str = "", after: str = "") -> PublicationResult:
+        return PublicationResult(
+            ok=not error, commit_sha=commit_sha, remote=remote, branch=branch,
+            remote_before=remote_before, remote_after=after, error=error, command=command,
+        )
+
+    try:
+        review = PublicationReview.load(review_path) if review_path is not None else None
+    except (ValueError, TypeError, KeyError):
+        return receipt(f"{STALE_PUBLICATION}: invalid saved receiver review")
+    if review:
+        commit_sha = review.source
+    else:
+        revision = run_command(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{commit_sha.strip()}^{{commit}}"],
+            cwd=repo_path, command_runner=command_runner, check=False,
+        )
+        if not commit_sha.strip() or revision.returncode:
+            return receipt(f"Lineage commit does not exist: {commit_sha}")
+        commit_sha = revision.stdout.strip()
+    try:
+        receivers = publication_receivers(repo_path, remote, command_runner)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return receipt(str(exc) or "Unable to resolve Git push destinations")
+
+    receiver_ids = PublicationReview.identify(receivers) if review_path is not None else ()
+    if review and review.receivers != receiver_ids:
+        return receipt(f"{STALE_PUBLICATION}: saved receiver set changed")
+
+    def read_heads() -> tuple[tuple[str, ...], str]:
+        heads = []
+        for receiver in receivers:
+            head, error = remote_branch_head(
+                repo_path, remote, branch, command_runner=command_runner, push_url=receiver.read_url,
+            )
+            if error:
+                return (), error
+            heads.append(head)
+        return tuple(heads), ""
+
+    current, error = read_heads()
+    if error:
+        return receipt(error)
+    before = review.before if review else current
+    remote_before = before[0]
+    publish_sha = review.tip if review else commit_sha
+
+    def fast_forward(head: str, tip: str) -> bool:
+        return remote_head_is_fast_forward(repo_path, head, tip, command_runner=command_runner)
+
+    if review:
+        error = review.recover_tip(repo_path, remote, branch, receivers, current, command_runner)
+        if error:
+            return receipt(error)
+        if not fast_forward(commit_sha, publish_sha):
+            return receipt(f"{STALE_PUBLICATION}: saved release tip no longer descends from {commit_sha}")
+
+    def contains_release(index: int, head: str) -> tuple[bool, str]:
+        return receiver_contains_release(repo_path, remote, branch, receivers[index], head, publish_sha, command_runner)
+
+    pending = set()
+    for index, (head, approved) in enumerate(zip(current, before)):
+        if head == publish_sha:
+            continue
+        expected = publish_sha if review and index < review.delivered else approved
+        if review is None or head != expected:
+            delivered, error = contains_release(index, head)
+            if error:
+                return receipt(error)
+            if delivered:
+                continue
+        if head != expected:
+            return receipt(f"{STALE_PUBLICATION}: destination {index + 1} expected "
+                           f"{expected or '(missing)'}, observed {head or '(missing)'}")
+        pending.add(index)
+    if review is None and any(not fast_forward(current[index], publish_sha) for index in pending):
+        # Once reconciliation is needed, include every head in the same reviewed tip.
+        for head in dict.fromkeys(current):
+            if fast_forward(head, publish_sha):
+                continue
+            if fast_forward(publish_sha, head):
+                publish_sha = head
+                continue
+            try:
+                merged = integrate_clean_divergence(repo_path, head, publish_sha, command_runner=command_runner)
+            except ValueError as exc:
+                return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: capabilities/ledger.json: {exc}")
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                return receipt(f"Unable to integrate receiving history: {exc}")
+            if not merged:
+                return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: {head} is not a fast-forward ancestor of {publish_sha}")
+            publish_sha = merged
+        pending = {index for index, head in enumerate(current) if head != publish_sha}
+    for head in dict.fromkeys(before[index] for index in sorted(pending)):
+        if not fast_forward(head, publish_sha):
+            return receipt(f"{REMOTE_HEAD_MISMATCH_PREFIX}: {head} is not a fast-forward ancestor of {publish_sha}")
+        if head:
+            protected = evaluate_candidate_protected_paths(
+                target_repo_path=repo_path, candidate_repo_path=repo_path,
+                target_before=head, candidate_head=publish_sha,
+                operator_acknowledged=operator_acknowledged, command_runner=command_runner,
+            )
+            if protected.blocked:
+                detail = f": {', '.join(protected.touched)}" if protected.touched else ""
+                return receipt(protected.reason + detail)
+
+    if review_path is not None and pending:
+        review = review or PublicationReview(commit_sha, publish_sha, receiver_ids, before)
+        needs_save = not review.pin_id
+        if needs_save:
+            # Stable across a crash before the first save. The receipt carries the ID if it is moved.
+            review = replace(review, pin_id=sha256(os.fsencode(os.path.normcase(review_path.resolve()))).hexdigest())
+        try:
+            review.update_pin(repo_path, command_runner)
+            if needs_save:
+                review.save(review_path)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            return receipt(f"Unable to retain reviewed release: {exc}")
+    primary = current[0]
+    for index, (receiver, approved) in enumerate(zip(receivers, before)):
+        if index in pending:
+            command, observed, error = deliver_reviewed_ref(
+                repo_path, remote, branch, receiver, approved, publish_sha, command_runner,
+            )
+            if error:
+                if len(receivers) > 1:
+                    return receipt(f"{error} (destination {index + 1} of {len(receivers)})")
+                return receipt(error, observed)
+            if index == 0:
+                primary = observed
+        if review is not None and index >= review.delivered:
+            review = replace(review, delivered=index + 1)
+            review.save(review_path)
+    if len(receivers) > 1:
+        after, error = read_heads()
+        if error:
+            return receipt(error)
+        for index, head in enumerate(after):
+            delivered, error = contains_release(index, head)
+            if not delivered:
+                return receipt(error or f"{STALE_PUBLICATION}: destination {index + 1} lacks {publish_sha}, "
+                               f"observed {head or '(missing)'}")
+        primary = after[0]
+    if review is not None and review.pin_id:
+        try:
+            review.update_pin(repo_path, command_runner, delete=True)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            return receipt(f"Unable to release publication pin: {exc}", after=primary)
+    return receipt(after=primary)
+
+
 def apply_publication_failure(loop_state: dict[str, Any], error: str) -> dict[str, Any]:
     """Record a failed publish; a terminal refusal must not retry forever."""
 
@@ -459,7 +687,7 @@ def builtin_publication_resilience_proof() -> dict[str, Any]:
         _prepare_exhausted_catalog,
         bind_gate_passing_successor,
     )
-    from blackhole_agent.unbound import publish_lineage, remote_head_is_fast_forward
+    from blackhole_agent.unbound import remote_head_is_fast_forward
 
     pending = {"pending_publish_ref": "abc", "pending_publish_mission_id": "m1"}
     mismatch = f"{REMOTE_HEAD_MISMATCH_PREFIX}: abc is not a fast-forward ancestor of def"

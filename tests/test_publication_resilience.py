@@ -59,9 +59,7 @@ def test_registry_refuses_ambiguous_or_invalid_merge(base, peer, mission, reason
 
 
 def test_reviews_each_receiving_branch_before_any_push(tmp_path):
-    writer = tmp_path / "writer"
-    writer.mkdir()
-    init_repository(writer)
+    writer = init_repository(tmp_path / "writer")
 
     def git(*args, cwd=writer):
         return subprocess.check_output(["git", *args], cwd=cwd, text=True, stderr=subprocess.PIPE).strip()
@@ -86,6 +84,21 @@ def test_reviews_each_receiving_branch_before_any_push(tmp_path):
     approved = publish_lineage(writer, target, "both", "main", operator_acknowledged=True)
     assert approved.ok and approved.remote_after == target
     assert all(git("rev-parse", "refs/heads/main", cwd=repo) == target for repo in (primary, secondary))
+
+
+def test_failed_review_pin_leaves_receiver_untouched(tmp_path):
+    writer = init_repository(tmp_path / "writer")
+    receiver = tmp_path / "receiver.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(receiver)], check=True)
+    # The local reference transaction fails before the publisher can offer a release.
+    hook = writer / ".git/hooks/reference-transaction"
+    hook.write_bytes(b'#!/bin/sh\ntest "$1" != prepared\n')
+    hook.chmod(0o755)
+    review = tmp_path / "review.json"
+    result = publish_lineage(writer, "HEAD", str(receiver), "main", review_path=review)
+    assert not result.ok and "Unable to retain reviewed release" in result.error
+    assert not result.command and not review.exists()
+    assert not subprocess.check_output(["git", "for-each-ref", "refs/heads"], cwd=receiver)
 
 
 HANDSHAKE = "schannel: failed to receive handshake, SSL/TLS connection failed"
