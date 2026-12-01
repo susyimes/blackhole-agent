@@ -149,10 +149,10 @@ def failure_output_writer(turn_dir: Path) -> FailureOutputWriter:
 @contextmanager
 def observe_pytest_validation(command: str, environment: dict[str, str], receipt: dict[str, Any]):
     """Capture phase reports from the exact replay subprocess, even without a terminal summary."""
-    from blackhole_agent.promotion_replay import _pytest_files
+    from blackhole_agent.promotion_replay import _pytest_selection
     from blackhole_agent.suite_shards import stalled_pytest_case
 
-    if replay_failure_archive.get() is None or not _pytest_files(command):
+    if replay_failure_archive.get() is None or not _pytest_selection(command):
         yield environment
         return
     with ExitStack() as scratch:

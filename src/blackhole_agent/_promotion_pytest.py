@@ -233,7 +233,7 @@ def main(request):
                  "--continue-on-collection-errors", "-o", "addopts="]
         if not cases.rows:
             args.append("--collect-only")
-    code = pytest.main([*args, "--", *request["files"]], plugins=[cases])
+    code = pytest.main([*args, *request["filters"], "--", *request["targets"]], plugins=[cases])
     output.write_text(json.dumps(cases.results()), encoding="ascii")
     return code
 
