@@ -72,12 +72,13 @@ from blackhole_agent.promotion_replay import retain_rejected_pytest_snapshot
 from blackhole_agent.protected_paths import evaluate_candidate_protected_paths
 from blackhole_agent.soul import read_soul_snapshot, render_soul_layer
 from blackhole_agent.validation_replay import (
+    VALIDATION_REPLAY_TIMEOUT_SECONDS,
     VALIDATION_TAIL_CHARS,
-    WITNESS_TIMEOUT_SECONDS,
     observe_pytest_validation,
     read_validation_tail,
+    replay_clock,
     replay_failure_archive,
-    reproduce_resilient,
+    reproduce_resilient as reproduce_validation,
 )
 from blackhole_agent.capability_compounder import (
     CONTEXT_ONLY_OUTCOME_KINDS,
@@ -1425,7 +1426,6 @@ def successful_validation(validation: tuple[dict[str, Any], ...]) -> bool:
     )
 
 
-VALIDATION_REPLAY_TIMEOUT_SECONDS = 300
 BEHAVIOR_ACCEPTANCE_COMMAND = "controller:behavior-acceptance"
 
 
@@ -1566,7 +1566,7 @@ def _use_cmd_for_unclassified(command: str, workspace: Path, environment: dict[s
         # shell for such a chain only if it actually supplies the head (e.g. an alias).
         # The lookup receives only the name and never evaluates the validation text.
         if lookup := _agent_shell_argv():
-            remaining = deadline - time.monotonic()
+            remaining = deadline - replay_clock()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(command, 0)
             discovery = run_captured_process(
@@ -1638,7 +1638,7 @@ def replay_validation_command(
 
     shell_fallback = False
     try:
-        deadline = time.monotonic() + timeout
+        deadline = replay_clock() + timeout
         overlay, run_command = split_posix_env_prefix(command) or (None, command)
         if durable_root is not None:
             overlay = {OVERLAY_ENV: str(durable_root), **(overlay or {})}
@@ -1651,7 +1651,7 @@ def replay_validation_command(
                 # Once any statement runs, retrying the text may repeat effects or hide its first failure.
                 argv = _agent_shell_argv()
                 shell_fallback = argv is not None
-            remaining = deadline - time.monotonic()
+            remaining = deadline - replay_clock()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(command, timeout)
             native_shell = argv is None
@@ -1690,26 +1690,6 @@ def replay_validation_command(
         if isinstance(value, str):
             receipt[key] = value[-VALIDATION_TAIL_CHARS:]
     return receipt
-
-
-def reproduce_validation(
-    workspace: Path,
-    validation: tuple[dict[str, Any], ...],
-    *,
-    timeout: float = VALIDATION_REPLAY_TIMEOUT_SECONDS,
-    command_runner: Callable[..., Any] = subprocess.run,
-    turn_dir: Path | None = None,
-) -> list[dict[str, Any]]:
-    """Replay reported successful validations with the workspace toolchain."""
-
-    return reproduce_resilient(
-        workspace,
-        validation,
-        timeout=timeout,
-        witness_timeout=min(timeout, WITNESS_TIMEOUT_SECONDS),
-        command_runner=command_runner,
-        turn_dir=turn_dir,
-    )
 
 
 def _workspace_goal_check(workspace: Path, script: str, timeout: int) -> dict[str, Any] | None:

@@ -9,7 +9,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import replace
@@ -18,6 +17,20 @@ from typing import Any, BinaryIO, Callable, Sequence
 
 from blackhole_agent import validation_env
 from blackhole_agent.capability_compounder import legacy_pipeline_was_used
+
+# Windows process waits charge only awake time. Use the same clock for the batch and shell setup.
+if os.name == "nt":
+    import ctypes
+
+    _query_awake_ticks = ctypes.WinDLL("kernel32").QueryUnbiasedInterruptTime
+    _query_awake_ticks.argtypes = (ctypes.POINTER(ctypes.c_ulonglong),)
+
+    def replay_clock() -> float:
+        ticks = ctypes.c_ulonglong()
+        _query_awake_ticks(ctypes.byref(ticks))
+        return ticks.value / 10_000_000
+else:
+    from time import monotonic as replay_clock
 
 VALIDATION_REPLAY_FAILED = "validation_replay_failed"
 VALIDATION_REPLAY_RESILIENCE_ID = "capability.validation-replay-resilience"
@@ -28,6 +41,7 @@ _GROWTH_PROOF_INVOCATION = re.compile(
     rf"[ \t]+-m[ \t]+{re.escape(GROWTH_MODULE_MARKER)}[ \t]+"
     r"[a-z0-9]+(?:-[a-z0-9]+)*(?P<suffix>-proof)[ \t]*",
 )
+VALIDATION_REPLAY_TIMEOUT_SECONDS = 300
 WITNESS_TIMEOUT_SECONDS = 30
 # Keep the old five-command runtime allowance, without a command count cutoff.
 BATCH_TIMEOUT_MULTIPLIER = 5
@@ -181,8 +195,8 @@ def reproduce_resilient(
     workspace: Path,
     validation: Sequence[dict[str, Any]],
     *,
-    timeout: float = 300,
-    witness_timeout: float = WITNESS_TIMEOUT_SECONDS,
+    timeout: float = VALIDATION_REPLAY_TIMEOUT_SECONDS,
+    witness_timeout: float | None = None,
     command_runner: Callable[..., Any] = subprocess.run,
     turn_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -194,7 +208,9 @@ def reproduce_resilient(
                 and str(item.get("command") or "").strip()]
     if not commands:
         return []
-    deadline = time.monotonic() + timeout * BATCH_TIMEOUT_MULTIPLIER
+    if witness_timeout is None:
+        witness_timeout = min(timeout, WITNESS_TIMEOUT_SECONDS)
+    deadline = replay_clock() + timeout * BATCH_TIMEOUT_MULTIPLIER
     archive = failure_output_writer(turn_dir) if turn_dir is not None else None
     locked = (workspace / "uv.lock").is_file()
     setup_error = ""
@@ -206,7 +222,7 @@ def reproduce_resilient(
             setup_error = ready.get("sync_error") or f"Missing development tools: {', '.join(ready['missing_tools'])}"
 
     def attempt(command: str, per_attempt_timeout: float, *, retain: bool = True) -> dict[str, Any]:
-        remaining = min(per_attempt_timeout, deadline - time.monotonic())
+        remaining = min(per_attempt_timeout, deadline - replay_clock())
         if remaining > 0 and not setup_error:
             token = replay_failure_archive.set(archive if retain else None)
             try:
@@ -226,18 +242,14 @@ def reproduce_resilient(
     with tempfile.TemporaryDirectory(prefix="blackhole-validation-state-") as state_dir:
         for command in commands:
             witness = derived_witness_command(command) if not setup_error else ""
+            if witness and (receipt := attempt(witness, witness_timeout, retain=False))["ok"]:
+                receipt.update(original_command=command, witnessed=True)
+            else:
+                receipt = attempt(command, timeout)
+                receipt["witnessed"] = False
             if witness:
-                witnessed = attempt(witness, witness_timeout, retain=False)
-                if witnessed.get("ok"):
-                    replays.append({
-                        **witnessed, "original_command": command, "witnessed": True, "derived_witness": witness,
-                    })
-                    continue
-            original = attempt(command, timeout)
-            original["witnessed"] = False
-            if witness:
-                original["derived_witness"] = witness
-            replays.append(original)
+                receipt["derived_witness"] = witness
+            replays.append(receipt)
     return replays
 
 
