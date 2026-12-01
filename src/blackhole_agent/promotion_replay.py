@@ -61,34 +61,44 @@ def _failed_tests(checks: list[dict]) -> list[tuple[str, str]]:
 
 
 @contextmanager
-def _checkout(repo: Path, revision: str, timeout: float, *, candidate_tree: str | None = None,
-              deadline: float = float("inf")):
-    if not isinstance(revision, str) or not _OBJECT_ID.fullmatch(revision):
-        raise ValueError("missing full commit ID in promotion receipt")
+def _replay_clone(repo: Path, deadline: float):
     with tempfile.TemporaryDirectory(prefix="blackhole-promotion-") as directory:
         scratch = Path(directory).resolve()
         tree = scratch / "checkout"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PYTHON"))
                and k not in {"VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST"}}
-        def git(cwd, *args, timeout=120):
+
+        def git(*args, cwd=tree, timeout=120):
             result = run_captured_process(["git", "-c", "core.longpaths=true", *args], cwd=cwd, env=env,
                                           timeout=min(timeout, deadline - time.monotonic()))
             result.check_returncode()
             return result.stdout.strip()
 
-        git(repo, "clone", "--quiet", "--local", "--shared", "--no-checkout", "--no-tags", "--origin", "origin",
-             "--single-branch", "--", str(repo), str(tree))
-        git(tree, "remote", "remove", "origin")
+        git("clone", "--quiet", "--local", "--shared", "--no-checkout", "--no-tags", "--origin", "origin",
+            "--single-branch", "--", str(repo), str(tree), cwd=repo)
+        git("remote", "remove", "origin")
+        yield tree, env, git
+
+
+def _replay_commit(git, tree: str, parent: str) -> str:
+    return git("-c", "user.name=Replay", "-c", "user.email=replay@example.invalid", "-c", "commit.gpgSign=false",
+               "commit-tree", tree, "-p", parent, "-m", "Temporary validation replay")
+
+
+@contextmanager
+def _checkout(repo: Path, revision: str, timeout: float, *, candidate_tree: str | None = None,
+              deadline: float = float("inf")):
+    if not isinstance(revision, str) or not _OBJECT_ID.fullmatch(revision):
+        raise ValueError("missing full commit ID in promotion receipt")
+    with _replay_clone(repo, deadline) as (tree, env, git):
+        scratch = tree.parent
         checkout = revision
         if candidate_tree is not None:
-            if git(tree, "cat-file", "-t", candidate_tree) != "tree":
+            if git("cat-file", "-t", candidate_tree) != "tree":
                 raise ValueError("missing candidate tree in validation receipt")
-            checkout = git(tree, "-c", "user.name=Replay", "-c", "user.email=replay@example.invalid",
-                            "-c", "commit.gpgSign=false", "commit-tree", candidate_tree, "-p", revision,
-                            "-m", "Temporary validation replay")
-        git(tree, "-c", f"core.hooksPath={scratch / 'no-hooks'}",
-             "-c", f"checkout.workers={min(4, os.cpu_count() or 1)}", "checkout", "--quiet", "--detach", checkout,
-             timeout=_CHECKOUT_TIMEOUT)
+            checkout = _replay_commit(git, candidate_tree, revision)
+        git("-c", f"core.hooksPath={scratch / 'no-hooks'}", "-c", f"checkout.workers={min(4, os.cpu_count() or 1)}",
+            "checkout", "--quiet", "--detach", checkout, timeout=_CHECKOUT_TIMEOUT)
         python = None
         if (tree / "uv.lock").is_file():
             python = sync_locked_environment(tree, scratch, env, min(timeout, deadline - time.monotonic()),
@@ -441,10 +451,25 @@ def _run_deferred_checks(repo: Path, baseline: str, candidate: str, replays: lis
     return {"ok": all(check["status"] == "passed" for check in checks), "candidate_tree": candidate, "checks": checks}
 
 
-def _unbound_context(replays: list[dict]) -> tuple[_CheckSelection, list[dict]]:
+def _archived_call(checks, node):
+    for check in checks:
+        if not check.get("returncode") or check.get("timed_out"):
+            continue
+        for report in check.get("pytest_failures") or ():
+            if report.get("phase") == "call" and report.get("nodeid") == node:
+                return node, report
+        for kind, row in _failed_tests([check]):
+            if kind == "call" and (row == node or row.startswith(node + " - ")):
+                return row, {}
+    return None
+
+
+def _unbound_context(replays: list[dict], node: str = "") -> tuple[_CheckSelection, list[dict]]:
     for row in replays:
         if selection := _failed_pytest_selection(row):
-            return selection, [{**row, "returncode": row["reproduced_exit_code"]}]
+            checks = [{**row, "returncode": row["reproduced_exit_code"]}]
+            if not node or (node.partition("::")[0] in selection.files and _archived_call(checks, node)):
+                return selection, checks
     raise ValueError("no failed standalone pytest replay with supported test selectors in receipt")
 
 
@@ -459,6 +484,94 @@ def _failed_pytest_selection(row: dict) -> _CheckSelection | None:
     if isinstance(node, str) and "::" in node and node.partition("::")[0] in selection.files:
         return selection if phase in ("setup", "call", "teardown") else None
     return None
+
+
+def _removals(items: list[str], *, keep: str | None = None, grouped: bool = True):
+    removable = [item for item in items if item != keep]
+    width = max(1, len(removable) // 2) if grouped else 1
+    while width:
+        for start in range(0, len(removable), width):
+            excluded = set(removable[start:start + width])
+            yield [item for item in items if item not in excluded]
+        width //= 2
+
+
+def _isolate_changes(repo: Path, baseline: str, candidate: str, tree: str | None, node: str, row: str,
+                     context: _CheckSelection | None, timeout: float, original: dict) -> dict:
+    """Find one file set sufficient for the recorded call failure, with a passing control per file."""
+    deadline = time.monotonic() + timeout
+
+    def observe(repository, revision, snapshot=None):
+        run = _observe(repository, revision, [row], timeout, candidate_tree=snapshot, context=context, deadline=deadline)
+        case = _case_observation(run, row, "call")
+        if case.get("nodeid") != node:
+            return {"status": "unavailable", "error": run.get("error") or "recorded test did not run"}
+        if case["status"] == "passed" and any(_case_observation(run, row, phase)["status"] != "passed"
+                                              for phase in ("setup", "teardown")):
+            return {"status": "incomplete", "nodeid": node}
+        return case
+
+    before, after = observe(repo, baseline), observe(repo, candidate, tree)
+    report = {"ok": False, "nodeid": node, "target": {"commit": baseline, **before},
+              "candidate": {**({"tree": tree} if tree else {"commit": candidate}), **after}}
+    fingerprint = after.get("failure")
+    if (before["status"] != "passed" or after["status"] != "failed" or not fingerprint
+            or original.get("message", after.get("message")) != after.get("message")):
+        return {**report, "error": "the named test must pass at the target and reproduce its failure at the candidate"}
+
+    # Hybrid trees and their index exist only in this clone. Each pytest execution
+    # gets its own checkout, environment and durable state, even when it edits files.
+    with _replay_clone(repo, deadline) as (private, env, _):
+        def git(*args, input_bytes=None):
+            # Only local tree/index operations run here. Pytest and checkout still run in owned process trees.
+            command = ["git", "-c", f"core.hooksPath={private.parent / 'no-hooks'}",
+                       "-c", "core.fsmonitor=false", *args]
+            data = subprocess.check_output(command, cwd=private, env={**env, "GIT_NO_LAZY_FETCH": "1"},
+                                           input=input_bytes, stderr=subprocess.PIPE, timeout=max(0, deadline - time.monotonic()))
+            return data.decode("utf-8", "surrogateescape").rstrip("\r\n")
+
+        def changes(revision):
+            fields = git("diff", "--raw", "--no-abbrev", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+                         "-z", baseline, revision, "--").split("\0")
+            entries = {}
+            for header, path in zip(fields[::2], fields[1::2]):
+                _, mode, _, oid, _ = header.split()
+                entries[path] = f"{mode} {oid}\t{path}\0"
+            return entries
+
+        edits = changes(tree or candidate)
+        cache = {}
+
+        def trial(subset):
+            key = tuple(subset)
+            if key not in cache:
+                git("read-tree", "--no-sparse-checkout", baseline)
+                chosen = {path: edits[path] for path in subset}
+                # Mode 000000 sorts first: remove former entries before a file/directory replacement.
+                records = "".join(sorted(chosen.values())).encode("utf-8", "surrogateescape")
+                git("update-index", "-z", "--index-info", input_bytes=records)
+                hybrid = git("write-tree")
+                if changes(hybrid) != chosen:
+                    cache[key] = {"status": "unavailable", "error": "paths cannot be staged independently"}
+                else:
+                    cache[key] = observe(private, _replay_commit(git, hybrid, baseline))
+            return cache[key]
+
+        witness = list(edits)
+        if trial([])["status"] != "passed" or trial(witness).get("failure") != fingerprint:
+            return {**report, "error": "the endpoint verdicts did not reproduce on the file changes alone"}
+        while True:
+            for subset in _removals(witness):
+                if trial(subset).get("failure") == fingerprint:
+                    witness = subset
+                    break
+            else:
+                break
+        controls = [{"omitted": path, **trial([item for item in witness if item != path])} for path in witness]
+        report.update(paths_examined=len(edits), trials=len(cache), controls=controls, reproducer=trial(witness))
+        if not witness or any(item["status"] != "passed" for item in controls):
+            return {**report, "error": "single-file removal did not establish a passing control"}
+        return {**report, "ok": True, "paths": witness}
 
 
 def _isolate_context(node: str, selection: _CheckSelection, rows: list[tuple[str, str]],
@@ -511,19 +624,10 @@ def _isolate_context(node: str, selection: _CheckSelection, rows: list[tuple[str
             return result
         result[field] = prefix
 
-    def removals(witness: list[str]):
-        others = [part for part in witness if part != victim]
-        width = max(1, len(others) // 2) if by_node else 1
-        while width:
-            for start in range(0, len(others), width):
-                excluded = set(others[start:start + width])
-                yield [part for part in witness if part not in excluded]
-            width //= 2
-
     while True:
         witness = result[field]
         # End with single removals so every remaining predecessor has a passing control.
-        for subset in chain(([victim],), removals(witness)):
+        for subset in chain(([victim],), _removals(witness, keep=victim, grouped=by_node)):
             if subset == witness:
                 continue
             observation = trial(subset)
@@ -539,14 +643,15 @@ def _isolate_context(node: str, selection: _CheckSelection, rows: list[tuple[str
 
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "",
-                     repair_commit: str = "", order_node: str = "", run_deferred: bool = False) -> dict[str, Any]:
+                     repair_commit: str = "", order_node: str = "", run_deferred: bool = False,
+                     change_node: str = "") -> dict[str, Any]:
     """Recover recorded checks in private checkouts of their historical snapshots."""
     repo = repo.resolve()
     verify = bool(repair_commit)
     try:
         if verify and (not _OBJECT_ID.fullmatch(repair_commit) or isolate_node or order_node):
             raise ValueError("repair verification requires a full Git commit ID and the original test selection")
-        if sum(map(bool, (order_node, isolate_node, repair_commit, run_deferred))) > 1:
+        if sum(map(bool, (order_node, isolate_node, repair_commit, run_deferred, change_node))) > 1:
             raise ValueError("select one replay mode")
         record = json.loads(receipt.read_text(encoding="utf-8-sig"))
         context = candidate_tree = None
@@ -554,16 +659,24 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate
             target_id, candidate_tree, replays = _unbound_snapshot(record)
             if run_deferred:
                 return _run_deferred_checks(repo, target_id, candidate_tree, replays, timeout)
-            context, checks = _unbound_context(replays)
+            context, checks = _unbound_context(replays, change_node)
             candidate_id = target_id
         else:
             if isolate_node or order_node or repair_commit:
                 raise ValueError("isolation and repair verification require a rejected Unbound pytest receipt")
             promotion = record["promotion_result"]
+            if change_node and promotion.get("promoted") is True:
+                raise ValueError("file isolation requires a rejected promotion")
             checks = promotion["health_checks"]
             target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
         files = context.files if context else []
         identity = {"files": files} if context else {"pass_id": record.get("pass_id")}
+        if change_node:
+            if "::" not in change_node or not (incident := _archived_call(checks, change_node)):
+                raise ValueError("expected the exact node ID of an archived pytest call failure")
+            row, report = incident
+            return {**identity, **_isolate_changes(repo, target_id, candidate_id, candidate_tree, change_node, row,
+                                                   context, timeout, report)}
         failed = next((check for check in checks if check.get("returncode") or check.get("timed_out")), {})
         if failed.get("command") in (["ruff", "check", "."], ["uv", "run", "ruff", "check", "."]):
             with _checkout(repo, target_id, timeout) as old, _checkout(repo, candidate_id, timeout) as new:

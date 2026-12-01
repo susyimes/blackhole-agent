@@ -761,6 +761,15 @@ normalizing temporary checkout paths. Missing modules or tests, skips, setup err
 yield `inconclusive`. The command exits zero when it can classify every entry. `--shard-timeout`
 limits each run.
 
+To find which files caused a recorded pytest call failure, append
+`--isolate-changes 'tests/test_invoice.py::test_total'` to the replay command.
+Replay runs that test on the recorded target and candidate, then tries subsets
+of the candidate's file changes in private Git checkouts. On success, `paths`
+gives one set that reproduces the same failure. Each entry in `controls`
+shows the test passing with one of those paths omitted. A missing test, a
+skipped control, or an exhausted `--shard-timeout` budget can leave the cause
+unverified. The command then exits nonzero.
+
 The same command accepts a rejected Unbound `turn.json` with a recorded baseline and candidate
 tree. For a failed `python -m pytest [-q] FILE...` replay, it runs the original file selection in
 order at both snapshots. When the receipt has no usable test summary, replay discovers the
