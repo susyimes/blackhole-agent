@@ -54,7 +54,9 @@ Polls sharing a cursor and API base keep quota deadlines in a sibling file. A re
 
 The built-in intake client saves ETag-bearing event pages beside the cursor in a `.github-pages-*` directory, up to 32 MiB and 512 pages per cursor and API base. Each poll revalidates every linked page using the same request URL and headers, including the credentials. An authenticated HTTP 304 lets intake reuse the saved body and spend the next quota window on pages it still needs. Releases enter the digest once the full feed has been read. [GitHub conditional requests](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests)
 
-Each poll stages its dated and latest JSON and Markdown digests, cursor, and learning memory beside their destinations. If the writer exits during publication, the next poll sharing that cursor finishes the prepared batch at its original paths before contacting GitHub. Interrupted staging leaves the previous batch in place. Polls with the same timestamp receive distinct archive names and digest IDs. Each file replacement is atomic. Readers that need all six files to agree can read them under the intake cursor lock after recovery.
+Interval polls and trend discovery publish each fully read feed. When quota runs out partway through a feed, repositories still waiting for their first page get the next window. A file named `.<cursor-name>.deferred-feeds.json` beside the cursor preserves their order and the starting time for each feed's first lookback. A complete subscription list drops departed repositories. An incomplete search preserves their place for a future poll.
+
+Each poll stages its dated and latest JSON and Markdown digests, cursor, learning memory, and any change to the deferred feeds beside their destinations. If the writer exits during publication, the next poll sharing that cursor finishes the prepared batch at its original paths before contacting GitHub. Interrupted staging leaves the previous batch in place. Polls with the same timestamp receive distinct archive names and digest IDs. Each file replacement is atomic. Readers that need a consistent batch can read under the intake cursor lock after recovery.
 
 Initial event types:
 
@@ -330,7 +332,7 @@ Store only references to runtime capabilities in repo state, never credential va
 ## Failure Handling
 
 - Empty update: write a small no-op digest or heartbeat.
-- If a quota denial interrupts an interval poll, the next attempt waits for both the polling interval and the retry deadline.
+- A fixed-list interval poll waits until both its interval and the quota deadline expire, including after publishing a partial digest. Trend discovery can use the independent search quota during an event-feed pause.
 - Partial failure: persist the successful normalized events and mark digest incomplete.
 - Verification failure: do not publish; include failure evidence.
 - Post-merge health failure: reset the target branch to the pre-merge HEAD and record rollback status.

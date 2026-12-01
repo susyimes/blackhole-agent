@@ -150,7 +150,7 @@ def observe(root):
         (12002, "explicit", {"alpha": (403, {})}, ["alpha"], []),
         (12003, "explicit", {}, ["alpha", "beta"], ["v4"]),
         (12004, "discover", {"alpha": (200, primary("core", 13000))}, ["search", "alpha"], ["v5"]),
-        (13000, "discover", {}, all_reads, ["v6"]),
+        (13000, "discover", {}, ["search", "beta", "alpha"], ["v6"]),
         (13001, "mixed", {"search": (403, primary("search", 13100))}, ["search", "alpha"], ["v7"]),
         (13002, "mixed", {}, ["alpha"], []),
         (13100, "discover", {"alpha": (403, {**primary("core", 14500), "Retry-After": 60})}, ["search", "alpha"], []),

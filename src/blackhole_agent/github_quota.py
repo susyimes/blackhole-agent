@@ -9,6 +9,38 @@ from typing import Mapping
 from blackhole_agent.file_guard import atomic_write_json
 
 
+class FeedBacklog:
+    """Keep the service order and first poll time of feeds still owed a complete read."""
+
+    def __init__(self, cursor: Path, memory: Path, output: Path) -> None:
+        self.path = cursor.with_name(f".{cursor.name}.deferred-feeds.json")
+        reserved = self.path.resolve()
+        if any(dest.resolve().is_relative_to(reserved) for dest in (memory, output, cursor)):
+            raise ValueError(f"Intake output overlaps deferred feed storage at {self.path}")
+        try:
+            self.saved: dict[str, str] = dict(json.loads(self.path.read_bytes()))
+        except FileNotFoundError:
+            self.saved = {}
+
+    def plan(
+        self, repos: list[str], started_at: str, *, partial_poll: bool, keep_absent: bool,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        requested = {repo: self.saved.get(repo, started_at) for repo in repos}
+        if not partial_poll:
+            return requested, self.saved.copy()
+        # A partial search can omit a subscribed feed. Preserve its place until a complete list arrives.
+        pending = {repo: at for repo, at in self.saved.items() if keep_absent or repo in requested}
+        pending.update(requested)
+        return {repo: at for repo, at in pending.items() if repo in requested}, pending
+
+    def changes(self, pending: dict[str, str]) -> list[tuple[Path, str]]:
+        # A list of pairs keeps priority independent of JSON object key ordering.
+        rows = list(pending.items())
+        if rows == list(self.saved.items()):
+            return []
+        return [(self.path, json.dumps(rows, ensure_ascii=True) + "\n")]
+
+
 def _deadline(value: str, *, relative_to: datetime | None = None) -> datetime | None:
     value = value.strip()
     try:

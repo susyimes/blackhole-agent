@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier, Event
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -506,44 +507,27 @@ def test_governance_controls_can_apply_locally_and_name_validation_gate_in_codex
 def test_governance_digest_marks_local_validation_scope_as_autonomous():
     event = push_event("governance", "policies pause before risky shell commands and cap spend")
     signals = extract_growth_signals([event], topics=["agent"])
-    proposal = build_proposals(signals)[0]
-
-    markdown = render_markdown_digest(
-        {
-            "digest_id": "github-growth-governance-control",
-            "generated_at": "2026-06-15T06:02:33Z",
-            "repositories": ["omnigent-ai/omnigent"],
-            "items": [
-                {
-                    "source_url": event.url,
-                    "event_kind": event.kind,
-                    "summary": f"{event.repo}: {event.title}",
-                    "relevance_reason": signals[0].relevance_reason,
-                    "risk_flags": signals[0].risk_flags,
-                    "confidence": signals[0].confidence,
-                }
-            ],
-            "proposals": [proposal],
-        }
-    )
+    digest = build_digest([event.repo], signals, state=GrowthState(), generated_at="2026-06-15T06:02:33Z")
+    markdown = render_markdown_digest(digest)
 
     assert "Implementation scope: `local_validation_candidate`" in markdown
     assert "Autonomous local apply: True" in markdown
     assert "Validation gate: `narrow-local-verification`" in markdown
 
 
-def test_proposal_validation_preflight_marks_missing_test_coverage_as_gap_not_safety_block():
-    proposal = {
-        "proposal_id": "validation-report-not-default",
-        "kind": "code_patch",
-        "summary": "Improve controller route metadata from Omnigent policy evidence.",
-        "risk_flags": [],
-        "implementation_scope": "local_validation_candidate",
-        "validation_gate": "narrow-local-verification",
-        "validation_task": "Validate locally that sufficient evidence keeps this route implementable.",
-        "requires_approval": False,
+def local_validation_proposal(proposal_id, summary, validation_task, *, kind="test", **fields):
+    return {
+        "proposal_id": proposal_id, "kind": kind, "summary": summary, "validation_task": validation_task,
+        "implementation_scope": "local_validation_candidate", "validation_gate": "narrow-local-verification",
+        "risk_flags": [], "requires_approval": False, **fields,
     }
 
+
+def test_proposal_validation_preflight_marks_missing_test_coverage_as_gap_not_safety_block():
+    proposal = local_validation_proposal(
+        "validation-report-not-default", "Improve controller route metadata from Omnigent policy evidence.",
+        "Validate locally that sufficient evidence keeps this route implementable.", kind="code_patch",
+    )
     preflight = proposal_validation_preflight(proposal)
     control = proposal_manifest_control(proposal)
 
@@ -562,25 +546,15 @@ def test_proposal_validation_preflight_marks_missing_test_coverage_as_gap_not_sa
         "runtime-change-review",
         "validation-maintainer-review",
     ]
-    assert control["review_metadata"]["coverage_drop_signal"] == {
-        "applies": False,
-        "status_on_drop": "not-applicable",
-        "blocking": False,
-    }
+    assert control["review_metadata"]["coverage_drop_signal"] == NO_COVERAGE_DROP
     assert control["review_metadata"]["bypass_label_guard"]["status"] == "passed"
 
 
 def test_proposal_validation_preflight_accepts_unit_test_or_coverage_validation():
-    unit_test_proposal = {
-        "proposal_id": "test-covered-route",
-        "kind": "test",
-        "summary": "Add route classification checks.",
-        "risk_flags": [],
-        "implementation_scope": "local_validation_candidate",
-        "validation_gate": "narrow-local-verification",
-        "validation_task": "Create focused tests with local fixtures before applying the behavior.",
-        "requires_approval": False,
-    }
+    unit_test_proposal = local_validation_proposal(
+        "test-covered-route", "Add route classification checks.",
+        "Create focused tests with local fixtures before applying the behavior.",
+    )
     coverage_proposal = {
         **unit_test_proposal,
         "proposal_id": "coverage-covered-route",
@@ -594,16 +568,10 @@ def test_proposal_validation_preflight_accepts_unit_test_or_coverage_validation(
 
 
 def test_proposal_validation_preflight_accepts_smoke_fixture_validation_not_generic_validation():
-    proposal = {
-        "proposal_id": "fixture-covered-route",
-        "kind": "test",
-        "summary": "Strengthen coverage-gate behavior.",
-        "risk_flags": [],
-        "implementation_scope": "local_validation_candidate",
-        "validation_gate": "narrow-local-verification",
-        "validation_task": "Exercise the coverage gate with a small local validation fixture.",
-        "requires_approval": False,
-    }
+    proposal = local_validation_proposal(
+        "fixture-covered-route", "Strengthen coverage-gate behavior.",
+        "Exercise the coverage gate with a small local validation fixture.",
+    )
     generic_proposal = {
         **proposal,
         "proposal_id": "generic-local-validation",
@@ -641,17 +609,11 @@ def test_proposal_validation_preflight_keeps_privacy_route_blocked_by_safety_bou
 
 
 def test_proposal_manifest_control_blocks_bypass_style_labels_and_routes_coverage_review():
-    proposal = {
-        "proposal_id": "coverage-drop-route",
-        "kind": "config",
-        "summary": "Improve local CI coverage metadata.",
-        "risk_flags": [],
-        "implementation_scope": "local_validation_candidate",
-        "validation_gate": "narrow-local-verification",
-        "validation_task": "Run coverage validation and signal coverage drop without blocking merge.",
-        "requires_approval": False,
-        "labels": ["force-merge", "ci-bypass", "enhancement"],
-    }
+    proposal = local_validation_proposal(
+        "coverage-drop-route", "Improve local CI coverage metadata.",
+        "Run coverage validation and signal coverage drop without blocking merge.",
+        kind="config", labels=["force-merge", "ci-bypass", "enhancement"],
+    )
 
     control = proposal_manifest_control(proposal)
 
@@ -1335,15 +1297,9 @@ def test_digest_groups_low_detail_upstream_movement_by_available_triage_fields()
 
 
 def test_proposal_preflight_requires_confirmation_for_low_detail_upstream_movement():
-    proposal = {
-        "proposal_id": "low-detail-upstream",
-        "kind": "test",
-        "summary": "Add a local regression test for generic upstream PR movement.",
-        "risk_flags": [],
-        "implementation_scope": "local_validation_candidate",
-        "validation_gate": "narrow-local-verification",
-        "validation_task": "Run a focused local test for upstream movement triage.",
-        "upstream_movement_evidence": {
+    proposal = local_validation_proposal(
+        "low-detail-upstream", "Add a local regression test for generic upstream PR movement.",
+        "Run a focused local test for upstream movement triage.", upstream_movement_evidence={
             "status": "needs_triage",
             "confirmation_level": "low_detail",
             "branch": "unknown",
@@ -1351,7 +1307,7 @@ def test_proposal_preflight_requires_confirmation_for_low_detail_upstream_moveme
             "subsystem": "unknown",
             "missing_details": ["branch", "merge_timing", "subsystem"],
         },
-    }
+    )
 
     preflight = proposal_validation_preflight(proposal)
 
@@ -1359,54 +1315,40 @@ def test_proposal_preflight_requires_confirmation_for_low_detail_upstream_moveme
     assert preflight["validation_gaps"] == ["missing_upstream_movement_confirmation"]
 
 
-def test_upstream_evidence_capability_step_prefers_pr_compare_and_retains_privacy_boundary():
+@pytest.fixture
+def upstream_feed_digest():
+    signals = [
+        signal_fixture(
+            "11604932169", "ReleaseEvent", "published release: v0.4.0",
+            repo="SmileLikeYe/agent-chief", link="/releases/tag/v0.4.0",
+            reason="privacy-sensitive release notes stay review-gated",
+            action="record the privacy-leakage boundary and keep sensitive data out of artifacts and runtime changes",
+            confidence=0.91, risk_flags=["privacy-leakage"],
+        ),
+        signal_fixture(
+            "11678823206", "PullRequestEvent", "opened pull request: untitled pull request",
+            repo="Tencent-Hunyuan/Hy3",
+            reason="generic PullRequestEvent item with missing PR details",
+            action="compare the pull request approach with local agent behavior before drafting a change",
+            confidence=0.88,
+        ),
+    ]
+
+    return build_digest(
+        ["SmileLikeYe/agent-chief", "Tencent-Hunyuan/Hy3"],
+        signals,
+        state=GrowthState(),
+        generated_at="2026-07-12T17:33:08.992902Z",
+    )
+
+
+def test_upstream_evidence_capability_step_prefers_pr_compare_and_retains_privacy_boundary(upstream_feed_digest):
     """Hy3-style weak PRs become one local compare step; agent-chief privacy stays review-only."""
 
     privacy_url = "https://github.com/SmileLikeYe/agent-chief/releases/tag/v0.4.0"
     hy3_url = "https://github.com/Tencent-Hunyuan/Hy3"
-    proposals = [
-        {
-            "proposal_id": "11604932169-1",
-            "kind": "follow_up_issue",
-            "summary": (
-                "Borrow cautiously from SmileLikeYe/agent-chief: published release: v0.4.0. "
-                "record the privacy-leakage boundary and keep sensitive data out of artifacts."
-            ),
-            "evidence_urls": [privacy_url],
-            "risk_flags": ["privacy-leakage"],
-            "implementation_scope": "reviewable_proposal_only",
-            "validation_gate": "privacy-leakage-human-review",
-            "validation_task": (
-                "Keep privacy-leakage behavior review-only; do not expose tokens or personal data."
-            ),
-            "requires_approval": False,
-        },
-        {
-            "proposal_id": "11678823206-2",
-            "kind": "code_patch",
-            "summary": (
-                "Borrow cautiously from Tencent-Hunyuan/Hy3: opened pull request: untitled pull request. "
-                "compare the pull request approach with local agent behavior before drafting a change."
-            ),
-            "evidence_urls": [hy3_url],
-            "risk_flags": [],
-            "implementation_scope": "local_validation_candidate",
-            "validation_gate": "narrow-local-verification",
-            "validation_task": "Verify the proposed lesson with a local test sized to the changed behavior.",
-            "requires_approval": False,
-            "upstream_movement_evidence": {
-                "status": "needs_triage",
-                "confirmation_level": "low_detail",
-                "branch": "unknown",
-                "merge_timing": "pre_merge",
-                "subsystem": "unknown",
-                "missing_details": ["branch", "subsystem", "specific_title_or_body"],
-            },
-        },
-    ]
-
     step = build_upstream_evidence_capability_step(
-        proposals,
+        upstream_feed_digest["proposals"],
         theme_window={
             "theme_id": "upstream-evidence-capability",
             "planned_passes": 1,
@@ -1453,30 +1395,8 @@ def test_upstream_evidence_capability_step_prefers_pr_compare_and_retains_privac
     assert hy3_url not in json.dumps(step)
 
 
-def test_build_digest_attaches_upstream_evidence_capability_step_for_current_window():
-    signals = [
-        signal_fixture(
-            "11604932169", "ReleaseEvent", "published release: v0.4.0",
-            repo="SmileLikeYe/agent-chief", link="/releases/tag/v0.4.0",
-            reason="privacy-sensitive release notes stay review-gated",
-            action="record the privacy-leakage boundary and keep sensitive data out of artifacts and runtime changes",
-            confidence=0.91, risk_flags=["privacy-leakage"],
-        ),
-        signal_fixture(
-            "11678823206", "PullRequestEvent", "opened pull request: untitled pull request",
-            repo="Tencent-Hunyuan/Hy3",
-            reason="generic PullRequestEvent item with missing PR details",
-            action="compare the pull request approach with local agent behavior before drafting a change",
-            confidence=0.88,
-        ),
-    ]
-
-    digest = build_digest(
-        ["SmileLikeYe/agent-chief", "Tencent-Hunyuan/Hy3"],
-        signals,
-        state=GrowthState(),
-        generated_at="2026-07-12T17:33:08.992902Z",
-    )
+def test_build_digest_attaches_upstream_evidence_capability_step_for_current_window(upstream_feed_digest):
+    digest = upstream_feed_digest
     step = digest["upstream_evidence_capability_step"]
     markdown = render_markdown_digest(digest)
 
@@ -1492,35 +1412,17 @@ def test_build_digest_attaches_upstream_evidence_capability_step_for_current_win
     assert "https://github.com/Tencent-Hunyuan/Hy3" not in json.dumps(step)
 
 
-def test_self_evolution_plan_carries_upstream_evidence_capability_step(tmp_path: Path):
+def test_self_evolution_plan_carries_upstream_evidence_capability_step(tmp_path: Path, upstream_feed_digest):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "docs").mkdir()
     (repo / "docs" / "self-model.md").write_text("# Self Model\n\nblank\n", encoding="utf-8")
-    proposals = [
-        {
-            "proposal_id": "11678823206-2",
-            "kind": "code_patch",
-            "summary": (
-                "Borrow cautiously from Tencent-Hunyuan/Hy3: opened pull request: untitled pull request. "
-                "compare the pull request approach with local agent behavior before drafting a change."
-            ),
-            "evidence_urls": ["https://github.com/Tencent-Hunyuan/Hy3"],
-            "risk_flags": [],
-            "implementation_scope": "local_validation_candidate",
-            "validation_gate": "narrow-local-verification",
-            "validation_task": "Verify the proposed lesson with a local test.",
-            "requires_approval": False,
-            "upstream_movement_evidence": {
-                "status": "needs_triage",
-                "confirmation_level": "low_detail",
-            },
-        }
-    ]
+    proposal = next(row for row in upstream_feed_digest["proposals"] if row["kind"] == "code_patch")
+    minimal_evidence = {"status": "needs_triage", "confirmation_level": "low_detail"}
     digest = {
         "digest_id": "github-growth-20260712T173308.992902Z",
         "generated_at": "2026-07-12T17:33:08.992902Z",
-        "proposals": proposals,
+        "proposals": [{**proposal, "upstream_movement_evidence": minimal_evidence}],
         "items": [],
         "capability_theme_window": {
             "theme_id": "upstream-evidence-capability",
@@ -2317,6 +2219,17 @@ def test_intake_write_failure_keeps_old_batch_and_allows_retry(tmp_path, fault):
     assert not any(path.is_file() for path in output.iterdir())
 
 
+def interrupt_after_replacement(monkeypatch, target):
+    replace = os.replace
+
+    def interrupt(source, destination):
+        replace(source, destination)
+        if destination == target:
+            raise OSError("writer interrupted")
+
+    monkeypatch.setattr(os, "replace", interrupt)
+
+
 def test_recovery_finishes_at_original_destinations_after_reconfiguration(tmp_path, monkeypatch):
     def poll(event_ids, output):
         rows = [event_payload(ident, "ReleaseEvent", ident) for ident in event_ids]
@@ -2326,15 +2239,8 @@ def test_recovery_finishes_at_original_destinations_after_reconfiguration(tmp_pa
         )
 
     old = tmp_path / "old"
-    replace = os.replace
-
-    def stop_after_latest(source, destination):
-        replace(source, destination)
-        if destination == old / "latest.json":
-            raise OSError("writer interrupted")
-
     with monkeypatch.context() as patcher:
-        patcher.setattr(os, "replace", stop_after_latest)
+        interrupt_after_replacement(patcher, old / "latest.json")
         with pytest.raises(OSError, match="interrupted"):
             poll(["original"], old)
     result = poll(["original", "new"], tmp_path / "new")
@@ -2344,6 +2250,30 @@ def test_recovery_finishes_at_original_destinations_after_reconfiguration(tmp_pa
         memory = json.loads((folder / "memory.json").read_bytes())
         assert [item["item_id"] for item in digest["items"]] == [ident]
         assert [lesson["source_digest_id"] for lesson in memory["lessons"]] == [digest["digest_id"]]
+
+
+def test_partial_digest_and_deferred_feeds_recover_together(tmp_path, monkeypatch):
+    start = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    reset = start + timedelta(hours=2)
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr(github_growth, "datetime", clock)
+    clock.now.return_value = start
+    alpha, beta = ([event_payload(name, "ReleaseEvent", name, created_at=start.isoformat())] for name in ("a", "b"))
+    options = {"repos": ["demo/alpha", "demo/beta"], "allow_partial_feeds": True}
+    headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(reset.timestamp()))}
+    with monkeypatch.context() as crash:
+        interrupt_after_replacement(crash, tmp_path / "state.json")
+        with pytest.raises(OSError, match="writer interrupted"):
+            poll_intake(tmp_path, FakeSession(FakeResponse(alpha, headers=headers)), **options)
+
+    clock.now.return_value = reset
+    resumed = FakeSession(FakeResponse(beta), FakeResponse(alpha))
+    result = poll_intake(tmp_path, resumed, **options)
+    assert [request["url"].split("/")[-2] for request in resumed.requests] == ["beta", "alpha"]
+    assert [item["item_id"] for item in result.digest["items"]] == ["b"]
+    archives = sorted(tmp_path.glob("github-growth-digest-*.json"))
+    assert [[item["item_id"] for item in json.loads(path.read_bytes())["items"]] for path in archives] == [["a"], ["b"]]
+    assert json.loads(result.state_path.read_bytes())["seen_event_ids"] == ["a", "b"]
 
 
 def test_memory_bias_prioritizes_previously_useful_sources():
@@ -2728,36 +2658,13 @@ def test_self_evolution_manifest_records_local_governance_controls(tmp_path, mon
 
 
 def test_replayable_validation_report_records_harness_evidence_without_new_capabilities(tmp_path):
-    event = trend_repository_to_event(
-        TrendingRepository(
-            full_name="samarailly51-pixel/opencode-harness",
-            html_url="https://github.com/samarailly51-pixel/opencode-harness",
-            description=(
-                "Clean-room model-agnostic coding agent harness with reproducible eval suites, "
-                "report.json, report.md, traces, and permission boundaries."
-            ),
-            language="Python",
-            stargazers_count=150,
-            forks_count=12,
-            open_issues_count=0,
-            created_at="2026-06-15T00:00:00Z",
-            updated_at="2026-06-15T00:00:00Z",
-            pushed_at="2026-06-15T00:00:00Z",
-            topics=["agent", "harness"],
-        ),
-        generated_at="2026-06-15T10:37:47Z",
+    _, proposal, plan = local_trend_plan(
+        tmp_path, "samarailly51-pixel/opencode-harness",
+        "Clean-room model-agnostic coding agent harness with reproducible eval suites, "
+        "report.json, report.md, traces, and permission boundaries.",
+        ["agent", "harness"], stars=150, forks=12, issues=0, generated_at="2026-06-15T10:37:47Z",
+        digest_id="github-growth-harness-validation",
     )
-    proposal = build_proposals(extract_growth_signals([event], topics=["agent", "harness"]))[0]
-    plan = build_self_evolution_plan(
-        {
-            "digest_id": "github-growth-harness-validation",
-            "generated_at": "2026-06-15T10:37:47Z",
-            "proposals": [proposal],
-        },
-        repo_path=tmp_path,
-    )
-    assert plan is not None
-
     controls = [proposal_manifest_control(proposal)]
     report = build_replayable_validation_report(plan, controls)
 
@@ -2793,13 +2700,7 @@ def test_replayable_validation_report_records_harness_evidence_without_new_capab
     assert report["startup_health_checks"] == [
         {**command_template, "purpose": "prove imports and startup paths touched by the candidate still load"}
     ]
-    assert report["outcomes"] == [
-        {
-            "check": "",
-            "result": "pending",
-            "evidence_artifact": "",
-        }
-    ]
+    assert report["outcomes"] == [{"check": "", "result": "pending", "evidence_artifact": ""}]
     assert report["skipped_capabilities"] == ["none recorded"]
     assert report["runtime_capability_changes"] == []
     assert "Capability changes are allowed" in report["runtime_capability_change_policy"]
@@ -2809,35 +2710,25 @@ def test_replayable_validation_report_records_harness_evidence_without_new_capab
         "rationale": "",
         "decided_at": "",
     }
-    assert any(
-        requirement.startswith("rollback_ref must name the concrete local rollback ref")
-        for requirement in report["completion_requirements"]
-    )
-    assert any(
-        requirement.startswith("runtime_capability_changes must list material capability changes")
-        for requirement in report["completion_requirements"]
-    )
-    assert any(
-        requirement.startswith("completion_status.is_complete must stay false")
-        for requirement in report["completion_requirements"]
-    )
-    assert report["completion_status"]["status"] == "draft_template"
-    assert report["completion_status"]["adoption_state"] == "draft"
-    assert report["completion_status"]["allowed_adoption_states"] == [
-        "draft",
-        "incomplete",
-        "rejected",
-        "adoption-ready",
-    ]
-    assert report["completion_status"]["capability_changes_allowed"] is True
-    assert report["completion_status"]["runtime_capability_changes_recorded"] is False
-    assert report["completion_status"]["is_complete"] is False
-    assert report["completion_status"]["adoption_evidence_complete"] is False
-    assert "pre_adoption_risk_review.hypothesis is blank" in report["completion_status"]["blocking_reasons"]
-    assert "rollback_ref does not name a concrete rollback ref or artifact" in report["completion_status"]["blocking_reasons"]
+    for prefix in (
+        "rollback_ref must name the concrete local rollback ref",
+        "runtime_capability_changes must list material capability changes",
+        "completion_status.is_complete must stay false",
+    ):
+        assert any(rule.startswith(prefix) for rule in report["completion_requirements"])
+    completion = report["completion_status"]
+    assert completion["status"] == "draft_template"
+    assert completion["adoption_state"] == "draft"
+    assert completion["allowed_adoption_states"] == ["draft", "incomplete", "rejected", "adoption-ready"]
+    assert completion["capability_changes_allowed"] is True
+    assert completion["runtime_capability_changes_recorded"] is False
+    assert completion["is_complete"] is False
+    assert completion["adoption_evidence_complete"] is False
+    assert "pre_adoption_risk_review.hypothesis is blank" in completion["blocking_reasons"]
+    assert "rollback_ref does not name a concrete rollback ref or artifact" in completion["blocking_reasons"]
     assert (
         "provenance.rollback_ref does not name a concrete rollback ref or artifact"
-        in report["completion_status"]["blocking_reasons"]
+        in completion["blocking_reasons"]
     )
     assert report["validation_gates"] == ["focused-evidence-review"]
     assert "Validation gate: focused-evidence-review" in plan.task
@@ -2851,12 +2742,10 @@ EXPECTED_REPORT_FIELDS = [
 ]
 
 
-def completed_validation_report(
-    *,
-    evidence_url="https://github.com/samarailly51-pixel/opencode-harness",
-    rollback_ref="refs/blackhole-agent/rollback/20260615T154146Z/20260615T154600Z",
-    decided_at="2026-06-15T15:46:00Z",
-):
+def completed_validation_report():
+    evidence_url = "https://github.com/samarailly51-pixel/opencode-harness"
+    rollback_ref = "refs/blackhole-agent/rollback/20260615T154146Z/20260615T154600Z"
+    decided_at = "2026-06-15T15:46:00Z"
     return {
         "required_fields": list(EXPECTED_REPORT_FIELDS),
         "evidence_urls": [evidence_url],
@@ -2904,114 +2793,49 @@ def test_validation_report_completion_status_separates_completed_adoption_eviden
     }
 
 
-def test_validation_report_completion_status_rejects_incomplete_contract_metadata() -> None:
-    report = completed_validation_report()
-    report["required_fields"] = []
-    report["evidence_urls"] = [""]
-    del report["provenance"]
-    report["skipped_capabilities"] = [""]
-    report["completion_requirements"] = [""]
-
+def assert_report_incomplete(report, *reasons):
     status = validation_report_completion_status(report)
-
     assert status["status"] == "draft_template"
     assert status["adoption_state"] == "incomplete"
     assert status["is_complete"] is False
     assert status["adoption_evidence_complete"] is False
-    assert "required_fields does not match the validation report contract" in status["blocking_reasons"]
-    assert "evidence_urls[0] is blank" in status["blocking_reasons"]
-    assert "skipped_capabilities[0] is blank" in status["blocking_reasons"]
-    assert "completion_requirements[0] is blank" in status["blocking_reasons"]
+    assert set(reasons) <= set(status["blocking_reasons"])
+
+
+def test_validation_report_completion_status_rejects_incomplete_contract_metadata() -> None:
+    report = completed_validation_report()
+    report.update(required_fields=[], evidence_urls=[""], skipped_capabilities=[""], completion_requirements=[""])
+    del report["provenance"]
+    assert_report_incomplete(
+        report, "required_fields does not match the validation report contract", "evidence_urls[0] is blank",
+        "skipped_capabilities[0] is blank", "completion_requirements[0] is blank",
+    )
 
 
 def test_validation_report_completion_status_requires_explicit_passing_outcome() -> None:
-    report = completed_validation_report(
-        rollback_ref="refs/blackhole-agent/rollback/20260615T162146Z/20260615T162600Z",
-        decided_at="2026-06-15T16:26:00Z",
-    )
-    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
-        "Ambiguous outcomes cannot be mistaken for completed evidence."
-    )
+    report = completed_validation_report()
     report["outcomes"][0]["result"] = "investigated"
-
-    status = validation_report_completion_status(report)
-
-    assert "outcomes[0].result must be one of: adopted, pass, passed, reviewed" in status["blocking_reasons"]
-    assert status["status"] == "draft_template"
-    assert status["adoption_state"] == "incomplete"
-    assert status["is_complete"] is False
-    assert status["adoption_evidence_complete"] is False
+    assert_report_incomplete(report, "outcomes[0].result must be one of: adopted, pass, passed, reviewed")
 
 
 def test_validation_report_completion_status_requires_matching_provenance_rollback_ref() -> None:
-    report = completed_validation_report(
-        rollback_ref="refs/blackhole-agent/rollback/20260615T163717Z/20260615T163900Z",
-        decided_at="2026-06-15T16:39:00Z",
-    )
-    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
-        "Replay metadata must point at the concrete rollback anchor."
-    )
-    report["provenance"]["rollback_ref"] = (
-        "recorded in latest-rollback-point.json when codex mode prepares the branch"
-    )
-    report["completion_requirements"] = ["provenance.rollback_ref matches rollback_ref."]
-
-    status = validation_report_completion_status(report)
-
-    assert status["status"] == "draft_template"
-    assert status["adoption_state"] == "incomplete"
-    assert status["is_complete"] is False
-    assert status["adoption_evidence_complete"] is False
-    assert "provenance.rollback_ref does not name a concrete rollback ref or artifact" in status["blocking_reasons"]
+    report = completed_validation_report()
+    report["provenance"]["rollback_ref"] = "recorded in latest-rollback-point.json when codex mode prepares the branch"
+    assert_report_incomplete(report, "provenance.rollback_ref does not name a concrete rollback ref or artifact")
 
 
 def test_validation_report_completion_status_requires_matching_provenance_evidence_urls() -> None:
-    report = completed_validation_report(
-        rollback_ref="refs/blackhole-agent/rollback/20260616T034147Z/d93f771ac5c3",
-        decided_at="2026-06-16T03:41:47Z",
-    )
+    report = completed_validation_report()
     report["evidence_urls"].insert(0, "https://github.com/omnigent-ai/omnigent/issues/241")
-    report["pre_adoption_risk_review"]["hypothesis"] = "Harness evidence supports replayable validation reporting."
-    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
-        "Completed reports can be replayed from provenance metadata."
-    )
-    report["outcomes"][0]["check"] = "validation report provenance evidence gate"
-    report["skipped_capabilities"] = ["new agent harnesses", "remote execution"]
-    report["completion_requirements"] = ["provenance.evidence_urls matches evidence_urls."]
-    report["uncertainty"] = ["External harness behavior was reviewed as evidence only."]
-
-    status = validation_report_completion_status(report)
-
-    assert status["status"] == "draft_template"
-    assert status["adoption_state"] == "incomplete"
-    assert status["is_complete"] is False
-    assert status["adoption_evidence_complete"] is False
-    assert "provenance.evidence_urls does not match evidence_urls" in status["blocking_reasons"]
+    assert_report_incomplete(report, "provenance.evidence_urls does not match evidence_urls")
 
 
 def test_validation_report_completion_status_classifies_rejected_review_evidence() -> None:
-    report = completed_validation_report(
-        evidence_url="https://github.com/visa/visa-vulnerability-agentic-harness",
-        rollback_ref="refs/blackhole-agent/rollback/20260616T030148Z/64a05c39cf2e",
-        decided_at="2026-06-16T03:01:48Z",
-    )
-    report["pre_adoption_risk_review"]["hypothesis"] = (
-        "Security harness evidence is useful only as review metadata here."
-    )
-    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
-        "Unsafe adoption can be recorded without enabling scanner behavior."
-    )
+    report = completed_validation_report()
     report["pre_adoption_risk_review"]["decision"] = "reject direct behavior adoption"
-    report["outcomes"][0]["check"] = "security harness lesson recorded as rejected local adoption"
     report["outcomes"][0]["result"] = "reviewed"
-    report["skipped_capabilities"] = ["remote execution", "security scanning"]
-    report["completion_requirements"] = ["runtime_capability_changes stays empty."]
     report["adoption_decision"]["status"] = "rejected"
-    report["adoption_decision"]["rationale"] = "The lesson is restricted to validation metadata."
-    report["uncertainty"] = ["External findings remain human-reviewed triage candidates."]
-
     status = validation_report_completion_status(report)
-
     assert status["status"] == "completed_review_evidence"
     assert status["adoption_state"] == "rejected"
     assert status["is_complete"] is True
@@ -3022,32 +2846,9 @@ def test_validation_report_completion_status_classifies_rejected_review_evidence
 
 
 def test_validation_report_completion_status_rejects_conflicting_decisions() -> None:
-    report = completed_validation_report(
-        evidence_url="https://github.com/omnigent-ai/omnigent",
-        rollback_ref="refs/blackhole-agent/rollback/20260616T032148Z/8bb216ec66cf",
-        decided_at="2026-06-16T03:21:48Z",
-    )
-    report["pre_adoption_risk_review"]["expected_local_benefit"] = (
-        "Contradictory decisions cannot be mistaken for completed evidence."
-    )
-    report["pre_adoption_risk_review"]["decision"] = (
-        "defer behavior adoption until controller validation is explicit"
-    )
-    report["outcomes"][0]["check"] = "validation report decision consistency"
-    report["skipped_capabilities"] = ["model selection", "remote execution"]
-    report["completion_requirements"] = ["pre_adoption_risk_review.decision aligns with adoption_decision.status."]
-    report["uncertainty"] = ["External harness capabilities remain review evidence only."]
-
-    status = validation_report_completion_status(report)
-
-    assert status["status"] == "draft_template"
-    assert status["adoption_state"] == "incomplete"
-    assert status["is_complete"] is False
-    assert status["adoption_evidence_complete"] is False
-    assert (
-        "pre_adoption_risk_review.decision conflicts with adoption_decision.status"
-        in status["blocking_reasons"]
-    )
+    report = completed_validation_report()
+    report["pre_adoption_risk_review"]["decision"] = "defer behavior adoption until controller validation is explicit"
+    assert_report_incomplete(report, "pre_adoption_risk_review.decision conflicts with adoption_decision.status")
 
 
 def test_self_evolution_manifest_records_privacy_leakage_safety_boundary(tmp_path, monkeypatch):

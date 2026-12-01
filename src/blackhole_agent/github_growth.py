@@ -21,7 +21,7 @@ from rich.console import Console
 from blackhole_agent.experience_fuel import harvest_experience, merge_experience_into_proposals
 from blackhole_agent.file_guard import atomic_write_text, file_guard, json_text
 from blackhole_agent.github_event_pages import UnmatchedEventPage, discard_partial_page_writes, get_event_page
-from blackhole_agent.github_quota import GitHubQuota
+from blackhole_agent.github_quota import FeedBacklog, GitHubQuota
 from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt
 from blackhole_agent.growth_feedback import promotion_bias, promotion_outcomes
 from blackhole_agent.growth_recovery import prepare_edit_recovery
@@ -592,6 +592,7 @@ class DigestWriteResult:
     markdown_path: Path
     state_path: Path
     memory_path: Path
+    retry_at: float = 0
 
 
 @dataclass(frozen=True)
@@ -653,6 +654,7 @@ class GitHubUnavailable(RuntimeError):
 class GitHubRateLimited(GitHubUnavailable):
     def __init__(self, message: str, request: requests.PreparedRequest | None, retry_at: float) -> None:
         self.retry_at = retry_at
+        self.partial_feed = False
         until = datetime.fromtimestamp(retry_at, timezone.utc).isoformat()
         super().__init__(f"{message}. Retry at {until}.", request)
 
@@ -761,7 +763,11 @@ class GitHubEventsClient:
         params: dict[str, int] | None = {"per_page": per_page}
         events: list[dict[str, Any]] = []
         while url:
-            response, payload = self._get_json(url, params, f"GitHub events request failed for {repo}", resource="core")
+            try:
+                response, payload = self._get_json(url, params, f"GitHub events request failed for {repo}", resource="core")
+            except GitHubRateLimited as error:
+                error.partial_feed = params is None  # At least one page was read before the limit.
+                raise
             if not isinstance(payload, list):
                 raise RuntimeError(f"GitHub events request failed for {repo}: expected a JSON list")
             events.extend(payload)
@@ -1084,10 +1090,11 @@ def select_new_events(
     lookback_hours: int,
     max_events: int | None = None,
     poll_started_at: datetime | None = None,
+    first_due_at: str | None = None,
 ) -> list[GitHubEvent]:
     # Older state files have only the newest event time. Overlap that cursor
     # once, then use the start of the last fully fetched scan, even an empty one.
-    checkpoint = state.last_poll_at_by_repo.get(repo) or state.last_seen_at_by_repo.get(repo)
+    checkpoint = state.last_poll_at_by_repo.get(repo) or state.last_seen_at_by_repo.get(repo) or first_due_at
     now = poll_started_at or datetime.now(timezone.utc)
     anchor = min(now, parse_github_timestamp(checkpoint)) if checkpoint else now
     since = anchor - timedelta(hours=lookback_hours)
@@ -3675,6 +3682,7 @@ def run_intake_once(
     state_file.parent.mkdir(parents=True, exist_ok=True)
     with file_guard(state_file):
         recover_intake_batch(state_file)
+        backlog = FeedBacklog(state_file, memory_file, output_dir)
         if getattr(type(github), "_for_intake", None) is not None:
             github = github._for_intake(state_file, memory_file, output_dir)
         state = load_state(state_file)
@@ -3706,28 +3714,39 @@ def run_intake_once(
                 normalized_repos.extend(names)
         normalized_repos = list(dict.fromkeys(normalized_repos))
 
+        search = trend_source or {}
+        schedule, pending = backlog.plan(
+            normalized_repos, generated_at, partial_poll=allow_partial_feeds or trend_source is not None,
+            keep_absent=bool(search.get("incomplete_results")) or search.get("kind") == "github_deferred_search",
+        )
         events: list[GitHubEvent] = []
         failures: list[dict[str, str]] = []
         retry: Exception | None = None
-        for repo in normalized_repos:
+        for repo, first_due in schedule.items():
             try:
                 raw_events = github.list_repository_events(repo, per_page=max_events_per_repo)
             except (RuntimeError, requests.RequestException) as error:
-                if trend_source is None and (
-                    not allow_partial_feeds or not isinstance(error, _RETRYABLE_GITHUB_ERRORS)
-                    or isinstance(error, GitHubRateLimited)
-                ):
+                if trend_source is None and not (allow_partial_feeds and isinstance(error, _RETRYABLE_GITHUB_ERRORS)):
                     raise
-                retry = retry or error
+                if not isinstance(error, GitHubRateLimited) or error.partial_feed:
+                    # A feed that used its turn goes behind feeds that never got a first page.
+                    pending[repo] = pending.pop(repo)
+                if retry is None or (isinstance(error, GitHubRateLimited) and not isinstance(retry, GitHubRateLimited)):
+                    retry = error
                 failures.append({"repo": repo, "error": str(error)})
                 continue
             selected = select_new_events(
-                repo, raw_events, state, lookback_hours=lookback_hours, poll_started_at=poll_started_at,
+                repo, raw_events, state, lookback_hours=lookback_hours,
+                poll_started_at=poll_started_at, first_due_at=first_due,
             )
             update_state(state, selected)
             state.last_poll_at_by_repo[repo] = generated_at
             events.extend(selected)
+            pending.pop(repo, None)
+        backlog_updates = backlog.changes(pending)
         if trend_source is None and retry is not None and len(failures) == len(normalized_repos):
+            if backlog_updates:
+                publish_intake_batch(state_file, backlog_updates)
             raise retry
         if trend_source is not None:
             trend_source["event_fetch_errors"] = failures
@@ -3767,10 +3786,12 @@ def run_intake_once(
             (json_path, digest_text), (markdown_path, markdown_text),
             (output_dir / "latest.json", digest_text), (output_dir / "latest.md", markdown_text),
             (state_file, json_text(state.to_dict())), (memory_file, json_text(memory.to_dict())),
+            *backlog_updates,
         ])
         return DigestWriteResult(
             digest=digest, json_path=json_path, markdown_path=markdown_path,
             state_path=state_file, memory_path=memory_file,
+            retry_at=retry.retry_at if trend_config is None and isinstance(retry, GitHubRateLimited) else 0,
         )
 
 
@@ -3845,20 +3866,19 @@ def _repo_url(repo: str) -> str:
 
 def _scheduled_intakes(interval_seconds: int, **options: Any) -> Iterator[DigestWriteResult]:
     while True:
-        delay = interval_seconds
         try:
             result = run_intake_once(**options, allow_partial_feeds=bool(interval_seconds))
         except _RETRYABLE_GITHUB_ERRORS as error:
             if not interval_seconds:
                 raise
             console.print(str(error), markup=False)
-            if isinstance(error, GitHubRateLimited):
-                delay = max(delay, error.retry_at - datetime.now(timezone.utc).timestamp())
+            retry_at = error.retry_at if isinstance(error, GitHubRateLimited) else 0
         else:
             yield result
+            retry_at = result.retry_at
         if not interval_seconds:
             return
-        time.sleep(delay)
+        time.sleep(max(interval_seconds, retry_at - datetime.now(timezone.utc).timestamp()))
 
 
 # fmt: off
