@@ -15,7 +15,6 @@ from blackhole_agent.unbound import TurnDecision, evaluate_milestone
 
 def observe(root, mode):
     transient, stalled = mode == "transient", mode == "stalled"
-    root.mkdir(exist_ok=True)
     helpers = Path(suite_shards.__file__).resolve().parents[2] / "tests/acceptance"
     fixture = runpy.run_path(str(helpers / "test_promotion_locked_dependencies.py"))["PromotionFixture"](
         root, BH_TEST_SKIP_BASELINE="",

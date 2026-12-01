@@ -17,7 +17,7 @@ from blackhole_agent import suite_shards
 class PromotionFixture:
     def __init__(self, root, *, checkout="repo", **env):
         self.repo, self.receipt = root / checkout, root / "pass.json"
-        self.repo.mkdir()
+        self.repo.mkdir(parents=True)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PYTEST_", "RUFF_"))}
         self.env.update(PYTHONPATH=str(Path(suite_shards.__file__).resolve().parents[1]), PYTHONUTF8="1",
                         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1", **env)
@@ -38,6 +38,12 @@ class PromotionFixture:
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD")
 
+    def write(self, relative, source):
+        path = self.repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        return path
+
     def state(self):
         return [self.git(*command) for command in (("show-ref",), ("rev-parse", "HEAD"), ("diff", "--cached"),
                 ("diff",), ("status", "--porcelain=v1", "--untracked-files=all"), ("worktree", "list", "--porcelain"))]
@@ -57,6 +63,11 @@ class PromotionFixture:
         record = {"target_before": target, "candidate_head": candidate, "health_checks": [check]}
         self.receipt.write_text(json.dumps({"pass_id": "promotion-fixture", "promotion_result": record}), encoding="utf-8")
         return self.diagnose(**env)
+
+    def rejected(self, snapshot, check, *options, **kwargs):
+        gate = dict(accepted=False, requested=True, validation_replay=[snapshot, check])
+        self.receipt.write_text(json.dumps({"milestone_gate": gate}), encoding="utf-8")
+        return self.diagnose(*options, **kwargs)
 
 
 def write_wheel(path, project, version, files, *, compression=ZIP_STORED):

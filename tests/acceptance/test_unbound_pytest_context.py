@@ -16,7 +16,6 @@ ORIGINAL = "BH_ARCHIVED_SHARD_FAILURE"
 
 
 def fixture_run(root, *, quiet=False, collection=False, verify=False):
-    root.mkdir(exist_ok=True)
     fixture = run_path(str(HELPER))["PromotionFixture"](root, **{ORIGINAL: ""})
     scripts = (
         "def test_prime():\n    catalog.steps.append('open')\n",
@@ -29,15 +28,12 @@ def fixture_run(root, *, quiet=False, collection=False, verify=False):
         "def test_local():\n    assert not catalog.bad\n"
         f"def test_transient():\n    assert not os.getenv('{ORIGINAL}')\n",
     )
-    for file, script in zip(FILES, scripts):
-        path = fixture.repo / file
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("import catalog\n\n" + script, encoding="ascii")
+    for path, script in zip(FILES, scripts):
+        fixture.write(path, "import catalog\n\n" + script)
     if quiet:
-        (fixture.repo / "pytest.ini").write_text("[pytest]\naddopts = -rN\n", encoding="ascii")
-    catalog = fixture.repo / "catalog.py"
+        fixture.write("pytest.ini", "[pytest]\naddopts = -rN\n")
     good_catalog = "steps = []\nbad = False\n"
-    catalog.write_text(good_catalog, encoding="ascii")
+    catalog = fixture.write("catalog.py", good_catalog)
     baseline = fixture.commit("Publish tariff")
     catalog.write_text("raise ImportError('price book unavailable')\n" if collection else "steps = []\nbad = True\n",
                        encoding="ascii")
@@ -47,9 +43,7 @@ def fixture_run(root, *, quiet=False, collection=False, verify=False):
     original = fixture.run(*command, **{ORIGINAL: "" if quiet or verify else "1"})
     check = {"command": ".venv/Scripts/python.exe -m pytest -q " + " ".join(map(json.dumps, FILES)),
              "reproduced_exit_code": original.returncode, "stdout_tail": original.stdout}
-    receipt = {"milestone_gate": {"accepted": False, "requested": True, "validation_replay": [
-        {"command": "controller:behavior-acceptance", "baseline_commit": baseline, "candidate_tree": candidate}, check,
-    ]}}
+    snapshot = {"command": "controller:behavior-acceptance", "baseline_commit": baseline, "candidate_tree": candidate}
     if verify:
         catalog.write_text(good_catalog + "offline = True\n", encoding="ascii")
         skipped = fixture.commit("defer invoice when the tariff is unavailable")
@@ -62,17 +56,14 @@ def fixture_run(root, *, quiet=False, collection=False, verify=False):
     before = fixture.dirty(catalog)
 
     def replay(*args):
-        fixture.receipt.write_text(json.dumps(receipt), encoding="ascii")
-        run = fixture.run(sys.executable, "-m", "blackhole_agent.suite_shards", "--replay-promotion",
-                          str(fixture.receipt), "--shard-timeout", "25", *args)
-        return run.returncode, json.loads(run.stdout) if run.stdout else {}
+        return fixture.rejected(snapshot, check, *args, timeout=25)
 
     if verify:
         observed = {"original_exits": [original.returncode, transient.returncode]}
         for name, revision in (("fixed", fixed), ("skipped", skipped), ("changed", changed), ("transient", fixed)):
             if name == "transient":
                 candidate = fixture.git("rev-parse", f"{fixed}^{{tree}}")
-                receipt["milestone_gate"]["validation_replay"][0]["candidate_tree"] = candidate
+                snapshot["candidate_tree"] = candidate
                 check.update(reproduced_exit_code=transient.returncode, stdout_tail=transient.stdout)
             code, report = replay("--verify-pytest-repair", revision)
             cases = report.get("cases", ())

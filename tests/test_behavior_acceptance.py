@@ -1,9 +1,7 @@
-import sys
-
 import pytest
 
 from blackhole_agent.behavior_acceptance import replay_behavior_acceptance
-from blackhole_agent.unbound import TurnDecision, evaluate_milestone
+from tests.acceptance.test_behavior_acceptance_replay_split import evaluate_seed_gate, observe
 from tests.test_unbound import git, init_repository
 
 VALUE_PROBE = """import json
@@ -94,40 +92,14 @@ def test_timeout_and_outside_probe_are_rejected(tmp_path):
     assert not replay_behavior_acceptance(tmp_path, baseline, "tests/acceptance/probe.py", timeout=1)["ok"]
 
 
-@pytest.fixture
-def milestone_gate(tmp_path, monkeypatch):
+def test_autonomous_milestone_retains_acceptance_receipt(tmp_path):
     baseline = fixture(tmp_path)
-    monkeypatch.setattr("blackhole_agent.unbound.run_workspace_goal_watchdog", lambda *a: None)
-
-    def evaluate(*, probe="tests/acceptance/probe.py", status="complete", command_exit=0):
-        decision = TurnDecision.from_payload({
-            "status": status, "done_when_met": True, "acceptance_probe": probe,
-            "capability_delta": "VALUE behavior repaired", "outcome_evidence": ["before/after observed values"],
-            "validation": [{"command": f'"{sys.executable}" -c "raise SystemExit({command_exit})"', "exit_code": 0}],
-        })
-        return evaluate_milestone(decision, workspace=tmp_path, changed_paths=["src/seed.py"], autonomous=True,
-                                  baseline_ref=baseline, mission_done_when="The seed API returns 2 for the caller.")
-
-    return evaluate
-
-
-def test_autonomous_milestone_retains_acceptance_receipt(milestone_gate):
-    gate = milestone_gate()
+    gate = evaluate_seed_gate(tmp_path, baseline, "tests/acceptance/probe.py", status="complete")
     assert gate.accepted, gate.reasons
     assert any(r["command"] == "controller:behavior-acceptance" and r["ok"] for r in gate.validation_replay)
-    assert not milestone_gate(probe="").accepted
+    assert not evaluate_seed_gate(tmp_path, baseline, "", status="complete").accepted
 
 
-def test_failed_behavior_acceptance_is_not_a_command_replay(tmp_path, milestone_gate):
-    """A real candidate crash and a failed validation receive separate gate reasons."""
-    from blackhole_agent.pattern_register import classify_unbound_turn
-
-    (tmp_path / "src" / "seed.py").write_text("raise RuntimeError('seed failed')\n", encoding="utf-8")
-    passing = milestone_gate(status="milestone")
-    failing = milestone_gate(status="milestone", command_exit=1)
-    assert passing.accepted is False
-    assert any("candidate probe crashed" in reason for reason in passing.reasons)
-    assert not any("validation replay failed" in reason for reason in passing.reasons)
-    assert any("validation replay failed" in reason and "exit 1" in reason for reason in failing.reasons)
-    events = classify_unbound_turn({"iteration": 2, "milestone_gate": passing.to_dict()})
-    assert events[0]["class_id"] == "milestone_rejected"
+def test_failed_behavior_acceptance_is_not_a_command_replay(tmp_path):
+    result = observe(tmp_path, crash=True)
+    assert result["passed"], result["observed"]

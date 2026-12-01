@@ -123,7 +123,7 @@ def retain_rejected_pytest_snapshot(repo: Path, acceptance: dict, replays: list[
 def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
              context: _PytestSelection | None = None, candidate_tree: str | None = None,
              deadline: float = float("inf"), watch_timeout: bool = False,
-             identify_tests: bool = False) -> dict[str, Any]:
+             identify_tests: bool = False, test_order: list[str] | None = None) -> dict[str, Any]:
     result = {"tree": candidate_tree, "cases": {}} if candidate_tree else {"commit": revision, "cases": {}}
     try:
         with _checkout(repo, revision, timeout, candidate_tree=candidate_tree, deadline=deadline) as (tree, env, python):
@@ -140,7 +140,7 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
             command = [str(python or sys.executable), "-I"]
             request = dict(rows=rows, targets=context.targets if context else available,
                            filters=context.filters if context else (), contextual=context is not None,
-                           watch_timeout=watch_timeout)
+                           watch_timeout=watch_timeout, test_order=test_order)
             if python is None:
                 # Legacy receipts use installed tools, without editable .pth files.
                 command.append("-S")
@@ -363,82 +363,112 @@ def _unbound_context(record: dict) -> tuple[str, str, _PytestSelection, list[dic
 
 def _failed_pytest_selection(row: dict) -> _PytestSelection | None:
     command = row.get("command")
-    selection = _pytest_selection(command) if isinstance(command, str) else None
-    if not selection:
+    if not isinstance(command, str) or not (selection := _pytest_selection(command)):
         return None
     if row.get("timed_out") is not True:
         return selection if row.get("reproduced_exit_code") in (1, 2) else None
     witness = row.get("pytest_timeout")
-    if isinstance(witness, dict):
-        node, phase = witness.get("nodeid"), witness.get("phase")
-        if isinstance(node, str) and "::" in node and node.partition("::")[0] in selection.files and phase in (
-            "setup", "call", "teardown",
-        ):
-            return selection
+    node, phase = (witness.get(key) for key in ("nodeid", "phase")) if isinstance(witness, dict) else (None, None)
+    if isinstance(node, str) and "::" in node and node.partition("::")[0] in selection.files:
+        return selection if phase in ("setup", "call", "teardown") else None
     return None
 
 
-def _isolate_modules(node: str, selection: _PytestSelection, rows: list[tuple[str, str]],
-                     observe: Callable[..., dict]) -> dict:
-    """Reduce one reproduced failure, never treating an unavailable trial as a passing test."""
+def _isolate_context(node: str, selection: _PytestSelection, rows: list[tuple[str, str]],
+                     observe: Callable[..., dict], *, by_node: bool, original: dict) -> dict:
+    """Minimize a reproduced failure with ordered tests or with whole modules."""
     victim, separator, case_name = node.partition("::")
     files = selection.files
+    result = {"status": "inconclusive", "nodeid": node}
     if not (separator and case_name and victim in files and len(set(selection.targets)) == len(selection.targets)):
-        return {"status": "inconclusive", "nodeid": node, "error": "expected a test node in a unique module selection"}
-    full = observe([node], context=selection)
+        return {**result, "error": "expected a test node in a unique module selection"}
+    full = observe([node], context=selection, test_order=[] if by_node else None)
     archived = {phase for phase, row in rows if row == node or row.startswith(node + " - ")}
     stages = [phase for phase in ("setup", "call", "teardown")
               if not archived or phase in archived or (phase != "call" and "fixture" in archived)]
-    phases = [_case_observation(full, node, phase) for phase in stages]
-    phases = [item for item in phases if item.get("nodeid") == node]
+    phases = [case for phase in stages if (case := _case_observation(full, node, phase)).get("nodeid") == node]
     failure = next((item for item in phases if item.get("failure")), None)
-    result = {"status": "inconclusive", "nodeid": node}
     if not failure:
         if archived and phases and all(item["status"] == "passed" for item in phases):
             result["status"] = "not_reproduced"
         return {**result, **({"error": full["error"]} if "error" in full else {})}
     phase, fingerprint = failure["phase"], failure["failure"]
-    tried = {}
-    result.update(phase=phase, failure=fingerprint, files=files)
+    message = original.get((phase, node), {}).get("message")
+    if by_node and message and message != failure.get("message"):
+        return {**result, "error": "replayed failure differs from the archived phase report"}
+    field = "nodes" if by_node else "files"
+    items = full.get("test_order", []) if by_node else files
+    if by_node and (node not in items or len(items) != len(set(items))):
+        return {**result, "error": "expected unique test nodes in the observed execution order"}
+    victim = node if by_node else victim
+    tried, trials = {}, []
+    result.update(phase=phase, failure=fingerprint, trials=trials, **{field: items})
+
+    def trial(subset: list[str]) -> dict:
+        key = tuple(subset)
+        if key not in tried and len(tried) < 32:
+            targets = selection.targets if by_node else tuple(
+                target for target in selection.targets if target.partition("::")[0] in subset
+            )
+            run = observe([node], context=replace(selection, targets=targets), test_order=subset if by_node else None)
+            case = _case_observation(run, node, phase)
+            if by_node and run.get("test_order") != subset:
+                case.update(status="selection_changed", failure=None)
+            incident = {field: subset, **case, "error": run.get("error")}
+            tried[key] = incident
+            trials.append(incident)
+        return tried.get(key, {})
+
+    if by_node and (prefix := items[:items.index(node) + 1]) != items:
+        if trial(prefix).get("failure") != fingerprint:
+            return result
+        result[field] = prefix
+
+    def removals(witness: list[str]):
+        others = [part for part in witness if part != victim]
+        width = max(1, len(others) // 2) if by_node else 1
+        while width:
+            for start in range(0, len(others), width):
+                excluded = set(others[start:start + width])
+                yield [part for part in witness if part not in excluded]
+            width //= 2
+
     while True:
-        witness = result["files"]
-        # Check the victim alone first, then restart after each successful removal.
-        removals = ([part for part in witness if part != file] for file in witness if file != victim)
-        for subset in chain(([victim],), removals):
+        witness = result[field]
+        # End with single removals so every remaining predecessor has a passing control.
+        for subset in chain(([victim],), removals(witness)):
             if subset == witness:
                 continue
-            key = tuple(subset)
-            if key not in tried and len(tried) < 32:
-                targets = tuple(target for target in selection.targets if target.partition("::")[0] in subset)
-                run = observe([node], context=replace(selection, targets=targets))
-                tried[key] = {"files": subset, **_case_observation(run, node, phase), "error": run.get("error")}
-            trial = tried.get(key, {})
-            if trial.get("nodeid") == node and trial.get("failure") == fingerprint:
-                result["files"] = subset
+            observation = trial(subset)
+            if observation.get("nodeid") == node and observation.get("failure") == fingerprint:
+                result[field] = subset
                 break
-            if trial.get("nodeid") != node or trial.get("status") != "passed":
-                return {**result, "trials": list(tried.values())}
+            if observation.get("nodeid") != node or observation.get("status") != "passed":
+                return result
         else:
-            result["status"] = "module_local" if witness == [victim] else "cross_module"
-            return {**result, "trials": list(tried.values())}
+            local, dependent = ("test_local", "order_dependent") if by_node else ("module_local", "cross_module")
+            result["status"] = local if witness == [victim] else dependent
+            return result
 
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "",
-                     repair_commit: str = "") -> dict[str, Any]:
+                     repair_commit: str = "", order_node: str = "") -> dict[str, Any]:
     """Compare observations in two private checkouts of the recorded snapshots."""
     repo = repo.resolve()
     verify = bool(repair_commit)
     try:
-        if verify and (not _OBJECT_ID.fullmatch(repair_commit) or isolate_node):
+        if verify and (not _OBJECT_ID.fullmatch(repair_commit) or isolate_node or order_node):
             raise ValueError("repair verification requires a full Git commit ID and the original test selection")
+        if order_node and isolate_node:
+            raise ValueError("select either test order or module isolation")
         record = json.loads(receipt.read_text(encoding="utf-8-sig"))
         context = candidate_tree = None
         if "milestone_gate" in record:
             target_id, candidate_tree, context, checks = _unbound_context(record)
             candidate_id = target_id
         else:
-            if isolate_node or repair_commit:
-                raise ValueError("module isolation and repair verification require a rejected Unbound pytest receipt")
+            if isolate_node or order_node or repair_commit:
+                raise ValueError("isolation and repair verification require a rejected Unbound pytest receipt")
             promotion = record["promotion_result"]
             checks = promotion["health_checks"]
             target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
@@ -452,7 +482,7 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate
                         "candidate": {"commit": candidate_id}, "cases": [],
                         "lint": {"findings": _compare_lint(before, after, old[0], new[0])}}
         archived_timeout = bool(context and failed.get("timed_out"))
-        if archived_timeout and isolate_node:
+        if archived_timeout and (isolate_node or order_node):
             raise ValueError("timeout replay requires the full module selection")
         original = {}
         reports = (failed["pytest_timeout"],) if archived_timeout else failed.get("pytest_failures") or ()
@@ -464,10 +494,13 @@ def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate
         rows = list(original) or _failed_tests(checks)
         observe = partial(_observe, repo, candidate_id, timeout=timeout, candidate_tree=candidate_tree,
                           watch_timeout=archived_timeout, identify_tests=verify)
-        if isolate_node:
-            isolation = _isolate_modules(isolate_node, context, rows, partial(observe, deadline=time.monotonic() + timeout))
-            return {**identity, "candidate": {"tree": candidate_tree}, "cases": [], "module_isolation": isolation,
-                    "ok": isolation["status"] in {"cross_module", "module_local"}}
+        if isolate_node or order_node:
+            field = "test_order_isolation" if order_node else "module_isolation"
+            bounded = partial(observe, deadline=time.monotonic() + timeout)
+            isolation = _isolate_context(isolate_node or order_node, context, rows, bounded,
+                                         by_node=bool(order_node), original=original)
+            return {**identity, "candidate": {"tree": candidate_tree}, "cases": [], field: isolation,
+                    "ok": isolation["status"] not in {"inconclusive", "not_reproduced"}}
         candidate = None
         if not rows:
             if verify:

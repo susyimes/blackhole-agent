@@ -29,6 +29,16 @@ def _fingerprint(detail):
     return hashlib.sha256(detail.encode("utf-8")).hexdigest()
 
 
+def _failure_detail(report):
+    crash = getattr(report.longrepr, "reprcrash", None)
+    tree = Path.cwd()
+    if crash is None:
+        return _normalize(str(report.longrepr), tree), {}
+    path = Path(crash.path)
+    origin = path.relative_to(tree) if path.is_relative_to(tree) else path
+    return _normalize(crash.message, tree), {"file": origin.as_posix(), "line": crash.lineno}
+
+
 def pytest_configure(config):
     limit = 0
     if __name__ == "_blackhole_pytest_cases":
@@ -122,9 +132,8 @@ class _Cases:
 def _record_failure(report, phase):
     if __name__ == "_blackhole_validation_pytest_report" and report.failed and not hasattr(report, "wasxfail"):
         output = Path(__file__).with_suffix(".jsonl")
-        crash = getattr(report.longrepr, "reprcrash", None)
-        message = crash.message if crash is not None else str(report.longrepr)
-        line = json.dumps(dict(nodeid=report.nodeid, phase=phase, message=_normalize(message, Path.cwd())[-800:]))
+        message, _ = _failure_detail(report)
+        line = json.dumps(dict(nodeid=report.nodeid, phase=phase, message=message[-800:]))
         with suppress(OSError):
             with output.open("ab") as stream:
                 if stream.tell() + len(line) + 1 <= 32 * 1024:
@@ -140,13 +149,15 @@ def pytest_runtest_logreport(report):
 
 
 class RecordedCases:
-    def __init__(self, rows, contextual, watchdog_directory):
+    def __init__(self, rows, contextual, watchdog_directory, test_order):
         self.contextual = contextual
         self.watchdog_directory = watchdog_directory
         self.discover = contextual and not rows
         self.rows = [row for row in rows if "::" in row]
         self.modules = dict.fromkeys(row for row in rows if "::" not in row)
         self.selected, self.pending, self.cases, self.collection_errors = {}, {}, {}, {}
+        self.test_order = test_order
+        self.order = []
 
     def pytest_configure(self, config):
         if self.watchdog_directory is not None:
@@ -172,9 +183,10 @@ class RecordedCases:
             node = row if row in matches else matches[0] if len(matches) == 1 else None
             if node is not None:
                 self.selected.setdefault(node, []).append(row)
-        if not self.contextual:
-            session.config.hook.pytest_deselected(items=[item for item in items if item.nodeid not in self.selected])
-            items[:] = [item for item in items if item.nodeid in self.selected]
+        if not self.contextual or self.test_order:
+            keep = set(self.test_order or self.selected)
+            session.config.hook.pytest_deselected(items=[item for item in items if item.nodeid not in keep])
+            items[:] = [item for item in items if item.nodeid in keep]
 
     def pytest_runtest_logreport(self, report):
         if not self.discover and report.nodeid not in self.selected:
@@ -183,23 +195,17 @@ class RecordedCases:
         if hasattr(report, "wasxfail"):
             outcome["status"] = "xfail"
         elif report.failed:
-            crash = getattr(report.longrepr, "reprcrash", None)
-            if crash is None and report.when == "call":
+            message, location = _failure_detail(report)
+            if not location and report.when == "call":
                 outcome["status"] = "error"
-            elif crash is None:
-                message = _normalize(str(report.longrepr), Path.cwd())
-                outcome.update(message=message[-800:], failure=_fingerprint(message))
             else:
-                tree = Path.cwd()
-                message = _normalize(crash.message, tree)
-                path = Path(crash.path)
-                origin = (path.relative_to(tree) if path.is_relative_to(tree) else path).as_posix()
-                diagnostic = json.dumps([origin, crash.lineno, message])
-                outcome.update(file=origin, line=crash.lineno, message=message[:800],
-                               failure=_fingerprint(diagnostic))
+                diagnostic = json.dumps([*location.values(), message]) if location else message
+                outcome.update(location, message=message[-800:], failure=_fingerprint(diagnostic))
         self.pending.setdefault(report.nodeid, {})[report.when] = outcome
 
     def pytest_runtest_logfinish(self, nodeid):
+        if self.test_order is not None:
+            self.order.append(nodeid)
         phases = self.pending.pop(nodeid, {})
         if phases:
             rows = self.selected.get(nodeid, ())
@@ -219,14 +225,18 @@ class RecordedCases:
             if observation["status"] is not None:
                 self.cases[module] = (module, {"collection": observation})
         errors = {node: detail for node, (_, detail) in self.collection_errors.items()}
-        return {"cases": self.cases, **({"collection_errors": errors} if errors else {})}
+        result = {"cases": self.cases, **({"collection_errors": errors} if errors else {})}
+        if self.test_order is not None:
+            result["test_order"] = self.order
+        return result
 
 
 def main(request):
     tree = Path.cwd()
     sys.path[:0] = [str(tree / "src"), str(tree)]
     output = Path(sys.argv[1])
-    cases = RecordedCases(request["rows"], request["contextual"], output.parent if request.get("watch_timeout") else None)
+    watchdog_directory = output.parent if request.get("watch_timeout") else None
+    cases = RecordedCases(request["rows"], request["contextual"], watchdog_directory, request.get("test_order"))
     args = ["-q"]
     if not cases.contextual:
         args += ["--rootdir", str(tree), "--color=no", "--tb=line", "-p", "no:cacheprovider",

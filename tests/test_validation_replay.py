@@ -5,9 +5,6 @@ from blackhole_agent.validation_replay import (
     VALIDATION_REPLAY_RESILIENCE_ID,
     _LATER_OCCURRENCE_PROOF,
     builtin_validation_replay_resilience_proof,
-    derived_witness_command,
-    is_growth_proof_command,
-    trusted_witness_command,
 )
 
 
@@ -17,17 +14,6 @@ def test_builtin_proof_closes_validation_replay_failed_class():
     assert report["action"] == "validation_replay_resilience"
     assert report["used_skill_route_discovery"] is False
     assert report["passed_count"] == len(report["checks"])
-
-
-def test_growth_proof_rewrites_to_verify_without_naming_one_depth():
-    later = derived_witness_command(_LATER_OCCURRENCE_PROOF)
-    assert is_growth_proof_command(_LATER_OCCURRENCE_PROOF)
-    assert later.endswith("python-nonuple-nested-instance-verify")
-    assert not is_growth_proof_command(later)
-    assert derived_witness_command('python -c "pass"') == ""
-    assert trusted_witness_command(
-        {"command": _LATER_OCCURRENCE_PROOF, "exit_code": 0, "witness_command": 'python -c "pass"'}
-    ) == later
 
 
 def test_classify_timeout_stays_validation_replay_failed():

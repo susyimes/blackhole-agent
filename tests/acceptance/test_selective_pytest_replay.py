@@ -34,18 +34,28 @@ def test_selected_outside_marker():
     catalog.steps.append('excluded marker')
 
 @pytest.mark.smoke
+@pytest.mark.parametrize('batch', ['evening shift', *range(40)])
+def test_selected_apply_rate(batch):
+    if batch == 'evening shift':
+        catalog.active = True
+
+@pytest.mark.smoke
 def test_selected_tariff():
+    assert not catalog.active or catalog.rate == 7
+
+@pytest.mark.smoke
+def test_selected_seed_context():
     assert catalog.steps == ['weekday - late']
-    assert catalog.rate == 7
 """,
     }
     for name, source in files.items():
         prefix = "import catalog, pytest\n" if name.endswith(".py") else ""
         (fixture.repo / name).write_text(prefix + source, encoding="ascii")
+    state = "steps = []\nactive = False\nrate = "
     catalog = fixture.repo / "catalog.py"
-    catalog.write_text("steps = []\nrate = 7\n", encoding="ascii")
+    catalog.write_text(state + "7\n", encoding="ascii")
     baseline = fixture.commit("Publish tariff 7")
-    catalog.write_text("steps = []\nrate = 9\n", encoding="ascii")
+    catalog.write_text(state + "9\n", encoding="ascii")
     fixture.git("add", "catalog.py")
     tree = fixture.git("write-tree")
     command = (
@@ -60,32 +70,33 @@ def test_selected_tariff():
     promotion_replay.retain_rejected_pytest_snapshot(fixture.repo, snapshot, [check])
     dirty = fixture.dirty(catalog)
 
-    def diagnose(row):
-        fixture.receipt.write_text(json.dumps({"milestone_gate": {
-            "accepted": False, "requested": True, "validation_replay": [snapshot, row],
-        }}), encoding="ascii")
-        return fixture.diagnose()
+    def diagnose(row, *options, **kwargs):
+        gate = dict(accepted=False, requested=True, validation_replay=[snapshot, row])
+        fixture.receipt.write_text(json.dumps({"milestone_gate": gate}), encoding="ascii")
+        return fixture.diagnose(*options, **kwargs)
 
     exit_code, report = diagnose(check)
-    legacy_code, legacy = diagnose({**check, "pytest_failures": []})
-    refused, denial = diagnose({**check, "command": command + " -p no:terminal"})
-    observed = {
-        "original_exit": check["reproduced_exit_code"],
-        "original_nodes": [row["nodeid"] for row in check.get("pytest_failures", ())],
-        "retained_tree": tree in snapshot.get("retained_refs", {}).values(),
-        "replay_exit": exit_code,
-        "snapshot_exits": [report.get(role, {}).get("exit_code") for role in ("target", "candidate")],
-        "attribution": [[row["reported"], row["phase"], row["outcome"]] for row in report["cases"]],
-        "quiet_receipt_attributed": legacy_code == 0 and [row["outcome"] for row in legacy["cases"]] == ["introduced"],
-        "unsupported_option_refused": refused == 1 and "no failed standalone" in denial.get("error", ""),
-        "checkout_preserved": fixture.state() == dirty,
-    }
     victim = tariff + "::test_selected_tariff"
-    return {"observed": {**observed, "error": report.get("error")}, "passed": observed == {
-        "original_exit": 1, "original_nodes": [victim], "retained_tree": True, "replay_exit": 0,
-        "snapshot_exits": [0, 1], "attribution": [[victim, "call", "introduced"]],
-        "quiet_receipt_attributed": True, "unsupported_option_refused": True, "checkout_preserved": True,
-    }}
+    predecessor = tariff + "::test_selected_apply_rate[evening shift]"
+    order_exit, order = diagnose(check, "--isolate-pytest-order", victim, timeout=35)
+    isolation = order.get("test_order_isolation", {})
+    trials = {tuple(row["nodes"]): row for row in isolation.get("trials", ())}
+    refused, denial = diagnose({**check, "command": command + " -p no:terminal"})
+    failed = [row["nodeid"] for row in check.get("pytest_failures", ())]
+    exits = [report.get(side, {}).get("exit_code") for side in ("target", "candidate")]
+    attribution = [(row["reported"], row["phase"], row["outcome"]) for row in report["cases"]]
+    witness = isolation.get("nodes")
+    alone = trials.get((victim,), {}).get("status")
+    failure = isolation.get("failure")
+    preserved = fixture.state() == dirty
+    passed = (check["reproduced_exit_code"] == 1 and failed == [victim] and exits == [0, 1] and exit_code == 0
+              and tree in snapshot.get("retained_refs", {}).values() and attribution == [(victim, "call", "introduced")]
+              and refused == 1 and "no failed standalone" in denial.get("error", "") and preserved
+              and order_exit == 0 and isolation.get("status") == "order_dependent" and witness == [predecessor, victim]
+              and alone == "passed" and bool(failure) and failure == trials.get((predecessor, victim), {}).get("failure"))
+    return {"passed": passed, "observed": {"recorded_failures": failed, "snapshot_exits": exits,
+            "attribution": attribution, "witness": witness, "victim_alone": alone, "failure": failure,
+            "checkout_preserved": preserved, "isolation_exit": order_exit, "error": report.get("error")}}
 
 
 if __name__ == "__main__":

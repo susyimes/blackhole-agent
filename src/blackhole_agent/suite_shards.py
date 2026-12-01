@@ -411,6 +411,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     replay_mode = parser.add_mutually_exclusive_group()
     replay_mode.add_argument("--isolate-pytest-modules", metavar="NODEID", default="",
                              help="reduce a reproduced Unbound test failure to its necessary pytest modules")
+    replay_mode.add_argument("--isolate-pytest-order", metavar="NODEID", default="",
+                             help="find the preceding tests needed to reproduce an archived failure")
     replay_mode.add_argument("--verify-pytest-repair", metavar="COMMIT", default="",
                              help="verify that a commit repairs the reported failure in a rejected pytest shard")
     parser.add_argument("--shards", type=int, default=DEFAULT_SHARD_COUNT, help="number of shards")
@@ -425,10 +427,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from blackhole_agent.promotion_replay import replay_promotion
 
         report = replay_promotion(Path(args.repo), args.replay_promotion, timeout=args.shard_timeout,
-                                  isolate_node=args.isolate_pytest_modules, repair_commit=args.verify_pytest_repair)
+                                  isolate_node=args.isolate_pytest_modules, repair_commit=args.verify_pytest_repair,
+                                  order_node=args.isolate_pytest_order)
         print(json.dumps(report, sort_keys=True))
         return 0 if report["ok"] else 1
-    if args.isolate_pytest_modules or args.verify_pytest_repair:
+    if args.isolate_pytest_modules or args.isolate_pytest_order or args.verify_pytest_repair:
         parser.error("pytest replay modes require --replay-promotion")
     if args.case_timeout is not None and (not math.isfinite(args.case_timeout) or args.case_timeout <= 0):
         parser.error("--case-timeout must be positive and finite")

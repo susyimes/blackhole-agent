@@ -1,3 +1,4 @@
+# replay-input: tests/acceptance/test_promotion_locked_dependencies.py
 """Inspect the original validator output from a rejected Unbound turn."""
 
 import json
@@ -7,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from runpy import run_path
 
+from blackhole_agent import unbound
 from blackhole_agent.unbound import KernelTurnResult, UnboundMission, build_turn_prompt, load_mission, run_unbound_turn, save_mission
 
 
@@ -25,24 +28,16 @@ raise SystemExit(mode)
 
 
 def observe(root):
-    repo = root / "checkout"
-    repo.mkdir()
-
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=repo, stderr=subprocess.PIPE).decode().strip()
-
-    git("init", "-qb", "mission")
-    validator = repo / "src/validator.py"
-    validator.parent.mkdir()
-    validator.write_text("raise SystemExit(0)\n", encoding="utf-8")
-    git("add", "src/validator.py")
-    git("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid", "-c", "commit.gpgsign=false",
-        "commit", "--no-verify", "-qm", "Initial validator")
-    head = git("rev-parse", "HEAD")
+    helper = Path(unbound.__file__).resolve().parents[2] / "tests/acceptance/test_promotion_locked_dependencies.py"
+    fixture = run_path(str(helper))["PromotionFixture"](root, checkout="checkout")
+    repo, git = fixture.repo, fixture.git
+    validator = fixture.write("src/validator.py", "raise SystemExit(0)\n")
+    head = fixture.commit("Initial validator")
+    branch = git("branch", "--show-current")
     state_path = root / "mission/state.json"
     save_mission(state_path, UnboundMission(
         schema_version=1, mission_id="failure-evidence", created_at="", updated_at="", repo_path=str(repo),
-        workspace_path=str(repo), branch="mission", target_branch="mission", base_head=head,
+        workspace_path=str(repo), branch=branch, target_branch=branch, base_head=head,
         last_milestone_head=head, goal="Update the real validator", done_when="The validator succeeds.",
         stage="execution", selection_checked=True, operator_supplied=True,
     ))
