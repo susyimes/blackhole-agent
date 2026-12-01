@@ -13,10 +13,10 @@ from typing import Any, Mapping
 from urllib.parse import quote
 from uuid import UUID
 
-from blackhole_agent.kernels.run_receipt import CliRunResult, record_preflight, reserve_run_paths, tail_text, timeout_text
+from blackhole_agent.kernels.run_receipt import (
+    CliRunResult, FailureRecovery, capture_cli_exit, record_preflight, reserve_run_paths, tail_text,
+)
 from blackhole_agent.process_capture import run_captured_process
-
-_DEFAULT_COMMAND_RUNNER = subprocess.run
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,7 @@ class GrokCliKernel:
         cwd: Path,
         output_dir: Path,
         timeout_seconds: int = 3600,
+        on_failure: FailureRecovery | None = None,
     ) -> GrokCliRunResult:
         output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -73,35 +74,10 @@ class GrokCliKernel:
         record_preflight("grok", result_path, provider_preflight)
 
         command = build_grok_command(self.config, cwd=cwd, prompt_file=task_path)
-        launch_env = grok_launch_environment()
-        timed_out = False
-        try:
-            if self._command_runner is _DEFAULT_COMMAND_RUNNER:
-                completed = run_captured_process(
-                    command,
-                    cwd=cwd,
-                    timeout=timeout_seconds,
-                    env=launch_env,
-                )
-            else:
-                completed = self._command_runner(
-                    command,
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_seconds,
-                    env=launch_env,
-                )
-            returncode = int(completed.returncode)
-            stdout = completed.stdout or ""
-            stderr = completed.stderr or ""
-        except subprocess.TimeoutExpired as error:
-            timed_out = True
-            returncode = 124
-            stdout = timeout_text(error.stdout)
-            stderr = timeout_text(error.stderr) or f"Timed out after {timeout_seconds} seconds."
+        returncode, timed_out, stdout, stderr = capture_cli_exit(
+            command, self._command_runner, run_captured_process, cwd=cwd, timeout=timeout_seconds,
+            utf8_runner=True, env=grok_launch_environment(),
+        )
 
         last_message = extract_grok_last_message(stdout)
         if last_message:
@@ -118,7 +94,7 @@ class GrokCliKernel:
             stderr_tail=tail_text(stderr),
             last_message=last_message,
         )
-        result.save("grok", result.receipt(cwd, provider="grok_cli"))
+        result.save("grok", result.receipt(cwd, provider="grok_cli"), on_failure)
         result.check_exit("Grok", timeout_seconds)
         if not result.last_message:
             raise RuntimeError(f"Grok CLI returned no final message; result details were written to {result_path}.")

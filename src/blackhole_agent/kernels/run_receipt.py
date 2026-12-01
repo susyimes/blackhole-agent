@@ -1,10 +1,32 @@
-"""The exact process result stays available to callers after a CLI failure."""
+"""Capture the process outcome and persist it before raising a CLI failure."""
 
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from blackhole_agent.file_guard import atomic_write_text, json_text
+
+FailureRecovery = Callable[[Path], dict[str, str]]
+# An injected runner may replace subprocess.run after the kernel was constructed.
+_DEFAULT_RUNNER = subprocess.run
+
+
+def capture_cli_exit(
+    command: list[str], runner: Callable, capture: Callable, *, cwd: Path, timeout: int,
+    utf8_runner: bool = False, **options: Any,
+) -> tuple[int, bool, str, str]:
+    """Keep timeout output and the original exit code across all growth kernels."""
+    try:
+        if runner is _DEFAULT_RUNNER:
+            completed = capture(command, cwd=cwd, timeout=timeout, **options)
+        else:
+            if utf8_runner:
+                options.update(encoding="utf-8", errors="replace")
+            completed = runner(command, cwd=cwd, timeout=timeout, capture_output=True, text=True, **options)
+    except subprocess.TimeoutExpired as exc:
+        return 124, True, timeout_text(exc.stdout), timeout_text(exc.stderr) or f"Timed out after {timeout} seconds."
+    return int(completed.returncode), False, completed.stdout or "", completed.stderr or ""
 
 
 @dataclass(frozen=True)
@@ -30,7 +52,12 @@ class CliRunResult:
             data["result_path"] = str(self.result_path)
         return data
 
-    def save(self, provider: str, receipt: dict[str, Any]) -> None:
+    def save(self, provider: str, receipt: dict[str, Any], on_failure: FailureRecovery | None = None) -> None:
+        if on_failure is not None and (self.returncode or self.timed_out):
+            # Keep the process outcome even if the controller stops during the Git export.
+            pending = {**receipt, "edit_recovery": {"status": "pending"}}
+            atomic_write_text(self.result_path, json_text(pending, ensure_ascii=True))
+            receipt["edit_recovery"] = on_failure(self.result_path)
         text = json_text(receipt, ensure_ascii=True)
         atomic_write_text(self.result_path, text)
         atomic_write_text(self.result_path.with_name(f"latest-{provider}-run.json"), text)
@@ -69,7 +96,7 @@ def reserve_run_paths(provider: str, output_dir: Path, timestamp: str) -> tuple[
         task = output_dir / f"{provider}-task-{suffix}.md"
         message = output_dir / f"{provider}-last-message-{suffix}.md"
         receipt = output_dir / f"{provider}-run-{suffix}.json"
-        if message.exists() or receipt.exists():
+        if message.exists() or receipt.exists() or receipt.with_suffix(".patch").exists():
             continue
         try:
             task.touch(exist_ok=False)

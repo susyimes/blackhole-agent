@@ -177,87 +177,55 @@ def digest_with_proposal() -> dict:
     }
 
 
-def test_cli_codex_mode_runs_terminal_driven_controller_journey(tmp_path, monkeypatch):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    output_dir = tmp_path / "out"
-    calls: list[list[str]] = []
-    codex_commands: list[list[str]] = []
+def init_growth_checkout(path):
+    path.mkdir(exist_ok=True)
 
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "core.hooksPath=", *args], cwd=path, text=True).strip()
+
+    git("init", "-qb", "main")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false",
+        "commit", "-q", "--allow-empty", "-m", "seed")
+    return git
+
+
+def capture_codex_call(monkeypatch, reply="codex done"):
+    calls = []
+
+    def capture(command, **kwargs):
+        calls.append((command, kwargs))
+        Path(command[command.index("--output-last-message") + 1]).write_text(reply, encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("blackhole_agent.kernels.codex_cli.run_captured_process", capture)
+    return calls
+
+
+def test_cli_codex_mode_runs_terminal_driven_controller_journey(tmp_path, monkeypatch):
+    repo, output_dir = tmp_path / "repo", tmp_path / "out"
+    git = init_growth_checkout(repo)
+    base = git("rev-parse", "HEAD")
+    calls = capture_codex_call(monkeypatch, "journey complete")
     row = event_payload("terminal-e2e", "PushEvent", "terminal-driven end-to-end journey tests for local agent runner")
     row["payload"]["commits"][0]["sha"] = "abc123"
     session = FakeSession(FakeResponse([row]))
-    monkeypatch.setattr(github_growth, "GitHubEventsClient", lambda **kwargs: GitHubEventsClient(session=session, **kwargs))
+    monkeypatch.setattr(github_growth, "GitHubEventsClient", lambda **kw: GitHubEventsClient(session=session, **kw))
 
-    def fake_run(command, **kwargs):
-        calls.append(command)
-        if command == ["git", "status", "--porcelain"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command == ["git", "rev-parse", "--verify", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="base123\n", stderr="")
-        if command == ["git", "rev-parse", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="candidate123\n", stderr="")
-        if command == ["git", "branch", "--show-current"]:
-            return subprocess.CompletedProcess(command, 0, stdout="main\n", stderr="")
-        if command[:2] == ["git", "update-ref"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command[:3] == ["git", "switch", "-c"]:
-            return subprocess.CompletedProcess(command, 0, stdout="switched\n", stderr="")
-        if command[1:4] == ["exec", "--cd", str(repo)]:
-            codex_commands.append(command)
-            last_message = command[command.index("--output-last-message") + 1]
-            Path(last_message).write_text("journey complete", encoding="utf-8")
-            return subprocess.CompletedProcess(command, 0, stdout="codex ok\n", stderr="")
-        raise AssertionError(f"unexpected command: {command}")
-
-    monkeypatch.setattr(github_growth.subprocess, "run", fake_run)
-    original_prepare_self_evolution_branch = github_growth.prepare_self_evolution_branch
-    original_run_self_evolution_codex = github_growth.run_self_evolution_codex
-
-    def fake_prepare_self_evolution_branch(*args, **kwargs):
-        kwargs["command_runner"] = fake_run
-        return original_prepare_self_evolution_branch(*args, **kwargs)
-
-    def fake_run_self_evolution_codex(*args, **kwargs):
-        kwargs["command_runner"] = fake_run
-        return original_run_self_evolution_codex(*args, **kwargs)
-
-    monkeypatch.setattr(github_growth, "prepare_self_evolution_branch", fake_prepare_self_evolution_branch)
-    monkeypatch.setattr(github_growth, "run_self_evolution_codex", fake_run_self_evolution_codex)
-    result = CliRunner().invoke(
-        app,
-        [
-            "--repos",
-            "omnigent-ai/omnigent",
-            "--output-dir",
-            str(output_dir),
-            "--repo-path",
-            str(repo),
-            "--evolution-mode",
-            "codex",
-            "--proposal-mode",
-            "heuristic",
-            "--codex-timeout-seconds",
-            "12",
-            "--model",
-            "gpt-5.5",
-            "--claude-sdk-permission-mode",
-            "auto",
-            "--allow-claude-sdk-auto-permission-mode",
-            "--extra-instruction",
-            "Keep this journey terminal-driven.",
-        ],
-    )
-
+    result = CliRunner().invoke(app, [
+        "--repos", "omnigent-ai/omnigent", "--output-dir", str(output_dir), "--repo-path", str(repo),
+        "--evolution-mode", "codex", "--proposal-mode", "heuristic", "--codex-timeout-seconds", "12",
+        "--model", "gpt-5.5", "--claude-sdk-permission-mode", "auto", "--allow-claude-sdk-auto-permission-mode",
+        "--extra-instruction", "Keep this journey terminal-driven.",
+    ])
     assert result.exit_code == 0, result.output
     assert "Wrote self-evolution plan" in result.output
     assert "Wrote rollback point" in result.output
     assert "Codex kernel exited with 0" in result.output
-    assert codex_commands, "expected the controller to launch the Codex CLI kernel"
-    assert "--sandbox" in codex_commands[0]
-    assert codex_commands[0][codex_commands[0].index("--model") + 1] == "gpt-5.5"
-    assert "--ask-for-approval" not in codex_commands[0]
-    assert any(call[:3] == ["git", "switch", "-c"] for call in calls)
+    (command, options), = calls
+    assert options["cwd"] == repo
+    assert "--sandbox" in command
+    assert command[command.index("--model") + 1] == "gpt-5.5"
+    assert "--ask-for-approval" not in command
 
     digest = json.loads((output_dir / "latest.json").read_text(encoding="utf-8"))
     plan = json.loads((output_dir / "latest-self-evolution-plan.json").read_text(encoding="utf-8"))
@@ -273,7 +241,8 @@ def test_cli_codex_mode_runs_terminal_driven_controller_journey(tmp_path, monkey
     assert run["codex_cli"]["allow_claude_sdk_auto_permission_mode"] is True
     assert manifest["proposal_ids"] == ["terminal-e2e-1"]
     assert manifest["validation_gates"] == ["narrow-local-verification"]
-    assert rollback["original_head"] == "base123"
+    assert rollback["original_head"] == git("rev-parse", rollback["rollback_ref"]) == base
+    assert git("branch", "--show-current") == plan["branch_name"]
 
 
 def test_normalize_pull_request_event_extracts_reviewable_text():
@@ -2614,88 +2583,83 @@ def test_persona_layer_captures_operational_self_model():
 
 
 def test_prepare_self_evolution_branch_rejects_dirty_worktree(tmp_path):
+    init_growth_checkout(tmp_path)
     plan = build_self_evolution_plan(digest_with_proposal(), repo_path=tmp_path)
-    assert plan is not None
-
-    def dirty_runner(command, **kwargs):
-        assert command == ["git", "status", "--porcelain"]
-        return subprocess.CompletedProcess(command, 0, stdout=" M file.py\n", stderr="")
-
+    (tmp_path / "pending.py").write_text("pending = True")
     with pytest.raises(RuntimeError, match="dirty worktree"):
-        prepare_self_evolution_branch(plan, command_runner=dirty_runner)
+        prepare_self_evolution_branch(plan)
 
 
 def test_prepare_self_evolution_branch_writes_rollback_point(tmp_path):
-    plan = build_self_evolution_plan(digest_with_proposal(), repo_path=tmp_path)
-    assert plan is not None
-    commands = []
-
-    def runner(command, **kwargs):
-        commands.append((command, kwargs))
-        if command == ["git", "status", "--porcelain"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command == ["git", "rev-parse", "--verify", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="abc123def4567890\n", stderr="")
-        if command == ["git", "branch", "--show-current"]:
-            return subprocess.CompletedProcess(command, 0, stdout="main\n", stderr="")
-        if command[:2] == ["git", "update-ref"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command[:3] == ["git", "switch", "-c"]:
-            return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
-        raise AssertionError(f"unexpected command: {command}")
-
-    rollback_point = prepare_self_evolution_branch(
-        plan,
-        output_dir=tmp_path / "out",
-        command_runner=runner,
-    )
+    repo = tmp_path / "repo"
+    git = init_growth_checkout(repo)
+    base = git("rev-parse", "HEAD")
+    plan = build_self_evolution_plan(digest_with_proposal(), repo_path=repo)
+    rollback_point = prepare_self_evolution_branch(plan, output_dir=tmp_path / "out")
 
     assert rollback_point is not None
     assert rollback_point.original_branch == "main"
-    assert rollback_point.original_head == "abc123def4567890"
-    expected_namespace = hashlib.sha256(str(tmp_path.resolve()).encode("utf-8")).hexdigest()[:8]
+    assert rollback_point.original_head == base
+    expected_namespace = hashlib.sha256(str(repo.resolve()).encode("utf-8")).hexdigest()[:8]
     assert rollback_point.rollback_ref.startswith(f"refs/blackhole-agent/rollback/{expected_namespace}/")
     assert rollback_point.restore_commands[0] == ["git", "switch", "main"]
     assert rollback_point.restore_commands[1] == ["git", "reset", "--hard", rollback_point.rollback_ref]
     assert (tmp_path / "out" / "latest-rollback-point.json").exists()
     assert (tmp_path / "out" / "latest-rollback-point.md").exists()
     latest = json.loads((tmp_path / "out" / "latest-rollback-point.json").read_text(encoding="utf-8"))
-    assert latest["original_head"] == "abc123def4567890"
+    assert latest["original_head"] == base
     assert latest["restore_commands"][2] == ["git", "clean", "-fd"]
-    assert commands[3][0][:2] == ["git", "update-ref"]
-    assert commands[4][0] == ["git", "switch", "-c", plan.branch_name]
+    assert git("rev-parse", rollback_point.rollback_ref) == base
+    assert git("branch", "--show-current") == plan.branch_name
 
 
-def test_prepare_branch_and_run_codex_invoke_expected_commands(tmp_path):
-    plan = build_self_evolution_plan(digest_with_proposal(), repo_path=tmp_path)
-    assert plan is not None
-    commands = []
+BOUNDARY_REQUIREMENT = (
+    "Only offensive behavior, abuse, unauthorized access, or privacy leakage is review-only; "
+    "all other rollback-backed local changes may proceed."
+)
+NO_COVERAGE_DROP = {"applies": False, "status_on_drop": "not-applicable", "blocking": False}
+PASSED_BYPASS_GUARD = {
+    "status": "passed", "blocked_labels": [],
+    "policy": "bypass-style labels are metadata only and cannot grant autonomous local apply",
+}
 
-    def runner(command, **kwargs):
-        commands.append((command, kwargs))
-        if command == ["git", "status", "--porcelain"]:
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command == ["git", "rev-parse", "--verify", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="def456abc789\n", stderr="")
-        if command[:3] == ["git", "switch", "-c"]:
-            return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
-        last_message = command[command.index("--output-last-message") + 1]
-        with open(last_message, "w", encoding="utf-8") as handle:
-            handle.write("codex done")
-        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
-    prepare_self_evolution_branch(plan, command_runner=runner)
-    result = run_self_evolution_codex(
-        plan,
-        output_dir=tmp_path / "out",
-        model="gpt-5",
-        profile="test-profile",
-        command_runner=runner,
-    )
+def expected_control(proposal_id, *, scope="", gate="", reviewer="general-maintainer-review", validation=False,
+                     blocked=False):
+    control = {
+        "proposal_id": proposal_id, "kind": "follow_up_issue" if blocked else "test",
+        "implementation_scope": scope, "validation_gate": gate,
+        "autonomous_local_apply": (
+            "False (reviewable proposal only; local validation artifacts may still be updated)" if blocked else "True"
+        ),
+        "validation_preflight": {
+            "status": "blocked_by_safety_boundary" if blocked else "ready",
+            "requires_unit_test_or_coverage": validation, "has_unit_test_signal": validation,
+            "has_coverage_signal": False, "validation_gaps": [], "safety_block": blocked,
+            "blocks_autonomous_apply": blocked,
+        },
+        "review_metadata": {
+            "reviewer_routes": [reviewer],
+            "coverage_drop_signal": NO_COVERAGE_DROP,
+            "bypass_label_guard": PASSED_BYPASS_GUARD,
+        },
+    }
+    if blocked:
+        control["safety_boundary_requirement"] = BOUNDARY_REQUIREMENT
+    return control
 
-    assert commands[0][0] == ["git", "status", "--porcelain"]
-    assert commands[1][0] == ["git", "switch", "-c", plan.branch_name]
-    nested_command = commands[2][0]
+
+def test_prepare_branch_and_run_codex_invoke_expected_commands(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    git = init_growth_checkout(repo)
+    base = git("rev-parse", "HEAD")
+    plan = build_self_evolution_plan(digest_with_proposal(), repo_path=repo)
+    calls = capture_codex_call(monkeypatch)
+    prepare_self_evolution_branch(plan)
+    result = run_self_evolution_codex(plan, output_dir=tmp_path / "out", model="gpt-5", profile="test-profile")
+
+    assert git("branch", "--show-current") == plan.branch_name
+    (nested_command, options), = calls
     assert nested_command[1] == "exec"
     assert nested_command[-1] == "-"
     assert "--output-last-message" in nested_command
@@ -2703,11 +2667,10 @@ def test_prepare_branch_and_run_codex_invoke_expected_commands(tmp_path):
     profile_index = nested_command.index("--profile")
     assert nested_command[model_index : model_index + 2] == ["--model", "gpt-5"]
     assert nested_command[profile_index : profile_index + 2] == ["--profile", "test-profile"]
-    assert commands[2][1]["input"] == plan.task
+    assert options["input"] == plan.task
     assert result.returncode == 0
     assert result.task_path.exists()
     assert result.last_message == "codex done"
-    assert commands[3][0] == ["git", "rev-parse", "--verify", "HEAD"]
     run_metadata = json.loads((tmp_path / "out" / "latest-self-evolution-run.json").read_text(encoding="utf-8"))
     assert run_metadata["codex_cli"] == {
         "model": "gpt-5",
@@ -2724,7 +2687,7 @@ def test_prepare_branch_and_run_codex_invoke_expected_commands(tmp_path):
     assert manifest["schema_version"] == 1
     assert manifest["source_digest_id"] == plan.source_digest_id
     assert manifest["branch_name"] == plan.branch_name
-    assert manifest["target_head"] == "def456abc789"
+    assert manifest["target_head"] == base
     assert manifest["returncode"] == 0
     assert manifest["codex_cli"] == run_metadata["codex_cli"]
     assert manifest["provider_preflight"]["route_selector"] == "model_and_profile"
@@ -2732,37 +2695,7 @@ def test_prepare_branch_and_run_codex_invoke_expected_commands(tmp_path):
     assert manifest["proposal_ids"] == ["p1"]
     assert manifest["replayable_validation_report"]["provenance"]["capability_theme_id"] == plan.capability_theme_window["theme_id"]
     assert manifest["replayable_validation_report"]["required_fields"] == EXPECTED_REPORT_FIELDS
-    assert manifest["proposal_controls"] == [
-        {
-            "proposal_id": "p1",
-            "kind": "test",
-            "implementation_scope": "",
-            "validation_gate": "",
-            "autonomous_local_apply": "True",
-            "validation_preflight": {
-                "status": "ready",
-                "requires_unit_test_or_coverage": False,
-                "has_unit_test_signal": False,
-                "has_coverage_signal": False,
-                "validation_gaps": [],
-                "safety_block": False,
-                "blocks_autonomous_apply": False,
-            },
-            "review_metadata": {
-                "reviewer_routes": ["general-maintainer-review"],
-                "coverage_drop_signal": {
-                    "applies": False,
-                    "status_on_drop": "not-applicable",
-                    "blocking": False,
-                },
-                "bypass_label_guard": {
-                    "status": "passed",
-                    "blocked_labels": [],
-                    "policy": "bypass-style labels are metadata only and cannot grant autonomous local apply",
-                },
-            },
-        }
-    ]
+    assert manifest["proposal_controls"] == [expected_control("p1")]
     assert manifest["validation_gates"] == []
     assert manifest["evidence_urls"] == ["https://github.com/example/repo/pull/1"]
     assert manifest["task_path"] == str(result.task_path)
@@ -2771,61 +2704,27 @@ def test_prepare_branch_and_run_codex_invoke_expected_commands(tmp_path):
     assert result.result_path.exists()
 
 
-def test_self_evolution_manifest_records_local_governance_controls(tmp_path):
-    event = push_event("governance", "policies pause before risky shell commands and cap spend")
-    proposal = build_proposals(extract_growth_signals([event], topics=["agent"]))[0]
-    plan = build_self_evolution_plan(
-        {
-            "digest_id": "github-growth-governance-control",
-            "generated_at": "2026-06-15T06:42:33Z",
-            "proposals": [proposal],
-        },
-        repo_path=tmp_path,
-    )
+def run_proposal_manifest(tmp_path, monkeypatch, proposal, digest_id, stamp):
+    repo = tmp_path / "repo"
+    init_growth_checkout(repo)
+    digest = {"digest_id": digest_id, "generated_at": stamp, "proposals": [proposal]}
+    plan = build_self_evolution_plan(digest, repo_path=repo)
     assert plan is not None
 
-    def runner(command, **kwargs):
-        if command == ["git", "rev-parse", "--verify", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="governance-head\n", stderr="")
-        last_message = command[command.index("--output-last-message") + 1]
-        with open(last_message, "w", encoding="utf-8") as handle:
-            handle.write("codex done")
-        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+    capture_codex_call(monkeypatch)
+    output = tmp_path / "out"
+    run_self_evolution_codex(plan, output_dir=output, model="gpt-5")
+    return json.loads((output / "latest-self-evolution-manifest.json").read_bytes())
 
-    run_self_evolution_codex(plan, output_dir=tmp_path / "out", model="gpt-5", command_runner=runner)
 
-    manifest = json.loads((tmp_path / "out" / "latest-self-evolution-manifest.json").read_text(encoding="utf-8"))
-    assert manifest["proposal_controls"] == [
-        {
-            "proposal_id": "governance-1",
-            "kind": "test",
-            "implementation_scope": "local_validation_candidate",
-            "validation_gate": "narrow-local-verification",
-            "autonomous_local_apply": "True",
-            "validation_preflight": {
-                "status": "ready",
-                "requires_unit_test_or_coverage": True,
-                "has_unit_test_signal": True,
-                "has_coverage_signal": False,
-                "validation_gaps": [],
-                "safety_block": False,
-                "blocks_autonomous_apply": False,
-            },
-            "review_metadata": {
-                "reviewer_routes": ["validation-maintainer-review"],
-                "coverage_drop_signal": {
-                    "applies": False,
-                    "status_on_drop": "not-applicable",
-                    "blocking": False,
-                },
-                "bypass_label_guard": {
-                    "status": "passed",
-                    "blocked_labels": [],
-                    "policy": "bypass-style labels are metadata only and cannot grant autonomous local apply",
-                },
-            },
-        }
-    ]
+def test_self_evolution_manifest_records_local_governance_controls(tmp_path, monkeypatch):
+    event = push_event("governance", "policies pause before risky shell commands and cap spend")
+    proposal = build_proposals(extract_growth_signals([event], topics=["agent"]))[0]
+    manifest = run_proposal_manifest(tmp_path, monkeypatch, proposal, "github-growth-governance-control", "2026-06-15T06:42:33Z")
+    assert manifest["proposal_controls"] == [expected_control(
+        "governance-1", scope="local_validation_candidate", gate="narrow-local-verification",
+        reviewer="validation-maintainer-review", validation=True,
+    )]
 
 
 def test_replayable_validation_report_records_harness_evidence_without_new_capabilities(tmp_path):
@@ -2868,19 +2767,8 @@ def test_replayable_validation_report_records_harness_evidence_without_new_capab
     assert report["required_fields"] == EXPECTED_REPORT_FIELDS
     assert report["evidence_urls"] == ["https://github.com/samarailly51-pixel/opencode-harness"]
     assert report["reviewer_routes"] == ["validation-maintainer-review"]
-    assert report["coverage_drop_signals"] == [
-        {
-            "proposal_id": proposal["proposal_id"],
-            "applies": False,
-            "status_on_drop": "not-applicable",
-            "blocking": False,
-        }
-    ]
-    assert report["bypass_label_guard"] == {
-        "status": "passed",
-        "blocked_labels": [],
-        "policy": "bypass-style labels are metadata only and cannot grant autonomous local apply",
-    }
+    assert report["coverage_drop_signals"] == [{"proposal_id": proposal["proposal_id"], **NO_COVERAGE_DROP}]
+    assert report["bypass_label_guard"] == PASSED_BYPASS_GUARD
     assert report["pre_adoption_risk_review"] == {
         "hypothesis": "",
         "expected_local_benefit": "",
@@ -2900,21 +2788,10 @@ def test_replayable_validation_report_records_harness_evidence_without_new_capab
         "capability_theme_id": "runner-harness-control",
         "rollback_ref": "recorded in latest-rollback-point.json when codex mode prepares the branch",
     }
-    assert report["local_commands"] == [
-        {
-            "command": "",
-            "purpose": "",
-            "cwd": str(tmp_path),
-            "exit_code": None,
-        }
-    ]
+    command_template = {"command": "", "purpose": "", "cwd": str(tmp_path), "exit_code": None}
+    assert report["local_commands"] == [command_template]
     assert report["startup_health_checks"] == [
-        {
-            "command": "",
-            "purpose": "prove imports and startup paths touched by the candidate still load",
-            "cwd": str(tmp_path),
-            "exit_code": None,
-        }
+        {**command_template, "purpose": "prove imports and startup paths touched by the candidate still load"}
     ]
     assert report["outcomes"] == [
         {
@@ -3173,69 +3050,13 @@ def test_validation_report_completion_status_rejects_conflicting_decisions() -> 
     )
 
 
-def test_self_evolution_manifest_records_privacy_leakage_safety_boundary(tmp_path):
+def test_self_evolution_manifest_records_privacy_leakage_safety_boundary(tmp_path, monkeypatch):
     event = push_event("privacy", "log auth token to validation report", repo="example/repo")
     proposal = build_proposals(extract_growth_signals([event], topics=["security", "agent"]))[0]
-    assert proposal_manifest_control(proposal)["safety_boundary_requirement"] == (
-        "Only offensive behavior, abuse, unauthorized access, or privacy leakage is review-only; "
-        "all other rollback-backed local changes may proceed."
-    )
-    plan = build_self_evolution_plan(
-        {
-            "digest_id": "github-growth-privacy-boundary",
-            "generated_at": "2026-06-15T07:21:28Z",
-            "proposals": [proposal],
-        },
-        repo_path=tmp_path,
-    )
-    assert plan is not None
-
-    def runner(command, **kwargs):
-        if command == ["git", "rev-parse", "--verify", "HEAD"]:
-            return subprocess.CompletedProcess(command, 0, stdout="privacy-head\n", stderr="")
-        last_message = command[command.index("--output-last-message") + 1]
-        with open(last_message, "w", encoding="utf-8") as handle:
-            handle.write("codex done")
-        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
-
-    run_self_evolution_codex(plan, output_dir=tmp_path / "out", model="gpt-5", command_runner=runner)
-
-    manifest = json.loads((tmp_path / "out" / "latest-self-evolution-manifest.json").read_text(encoding="utf-8"))
+    assert proposal_manifest_control(proposal)["safety_boundary_requirement"] == BOUNDARY_REQUIREMENT
+    manifest = run_proposal_manifest(tmp_path, monkeypatch, proposal, "github-growth-privacy-boundary", "2026-06-15T07:21:28Z")
     assert manifest["validation_gates"] == ["privacy-leakage-human-review"]
-    assert manifest["proposal_controls"] == [
-        {
-            "proposal_id": "privacy-1",
-            "kind": "follow_up_issue",
-            "implementation_scope": "reviewable_proposal_only",
-            "validation_gate": "privacy-leakage-human-review",
-            "autonomous_local_apply": (
-                "False (reviewable proposal only; local validation artifacts may still be updated)"
-            ),
-            "validation_preflight": {
-                "status": "blocked_by_safety_boundary",
-                "requires_unit_test_or_coverage": False,
-                "has_unit_test_signal": False,
-                "has_coverage_signal": False,
-                "validation_gaps": [],
-                "safety_block": True,
-                "blocks_autonomous_apply": True,
-            },
-            "review_metadata": {
-                "reviewer_routes": ["safety-boundary-review"],
-                "coverage_drop_signal": {
-                    "applies": False,
-                    "status_on_drop": "not-applicable",
-                    "blocking": False,
-                },
-                "bypass_label_guard": {
-                    "status": "passed",
-                    "blocked_labels": [],
-                    "policy": "bypass-style labels are metadata only and cannot grant autonomous local apply",
-                },
-            },
-            "safety_boundary_requirement": (
-                "Only offensive behavior, abuse, unauthorized access, or privacy leakage is review-only; "
-                "all other rollback-backed local changes may proceed."
-            ),
-        }
-    ]
+    assert manifest["proposal_controls"] == [expected_control(
+        "privacy-1", scope="reviewable_proposal_only", gate="privacy-leakage-human-review",
+        reviewer="safety-boundary-review", blocked=True,
+    )]

@@ -16,11 +16,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from blackhole_agent.kernels.run_receipt import CliRunResult, record_preflight, reserve_run_paths, tail_text, timeout_text
+from blackhole_agent.kernels.run_receipt import (
+    CliRunResult, FailureRecovery, capture_cli_exit, record_preflight, reserve_run_paths, tail_text,
+)
 from blackhole_agent.process_capture import run_captured_process
-
-_DEFAULT_COMMAND_RUNNER = subprocess.run
-
 
 LOGGER = logging.getLogger(__name__)
 PLACEHOLDER_SECRET_VALUES = frozenset(
@@ -173,6 +172,7 @@ class CodexCliKernel:
         cwd: Path,
         output_dir: Path,
         timeout_seconds: int = 3600,
+        on_failure: FailureRecovery | None = None,
     ) -> CodexCliRunResult:
         output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -186,27 +186,9 @@ class CodexCliKernel:
             cwd=cwd,
             output_last_message=last_message_path,
         )
-        timed_out = False
-        try:
-            if self._command_runner is _DEFAULT_COMMAND_RUNNER:
-                completed = run_captured_process(command, cwd=cwd, timeout=timeout_seconds, input=task)
-            else:
-                completed = self._command_runner(
-                    command,
-                    cwd=cwd,
-                    input=task,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                )
-            returncode = int(completed.returncode)
-            stdout = completed.stdout or ""
-            stderr = completed.stderr or ""
-        except subprocess.TimeoutExpired as error:
-            timed_out = True
-            returncode = 124
-            stdout = timeout_text(error.stdout)
-            stderr = timeout_text(error.stderr) or f"Timed out after {timeout_seconds} seconds."
+        returncode, timed_out, stdout, stderr = capture_cli_exit(
+            command, self._command_runner, run_captured_process, cwd=cwd, timeout=timeout_seconds, input=task,
+        )
         last_message = last_message_path.read_text(encoding="utf-8") if last_message_path.exists() else ""
         result = CodexCliRunResult(
             command=command,
@@ -221,7 +203,7 @@ class CodexCliKernel:
             last_message=last_message,
             session_id=extract_codex_session_id(stdout),
         )
-        result.save("codex", serialize_run_result(result, cwd=cwd))
+        result.save("codex", serialize_run_result(result, cwd=cwd), on_failure)
         result.check_exit("Codex", timeout_seconds)
         return result
 

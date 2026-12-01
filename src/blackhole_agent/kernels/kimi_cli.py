@@ -12,12 +12,11 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import quote
 
-from blackhole_agent.kernels.run_receipt import CliRunResult, record_preflight, reserve_run_paths, tail_text, timeout_text
+from blackhole_agent.kernels.run_receipt import (
+    CliRunResult, FailureRecovery, capture_cli_exit, record_preflight, reserve_run_paths, tail_text,
+)
 from blackhole_agent.process_capture import run_captured_process
 
-# Bound at import time: tests that monkeypatch the subprocess module attribute
-# must not reroute the production default away from owned capture.
-_DEFAULT_COMMAND_RUNNER = subprocess.run
 # cmd.exe rejects a command line past this length with "命令行太长。".
 # CreateProcess rejects a longer argv with "The filename or extension is too long."
 CMD_COMMAND_LINE_LIMIT = 8191
@@ -97,6 +96,7 @@ class KimiCliKernel:
         cwd: Path,
         output_dir: Path,
         timeout_seconds: int = 3600,
+        on_failure: FailureRecovery | None = None,
     ) -> KimiCliRunResult:
         output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -106,35 +106,18 @@ class KimiCliKernel:
         provider_preflight = build_kimi_provider_preflight(self.config)
         record_preflight("kimi", result_path, provider_preflight)
 
-        timed_out = False
         overflow = None
         try:
             invocation_command = build_kimi_command(self.config, prompt=task, task_path=task_path)
             recorded_command = redact_prompt_argument(invocation_command, task_path=task_path)
-            if self._command_runner is _DEFAULT_COMMAND_RUNNER:
-                completed = run_captured_process(invocation_command, cwd=cwd, timeout=timeout_seconds)
-            else:
-                completed = self._command_runner(
-                    invocation_command,
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_seconds,
-                )
-            returncode = int(completed.returncode)
-            stdout = completed.stdout or ""
-            stderr = completed.stderr or ""
+            returncode, timed_out, stdout, stderr = capture_cli_exit(
+                invocation_command, self._command_runner, run_captured_process, cwd=cwd,
+                timeout=timeout_seconds, utf8_runner=True,
+            )
         except KimiCommandLineTooLong as error:
             overflow = error
             recorded_command = ["<not-spawned>", "--prompt", f"<prompt stored at {task_path}>"]
-            returncode, stdout, stderr = 1, "", _COMMAND_LINE_TOO_LONG_STDERR
-        except subprocess.TimeoutExpired as error:
-            timed_out = True
-            returncode = 124
-            stdout = timeout_text(error.stdout)
-            stderr = timeout_text(error.stderr) or f"Timed out after {timeout_seconds} seconds."
+            returncode, timed_out, stdout, stderr = 1, False, "", _COMMAND_LINE_TOO_LONG_STDERR
 
         last_message, streamed_session_id, tool_titles = extract_kimi_stream(stdout)
         session_id = "" if overflow else streamed_session_id or str(self.config.resume_session_id or "")
@@ -154,7 +137,7 @@ class KimiCliKernel:
             session_id=session_id,
             tool_titles=tool_titles,
         )
-        result.save("kimi", serialize_run_result(result, cwd=cwd))
+        result.save("kimi", serialize_run_result(result, cwd=cwd), on_failure)
         if overflow:
             raise RuntimeError("Kimi CLI failed with exit code 1; the command line is too long. 命令行太长。") from overflow
         result.check_exit("Kimi", timeout_seconds)

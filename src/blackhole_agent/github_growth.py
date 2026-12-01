@@ -24,6 +24,7 @@ from blackhole_agent.github_event_pages import UnmatchedEventPage, discard_parti
 from blackhole_agent.github_quota import GitHubQuota
 from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt
 from blackhole_agent.growth_feedback import promotion_bias, promotion_outcomes
+from blackhole_agent.growth_recovery import prepare_edit_recovery
 from blackhole_agent.intake_publication import next_digest_archive, publish_intake_batch, recover_intake_batch
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel
@@ -3538,7 +3539,9 @@ def _run_evolution_kernel(
             console.print(f"Wrote rollback point to [bold green]{output_dir / 'latest-rollback-point.md'}[/bold green]")
         started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         monotonic_started = time.monotonic()
-        result = kernel.run(plan.task, cwd=Path(plan.repo_path), output_dir=output_dir, timeout_seconds=timeout_seconds)
+        checkout = Path(plan.repo_path)
+        result = kernel.run(plan.task, cwd=checkout, output_dir=output_dir, timeout_seconds=timeout_seconds,
+                            on_failure=prepare_edit_recovery(checkout, output_dir, name))
     finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     elapsed_seconds = round(time.monotonic() - monotonic_started, 3)
     run_result = SelfEvolutionRunResult(

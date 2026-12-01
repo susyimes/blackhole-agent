@@ -16,14 +16,15 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 from blackhole_agent.file_guard import atomic_write_json, replace_file
 from blackhole_agent.milestone_commit import git_index_path, run_git_pathspec
 
-_PRIVATE_NAMES = {".env", ".env.local", "credentials.json", "id_rsa", "id_rsa.pub"}
+PRIVATE_RECOVERY_NAMES = frozenset({".env", ".env.local", "credentials.json", "id_rsa", "id_rsa.pub"})
+PRIVATE_RECOVERY_SUFFIXES = (".pem", ".key")
 
 
 def _skip_reason(root: Path, name: str) -> str:
     path = Path(name)
     if path.anchor or ".." in path.parts or not path.parts or ".git" in (part.lower() for part in path.parts):
         return "outside_workspace"
-    if path.name.lower() in _PRIVATE_NAMES or path.suffix.lower() in {".pem", ".key"}:
+    if path.name.lower() in PRIVATE_RECOVERY_NAMES or path.suffix.lower() in PRIVATE_RECOVERY_SUFFIXES:
         return "protected_name"
     raw = root
     for part in path.parts:

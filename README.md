@@ -588,6 +588,16 @@ until then. A billing refusal without a recognized reset time starts with a
 six-hour cooldown and backs off to 24 hours on repeated refusals. At expiry one
 caller can try the route. Overlapping growth mutation requests receive code 75.
 
+After a growth kernel times out or exits nonzero, open its timestamped run JSON
+in the growth output directory. If `edit_recovery.status` is `saved`, check out
+`edit_recovery.base_head` in a clean copy and run `git apply --index <patch-path>`
+with the sibling file named by `edit_recovery.patch`. Review the result with
+`git diff --cached`. The patch captures the final Git-visible file contents
+when the captured paths started clean and the checkout stayed at the same commit. Recovery
+omits ignored untracked files, reserved credential filenames and run artifacts.
+For disposable checkouts, place `--output-dir` outside the candidate so the patch
+survives cleanup. The supervisor already uses a separate growth output directory.
+
 ## Memory Layer
 
 `blackhole-agent` keeps a small file-backed memory next to `state.json`.
