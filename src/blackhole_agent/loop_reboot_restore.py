@@ -331,6 +331,22 @@ def _seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
     return path
 
 
+def recording_controller_starter(starts: list[int]) -> ControllerStarter:
+    """Exercise startup recovery with a real loop claim and a record of each start."""
+    from blackhole_agent import unbound
+
+    def start(repo: Path, output_dir: Path | None = None, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        pid = os.getpid()
+        starts.append(pid)
+        with unbound.continuous_loop_lock(unbound.continuous_loop_lock_path(repo)):
+            state = dict(payload or {})
+            state.update(status="running_mission", pid=pid, restored_from_status="orphaned", stop_reason="")
+            unbound.save_continuous_loop_state(unbound.continuous_loop_state_path(repo), state)
+        return {"started": True, "pid": pid}
+
+    return start
+
+
 def builtin_loop_reboot_restore_proof() -> dict[str, Any]:
     """Hermetic proof: orphaned + no live pid starts once; a live owner is left alone."""
 
@@ -369,29 +385,7 @@ def builtin_loop_reboot_restore_proof() -> dict[str, Any]:
         dead_pid += 2
     live_pid = os.getpid()
     starts: list[int] = []
-
-    def starter(repo: Path, output_dir: Path | None = None, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        from blackhole_agent.unbound import (
-            continuous_loop_lock,
-            continuous_loop_lock_path,
-            continuous_loop_state_path,
-            save_continuous_loop_state,
-        )
-
-        pid = os.getpid()
-        starts.append(pid)
-        with continuous_loop_lock(continuous_loop_lock_path(repo)):
-            save_continuous_loop_state(
-                continuous_loop_state_path(repo),
-                {
-                    **(payload or {}),
-                    "status": "running_mission",
-                    "pid": pid,
-                    "restored_from_status": "orphaned",
-                    "stop_reason": "",
-                },
-            )
-        return {"started": True, "pid": pid}
+    starter = recording_controller_starter(starts)
 
     import tempfile
 

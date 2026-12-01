@@ -26,6 +26,7 @@ from blackhole_agent.unbound import (
     publish_lineage,
     resolve_unbound_kernel,
     run_continuous_loop,
+    run_reloadable_tick,
     run_unbound_turn,
     save_mission,
 )
@@ -603,15 +604,86 @@ def test_mission_turn_lock_preserves_live_owner(tmp_path):
     lock_path = state_path.parent / "turn.lock"
     lock_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
-    try:
-        with mission_turn_lock(state_path):
-            raise AssertionError("live lock must not be acquired")
-    except RuntimeError as error:
-        assert "Another Unbound turn owns this mission" in str(error)
-    else:
-        raise AssertionError("live lock must fail closed")
+    with pytest.raises(RuntimeError, match="Another Unbound turn owns this mission"), mission_turn_lock(state_path):
+        pytest.fail("live lock acquired")
 
     assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+
+
+def test_mission_turn_lock_rechecks_marker_after_pid_lookup(tmp_path, monkeypatch):
+    from blackhole_agent import process_lifetime
+
+    marker = tmp_path / "turn.lock"
+    marker.write_text("123\n", encoding="ascii")
+
+    def replace_owner(pid):
+        replacement = tmp_path / "new-owner"
+        replacement.write_text(f"{os.getpid()}\n", encoding="ascii")
+        replacement.replace(marker)
+        return False
+
+    monkeypatch.setattr(process_lifetime, "pid_is_running", replace_owner)
+    with pytest.raises(process_lifetime.MissionTurnBusy), mission_turn_lock(tmp_path / "state.json"):
+        pytest.fail("turn acquired after a legacy owner replaced the stale marker")
+    assert int(marker.read_bytes()) == os.getpid()
+
+
+def test_mission_turn_lock_without_hard_links_keeps_replacement(tmp_path, monkeypatch):
+    def unsupported(*args):
+        raise OSError("hard links unavailable")
+
+    marker = tmp_path / "turn.lock"
+    monkeypatch.setattr(os, "link", unsupported)
+    with mission_turn_lock(tmp_path / "state.json"):
+        assert int(marker.read_bytes()) == os.getpid()
+        marker.unlink()
+        marker.write_bytes(b"123\n")
+    assert marker.read_bytes() == b"123\n"
+
+
+def test_mission_turn_lock_preserves_legacy_pid_when_start_time_is_unavailable(tmp_path, monkeypatch):
+    from blackhole_agent import process_lifetime
+
+    def unavailable(*args):
+        raise PermissionError("process creation time unavailable")
+
+    marker = tmp_path / "turn.lock"
+    marker.write_bytes(str(os.getpid()).encode())
+    monkeypatch.setattr(process_lifetime, "process_started_after", unavailable)
+    with pytest.raises(process_lifetime.MissionTurnBusy), mission_turn_lock(tmp_path / "state.json"):
+        pytest.fail("turn acquired without knowing who owns the PID")
+    assert int(marker.read_bytes()) == os.getpid()
+
+
+@pytest.fixture
+def reloadable_worker(tmp_path):
+    package = tmp_path / "src" / "blackhole_agent"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    state = tmp_path / "mission" / "state.json"
+    save_mission(state, UnboundMission(1, "worker-exit", "", "", str(tmp_path), str(tmp_path), "mission", "main"))
+    return state, package / "unbound.py"
+
+
+def test_reloadable_tick_recognizes_legacy_busy(reloadable_worker):
+    from blackhole_agent.process_lifetime import MissionTurnBusy
+
+    state, worker = reloadable_worker
+    message = f"Unbound turn failed: Another Unbound turn owns this mission: {state.with_name('turn.lock')}"
+    worker.write_text(f"import sys\nprint({message!r}, file=sys.stderr)\nsys.exit(1)\n", encoding="utf-8")
+    before = state.read_bytes()
+    with pytest.raises(MissionTurnBusy):
+        run_reloadable_tick(state)
+    assert state.read_bytes() == before and not state.with_name("events.jsonl").exists()
+
+
+def test_reloadable_tick_journals_an_unrelated_worker_exit_75(reloadable_worker):
+    state, worker = reloadable_worker
+    worker.write_text("raise SystemExit(75)\n", encoding="utf-8")
+    assert run_reloadable_tick(state) == 75
+    event = json.loads(state.with_name("events.jsonl").read_bytes())
+    assert (event["event"], event["exit_code"]) == ("turn.worker_failed", 75)
+    assert event["error"] == load_mission(state).last_error == "Unbound turn worker exited with code 75"
 
 
 def _run_test_loop(repo, runner, **options):
@@ -658,6 +730,30 @@ def test_continuous_loop_starts_new_genesis_missions_and_compounds_proven_heads(
     assert waits == [1800]
     assert state["mission_count"] == state["run_count"] == 2
     assert state["status"] == "stopped" and state["stop_reason"] == "max_missions_reached"
+
+
+def test_continuous_loop_retries_same_busy_mission_at_next_wake(tmp_path):
+    repo = init_repository(tmp_path / "repo")
+    attempts = []
+
+    def runner(state_path, **kwargs):
+        attempts.append(state_path)
+        if len(attempts) == 1:
+            with mission_turn_lock(state_path):
+                run_reloadable_tick(state_path)
+            pytest.fail("contending worker acquired the mission")
+        mission = load_mission(state_path)
+        mission.status = "complete"
+        save_mission(state_path, mission)
+        return 0
+
+    state, waits = _run_test_loop(repo, runner, max_missions=1, worktree_gc=False)
+    assert len(attempts) == 2 and attempts[0] == attempts[1] and waits == [1800]
+    assert state["mission_count"] == 1 and state["last_mission_status"] == "complete"
+    events = [json.loads(line) for line in continuous_loop_events_path(repo).read_bytes().splitlines()]
+    busy, returned = [row for row in events if row["event"] in {"continuous_loop.mission_busy", "continuous_loop.mission_returned"}]
+    assert busy["event"] == "continuous_loop.mission_busy" and busy["mission_id"] == returned["mission_id"]
+    assert returned["exit_code"] == 0 and returned["error"] == ""
 
 
 def test_continuous_loop_retries_failed_mission_creation(tmp_path):

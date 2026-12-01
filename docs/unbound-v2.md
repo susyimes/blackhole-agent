@@ -57,6 +57,15 @@ its per-provider lock so the next mission can try.
 
 ## Turn Contract
 
+`tick` and `run` return exit code `75` when another process owns the
+mission turn. The owner keeps an OS lock on `turn.lock.guard` through checkpoint publication.
+A competing call leaves the checkpoint and journal intact. Other missions
+can run, and the continuous loop retries the busy mission at its next wake.
+After an owner exits, the next tick can publish its saved decision. For
+older numeric PID markers, the controller checks whether the process
+exited or started after the marker was written before reclaiming the turn.
+A blank legacy PID file or an inaccessible process keeps the turn busy.
+
 Every turn receives only the durable mission, current Git state, recent compact
 turn summaries, and pointers to local state. Repository details are inspected
 on demand. The legacy generated pipeline is never copied into the prompt.

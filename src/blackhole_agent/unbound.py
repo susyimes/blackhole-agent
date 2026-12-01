@@ -33,7 +33,7 @@ from rich.console import Console
 from blackhole_agent import validation_env
 from blackhole_agent.durable_state import OVERLAY_ENV, durable_overlay_session
 from blackhole_agent.process_capture import run_captured_process, run_text_command
-from blackhole_agent.process_lifetime import pid_is_running, process_started_after
+from blackhole_agent.process_lifetime import MissionTurnBusy, mission_turn_lock, pid_is_running, process_started_after
 from blackhole_agent.behavior_acceptance import replay_behavior_acceptance
 from blackhole_agent.evolution_quality import (
     content_fingerprint,
@@ -1897,39 +1897,6 @@ def _recover_milestone_commit(receipt: dict[str, Any], state: UnboundMission, co
     return head
 
 
-@contextmanager
-def mission_turn_lock(state_path: Path) -> Iterator[None]:
-    lock_path = state_path.parent / "turn.lock"
-    descriptor: int | None = None
-    for _ in range(2):
-        try:
-            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError as error:
-            try:
-                owner_pid = int(lock_path.read_text(encoding="utf-8").strip())
-            except (OSError, ValueError):
-                owner_pid = 0
-            if owner_pid and pid_is_running(owner_pid):
-                raise RuntimeError(f"Another Unbound turn owns this mission: {lock_path}") from error
-            try:
-                lock_path.unlink()
-            except FileNotFoundError:
-                pass
-    if descriptor is None:
-        raise RuntimeError(f"Unable to acquire Unbound turn lock: {lock_path}")
-    try:
-        os.write(descriptor, f"{os.getpid()}\n".encode())
-        os.close(descriptor)
-        yield
-    finally:
-        try:
-            if lock_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
-                lock_path.unlink()
-        except FileNotFoundError:
-            pass
-
-
 def run_unbound_turn(
     state_path: Path,
     *,
@@ -2214,6 +2181,12 @@ def run_reloadable_tick(state_path: Path) -> int:
             stderr.seek(max(0, size - 4096))
             detail = stderr.read(4096).decode("utf-8", errors="replace").strip()
 
+    if code in (1, MissionTurnBusy.exit_code):
+        busy = MissionTurnBusy(state_path.resolve())
+        # A mission can still reload a worker from before the distinct busy exit code.
+        expected = f"Unbound turn failed: {busy}" if code == 1 else str(busy)
+        if detail.rpartition("\n")[2] == expected:
+            raise busy
     if code:
         detail = detail or f"Unbound turn worker exited with code {code}"
         with file_guard(state_path):
@@ -3067,6 +3040,11 @@ def run_continuous_loop(
                         interval_seconds=0,
                         reload_between_turns=True,
                     )
+                except MissionTurnBusy:
+                    loop_state.update(status="running", last_exit_code=MissionTurnBusy.exit_code)
+                    save_continuous_loop_state(state_path, loop_state)
+                    record_loop_event("mission_busy", mission_id=loop_state["current_mission_id"])
+                    continue
                 except Exception as error:
                     run_error = str(error)
 
@@ -3133,6 +3111,15 @@ def mission_summary(state: UnboundMission, state_path: Path) -> dict[str, Any]:
     return {**{key: getattr(state, key) for key in keys}, "state_path": str(state_path)}
 
 
+def _run_mission_cli(state_path: Path, *, max_turns: int, interval_seconds: int, reload_between_turns: bool) -> int:
+    try:
+        return run_mission_loop(state_path, max_turns=max_turns, interval_seconds=interval_seconds,
+                                reload_between_turns=reload_between_turns)
+    except MissionTurnBusy as busy:
+        typer.echo(str(busy), err=True)
+        return busy.exit_code
+
+
 @app.command(help="Create a durable single-agent mission and its long-lived worktree.")
 def start(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository to evolve."),
@@ -3170,7 +3157,7 @@ def start(
     console.print_json(data=mission_summary(state, state_path))
     if run_now:
         raise typer.Exit(
-            run_mission_loop(
+            _run_mission_cli(
                 state_path,
                 max_turns=max_turns,
                 interval_seconds=interval_seconds,
@@ -3185,6 +3172,9 @@ def tick(
 ) -> None:
     try:
         record = run_unbound_turn(state_path)
+    except MissionTurnBusy as busy:
+        typer.echo(str(busy), err=True)
+        raise typer.Exit(busy.exit_code) from None
     except (ValueError, RuntimeError, FileNotFoundError) as error:
         typer.echo(f"Unbound turn failed: {error}", err=True)
         raise typer.Exit(1) from error
@@ -3212,7 +3202,7 @@ def run(
             mission_id=mission_id,
             output_dir=output_dir,
         )
-        exit_code = run_mission_loop(
+        exit_code = _run_mission_cli(
             resolved,
             max_turns=max_turns,
             interval_seconds=interval_seconds,

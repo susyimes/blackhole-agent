@@ -411,6 +411,7 @@ def builtin_loop_login_rollup_journal_proof() -> dict[str, Any]:
     )
     from blackhole_agent.loop_login_tombstone import LOGIN_AUDIT_TOMBSTONE_EVENT
     from blackhole_agent.loop_login_verify import verify_login_audit_rollup
+    from blackhole_agent.loop_reboot_restore import recording_controller_starter
     from blackhole_agent.unbound import continuous_loop_lock_path, pid_is_running
 
     checks: dict[str, bool] = {}
@@ -456,29 +457,7 @@ def builtin_loop_login_rollup_journal_proof() -> dict[str, Any]:
         dead_pid += 2
     live_pid = os.getpid()
     starts: list[int] = []
-
-    def starter(repo: Path, output_dir: Path | None = None, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        from blackhole_agent.unbound import (
-            continuous_loop_lock,
-            continuous_loop_lock_path,
-            continuous_loop_state_path,
-            save_continuous_loop_state,
-        )
-
-        pid = os.getpid()
-        starts.append(pid)
-        with continuous_loop_lock(continuous_loop_lock_path(repo)):
-            save_continuous_loop_state(
-                continuous_loop_state_path(repo),
-                {
-                    **(payload or {}),
-                    "status": "running_mission",
-                    "pid": pid,
-                    "restored_from_status": "orphaned",
-                    "stop_reason": "",
-                },
-            )
-        return {"started": True, "pid": pid}
+    starter = recording_controller_starter(starts)
 
     def drift_rollup(audit_path: Path, *, count: int) -> dict[str, Any]:
         drifted_lines = []
