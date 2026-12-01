@@ -1,12 +1,5 @@
-"""A completed repair still names its replay command after newer missions.
-
-Newer mission files can push that repair out of a short scan. Genesis fuel
-must omit the command anyway, and must still show a command that no
-completed mission names.
-
-Prints JSON with boolean passed and nonempty observed. Exits 0 for both met
-and unmet outcomes.
-"""
+# replay-input: tests/acceptance/test_closed_class_novel_symptom.py
+"""A completed repair still names its replay command after newer missions."""
 
 from __future__ import annotations
 
@@ -16,40 +9,8 @@ import tempfile
 from pathlib import Path
 
 TOKEN = "aged-repair-token"
-OCCURRED_AT = "2026-11-02T01:00:00Z"
 REPAIRED_AT = "2026-11-02T03:00:00Z"
 NEWER_AT = "2026-11-02T04:00:00Z"
-
-
-def _closer(root: Path) -> None:
-    from blackhole_agent.capability_compounder import (
-        Capability,
-        CapabilityLedger,
-        default_ledger_path,
-        register_capability,
-        save_ledger,
-    )
-
-    ledger = CapabilityLedger()
-    register_capability(
-        ledger,
-        Capability(
-            id="capability.validation-replay-resilience",
-            name="capability.validation-replay-resilience",
-            description="Proved structural closer for a harvested operational class.",
-            kind="python",
-            entry="blackhole_agent.local_capability_kernel:builtin_fixture_probe",
-            proof_command="python -c \"print('ok')\"",
-            last_proof_exit_code=0,
-        ),
-        replace=True,
-    )
-    previous = Path.cwd()
-    try:
-        os.chdir(root)
-        save_ledger(default_ledger_path(root), ledger)
-    finally:
-        os.chdir(previous)
 
 
 def _mission(root: Path, name: str, goal: str, stamp: str, mtime: int) -> None:
@@ -69,36 +30,15 @@ def _mission(root: Path, name: str, goal: str, stamp: str, mtime: int) -> None:
 
 
 def _repo(directory: Path, *, repair: bool, newer: int) -> Path:
-    from blackhole_agent.pattern_register import (
-        PatternClass,
-        PatternOccurrence,
-        PatternRegister,
-        save_register,
-    )
+    from runpy import run_path
 
-    directory.mkdir(parents=True, exist_ok=True)
-    evidence = (
-        "validation replay failed: quoted command "
-        f"{TOKEN} reported exit 0 but controller replay got exit 1"
-    )
-    entry = PatternClass(
-        class_id="validation_replay_failed",
-        name="validation_replay_failed",
-        count=1,
-        open_count=4,
-        status="forced",
-        structural_fix="Replay a bounded growth witness and ignore fabricated receipts.",
-        occurrences=[
-            PatternOccurrence(
-                at=OCCURRED_AT,
-                source="fixture",
-                summary="turn 1 milestone rejected",
-                evidence=evidence,
-            )
-        ],
-    )
-    save_register(directory, PatternRegister(classes={"validation_replay_failed": entry}))
-    _closer(directory)
+    from blackhole_agent import failure_class_growth
+
+    helpers = Path(failure_class_growth.__file__).resolve().parents[2] / "tests/acceptance"
+    seed = run_path(str(helpers / "test_closed_class_novel_symptom.py"))["_repo"]
+    seed(directory, class_id="validation_replay_failed", capability_id="capability.validation-replay-resilience",
+         evidence=f"validation replay failed: quoted command {TOKEN} reported exit 0 but controller replay got exit 1",
+         structural_fix="Replay a bounded growth witness and ignore fabricated receipts.", closed=True)
     base = 1_700_000_000
     if repair:
         _mission(

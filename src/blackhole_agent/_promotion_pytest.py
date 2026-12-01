@@ -282,12 +282,14 @@ class RecordedCases:
 def main(request):
     tree = Path.cwd()
     sys.path[:0] = [str(tree / "src"), str(tree)]
+    if "argv" in request:
+        return pytest.main(request["argv"])
     output = Path(sys.argv[1])
     watchdog_directory = output.parent if request.get("watch_timeout") else None
     cases = RecordedCases(request["rows"], request["contextual"], watchdog_directory, request.get("test_order"))
-    args = ["-q"]
+    args = []
     if not cases.contextual:
-        args += ["--rootdir", str(tree), "--color=no", "--tb=line", "-p", "no:cacheprovider",
+        args += ["-q", "--rootdir", str(tree), "--color=no", "--tb=line", "-p", "no:cacheprovider",
                  "--continue-on-collection-errors", "-o", "addopts="]
         if not cases.rows:
             args.append("--collect-only")

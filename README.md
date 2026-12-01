@@ -760,6 +760,19 @@ keep both snapshots reachable across Git garbage collection using local
 `refs/blackhole-agent/rejected/` refs. The receipt lists the retained refs or records a retention
 error. Older receipts can be replayed while their Git objects are still available.
 
+If a validation batch ended before a check started, recover its result with
+
+```bash
+uv run --extra dev python -m blackhole_agent.suite_shards --replay-promotion path/to/turn.json --run-deferred
+```
+
+Each check marked `not_run` gets its own entry in `checks`, in receipt order. Recovery runs
+standalone pytest file or node selections (including `-k` and `-m`) and Ruff checks with
+literal project paths and rule selectors. Each supported check starts in a fresh checkout of
+the recorded candidate tree. The report includes its exit code and output tails. Unsupported
+commands appear with a null exit code. Recovery exits zero when at least one check was deferred
+and every deferred check passes. The archived gate decision remains the record of the original run.
+
 Add `--verify-pytest-repair FULL_COMMIT_ID` to compare the rejected candidate with a proposed
 repair. Verification requires a recorded failing case or stalled phase, unchanged selected test
 files, a reproduced failure at the rejected candidate, and a passing shard at the proposed commit.

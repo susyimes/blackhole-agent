@@ -427,6 +427,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--replay-promotion", type=Path, metavar="RECEIPT.json",
                         help="replay failed promotion checks or an Unbound pytest shard at the recorded snapshots")
     replay_mode = parser.add_mutually_exclusive_group()
+    replay_mode.add_argument("--run-deferred", action="store_true",
+                             help="run unstarted pytest and Ruff checks from a rejected turn on its candidate tree")
     replay_mode.add_argument("--isolate-pytest-modules", metavar="NODEID", default="",
                              help="reduce a reproduced Unbound test failure to its necessary pytest modules")
     replay_mode.add_argument("--isolate-pytest-order", metavar="NODEID", default="",
@@ -446,11 +448,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         report = replay_promotion(Path(args.repo), args.replay_promotion, timeout=args.shard_timeout,
                                   isolate_node=args.isolate_pytest_modules, repair_commit=args.verify_pytest_repair,
-                                  order_node=args.isolate_pytest_order)
+                                  order_node=args.isolate_pytest_order, run_deferred=args.run_deferred)
         print(json.dumps(report, sort_keys=True))
         return 0 if report["ok"] else 1
-    if args.isolate_pytest_modules or args.isolate_pytest_order or args.verify_pytest_repair:
-        parser.error("pytest replay modes require --replay-promotion")
+    if args.isolate_pytest_modules or args.isolate_pytest_order or args.verify_pytest_repair or args.run_deferred:
+        parser.error("replay modes require --replay-promotion")
     if args.case_timeout is not None and (not math.isfinite(args.case_timeout) or args.case_timeout <= 0):
         parser.error("--case-timeout must be positive and finite")
     report = run_suite_shards(

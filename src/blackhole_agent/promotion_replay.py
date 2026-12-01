@@ -30,10 +30,13 @@ _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CHECKOUT_TIMEOUT = 15 * 60
 
 
+def _project_path(name: str) -> bool:
+    return (not name.startswith(("-", "@", "~")) and ":" not in name and "\0" not in name
+            and not {"", ".", "..", ".git"}.intersection(name.lower().split("/")))
+
+
 def _relative_test_file(name: str) -> bool:
-    parts = name.lower().split("/")
-    return (name.endswith(".py") and not name.startswith(("-", "@")) and ":" not in name and "\0" not in name
-            and not {"", ".", "..", ".git"}.intersection(parts))
+    return name.endswith(".py") and _project_path(name)
 
 
 def _failed_tests(checks: list[dict]) -> list[tuple[str, str]]:
@@ -101,11 +104,11 @@ def _error_detail(exc: BaseException) -> str:
     return str(exc)
 
 
-def retain_rejected_pytest_snapshot(repo: Path, acceptance: dict, replays: list[dict]) -> None:
+def retain_rejected_snapshot(repo: Path, acceptance: dict, replays: list[dict]) -> None:
     """Keep both recorded snapshots reachable without moving the mission branch."""
     baseline, tree = (acceptance.get(key, "") for key in ("baseline_commit", "candidate_tree"))
     has_snapshots = all(isinstance(oid, str) and _OBJECT_ID.fullmatch(oid) for oid in (baseline, tree))
-    if not has_snapshots or not any(_failed_pytest_selection(row) for row in replays):
+    if not has_snapshots or not any(_failed_pytest_selection(row) or _deferred_selection(row) for row in replays):
         return
     namespace = "refs/blackhole-agent/rejected"
     refs = {f"{namespace}/baselines/{baseline}": baseline, f"{namespace}/trees/{tree}": tree}
@@ -120,8 +123,27 @@ def retain_rejected_pytest_snapshot(repo: Path, acceptance: dict, replays: list[
         acceptance["retained_refs"] = refs
 
 
+retain_rejected_pytest_snapshot = retain_rejected_snapshot
+
+
+def _run_pytest(tree: Path, env: dict, python: Path | None, timeout: float, request: dict):
+    env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
+               BLACKHOLE_DURABLE_ROOT=str(tree.parent / "state"))
+    command = [str(python or sys.executable), "-I"]
+    if python is None:
+        # Legacy receipts use installed tools, without editable .pth files.
+        command.append("-S")
+        request.update(prefix=sys.prefix, exec_prefix=sys.exec_prefix, libraries=list(dict.fromkeys([
+            sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
+            *(p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"}),
+        ])))
+    worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
+    return run_captured_process([*command, str(worker), str(tree.parent / "results.json")], input=json.dumps(request),
+                                cwd=tree, env=env, timeout=timeout, read_output=_output_tail)
+
+
 def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
-             context: _PytestSelection | None = None, candidate_tree: str | None = None,
+             context: _CheckSelection | None = None, candidate_tree: str | None = None,
              deadline: float = float("inf"), watch_timeout: bool = False,
              identify_tests: bool = False, test_order: list[str] | None = None) -> dict[str, Any]:
     result = {"tree": candidate_tree, "cases": {}} if candidate_tree else {"commit": revision, "cases": {}}
@@ -135,25 +157,12 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
                 return {**result, "detail": "recorded test files absent at this revision"}
             if identify_tests:
                 result["test_files"] = {name: file_digest(tree / name).hex() for name in available}
-            env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
-                       BLACKHOLE_DURABLE_ROOT=str(tree.parent / "state"))
-            command = [str(python or sys.executable), "-I"]
             request = dict(rows=rows, targets=context.targets if context else available,
                            filters=context.filters if context else (), contextual=context is not None,
                            watch_timeout=watch_timeout, test_order=test_order)
-            if python is None:
-                # Legacy receipts use installed tools, without editable .pth files.
-                command.append("-S")
-                request.update(prefix=sys.prefix, exec_prefix=sys.exec_prefix, libraries=list(dict.fromkeys([
-                    sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
-                    *(p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"}),
-                ])))
             output = tree.parent / "results.json"
-            worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
             try:
-                process = run_captured_process([*command, str(worker), str(output)], input=json.dumps(request),
-                                               cwd=tree, env=env, timeout=min(timeout, deadline - time.monotonic()),
-                                               read_output=_output_tail)
+                process = _run_pytest(tree, env, python, min(timeout, deadline - time.monotonic()), request)
             except subprocess.TimeoutExpired as exc:
                 return {**result, "error": f"pytest timed out after {exc.timeout:g} seconds", "timed_out": True,
                         "active": stalled_pytest_case(tree.parent)}
@@ -167,7 +176,7 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
         return {**result, "error": _error_detail(exc)}
 
 
-def _observe_lint(tree: Path, env: dict, python: Path | None, timeout: float) -> list[dict]:
+def _run_ruff(tree: Path, env: dict, python: Path | None, timeout: float, args: list[str], **capture):
     env = {key: value for key, value in env.items() if not key.startswith("RUFF_")}
     env["XDG_CONFIG_HOME"] = env["APPDATA"] = str(tree.parent / "config")
     launcher = [sys.executable, "-I", "-m", "ruff"]
@@ -176,8 +185,12 @@ def _observe_lint(tree: Path, env: dict, python: Path | None, timeout: float) ->
         if not executable.is_file():
             raise ValueError("Ruff is missing from the locked promotion environment")
         launcher = [str(executable)]
-    command = [*launcher, "check", ".", "--output-format=json", "--no-cache", "--no-fix-only", "--no-fix", "--no-show-fixes"]
-    run = run_captured_process(command, cwd=tree, env=env, timeout=timeout, stdout_errors="strict")
+    return run_captured_process([*launcher, "check", *args], cwd=tree, env=env, timeout=timeout, **capture)
+
+
+def _observe_lint(tree: Path, env: dict, python: Path | None, timeout: float) -> list[dict]:
+    args = [".", "--output-format=json", "--no-cache", "--no-fix-only", "--no-fix", "--no-show-fixes"]
+    run = _run_ruff(tree, env, python, timeout, args, stdout_errors="strict")
     if run.returncode not in (0, 1) or not run.stdout.strip():
         raise ValueError((run.stderr or run.stdout)[-1200:].strip() or f"Ruff exited {run.returncode}")
     rows = json.loads(run.stdout)
@@ -297,7 +310,8 @@ def _compare_cases(
 
 
 @dataclass(frozen=True)
-class _PytestSelection:
+class _CheckSelection:
+    tool: str
     targets: tuple[str, ...]
     filters: tuple[str, ...]
 
@@ -306,9 +320,9 @@ class _PytestSelection:
         return list(dict.fromkeys(target.partition("::")[0] for target in self.targets))
 
 
-def _pytest_selection(command: str) -> _PytestSelection | None:
-    """Accept explicit test targets and selection flags as data, never a shell command."""
-    if re.search(r"[\x00\r\n;&|<>^%$`*?]", command):
+def _recorded_selection(command: str) -> _CheckSelection | None:
+    """Read literal project paths and supported tool options without invoking a shell."""
+    if not isinstance(command, str) or re.search(r"[\x00\r\n;&|<>^%$`*?]", command):
         return None
     try:
         lexer = shlex.shlex(command, posix=True)
@@ -316,52 +330,125 @@ def _pytest_selection(command: str) -> _PytestSelection | None:
         args = list(lexer)
     except ValueError:
         return None
-    python = r"(?:\./)?(?:\.venv/(?:Scripts|bin)/)?python(?:\.exe)?"
-    if args[:3] != ["uv", "run", "pytest"] and (
-        args[1:3] != ["-m", "pytest"] or not re.fullmatch(python, args[0].replace("\\", "/"), re.I)
+    if args[:2] == ["uv", "run"]:
+        args = args[2:]
+    if args[1:2] == ["-m"] and re.fullmatch(
+        r"(?:\./)?(?:\.venv/(?:Scripts|bin)/)?python(?:\.exe)?", args[0].replace("\\", "/"), re.I,
     ):
+        args = args[2:]
+    if args[:2] == ["ruff", "check"]:
+        tool, tokens = "ruff", iter(args[2:])
+    elif args[:1] == ["pytest"]:
+        tool, tokens = "pytest", iter(args[1:])
+    else:
         return None
     targets, filters = [], []
     options = True
-    tokens = iter(args[3:])
     for token in tokens:
+        if options and token == "--":
+            options = False
+            continue
         if options and token.startswith("-"):
-            if token in {"-k", "-m"}:
+            if tool == "ruff":
+                option, equals, value = token.partition("=")
+                if token in {"--no-cache", "--no-fix"}:
+                    filters.append(token)
+                    continue
+                if option not in {"--select", "--ignore", "--extend-select", "--extend-ignore"}:
+                    return None
+                value = value if equals else next(tokens, "")
+                if not re.fullmatch(r"[A-Z]+[0-9]*(?:,[A-Z]+[0-9]*)*", value):
+                    return None
+                filters.extend((option, value))
+            elif token in {"-k", "-m"}:
                 expression = next(tokens, "")
-                if not expression or expression.startswith("-"):
+                if not expression or expression.startswith(("-", "@")):
                     return None
                 filters.extend((token, expression))
-            elif token == "--":
-                options = False
-            elif token not in {"-q", "-qq", "-v", "-vv"} and not re.fullmatch(
+            elif token in {"-q", "-qq", "-v", "-vv"} or re.fullmatch(
                 r"--tb=(?:auto|long|short|line|native|no)", token
             ):
+                filters.append(token)
+            else:
                 return None
             continue
         path, separator, node = token.partition("::")
         path = path.replace("\\", "/")
-        if not _relative_test_file(path) or (separator and not node):
+        path = "." if path == "./" else path.removeprefix("./")
+        if tool == "pytest":
+            if not _relative_test_file(path) or (separator and not node):
+                return None
+        elif separator or (path != "." and not _project_path(path.removesuffix("/"))):
             return None
         targets.append(path + separator + node)
-    return _PytestSelection(tuple(targets), tuple(filters)) if targets else None
+    if tool == "ruff" and not targets:
+        targets.append(".")
+    return _CheckSelection(tool, tuple(targets), tuple(filters)) if targets else None
 
 
-def _unbound_context(record: dict) -> tuple[str, str, _PytestSelection, list[dict]]:
-    gate = record["milestone_gate"]
-    if gate.get("accepted") is not False or not gate.get("requested"):
+def _pytest_selection(command: str) -> _CheckSelection | None:
+    selection = _recorded_selection(command)
+    return selection if selection and selection.tool == "pytest" else None
+
+
+def _unbound_snapshot(record: dict) -> tuple[str, str, list[dict]]:
+    gate = record.get("milestone_gate")
+    if not isinstance(gate, dict) or gate.get("accepted") is not False or not gate.get("requested"):
         raise ValueError("expected a rejected Unbound milestone receipt")
     replays = gate["validation_replay"]
     snapshot = next((row for row in replays if row.get("command") == "controller:behavior-acceptance"), {})
     revision, tree = (snapshot.get(key) for key in ("baseline_commit", "candidate_tree"))
     if not all(isinstance(oid, str) and _OBJECT_ID.fullmatch(oid) for oid in (revision, tree)):
         raise ValueError("receipt has no recorded baseline commit and candidate tree")
+    return revision, tree, replays
+
+
+def _deferred_selection(row: dict) -> _CheckSelection | None:
+    if (row.get("not_run") is True and row.get("ok") is False and row.get("reproduced_exit_code") is None
+            and not row.get("timed_out")):
+        return _recorded_selection(row.get("command"))
+    return None
+
+
+def _run_deferred_checks(repo: Path, baseline: str, candidate: str, replays: list[dict], timeout: float) -> dict:
+    checks = []
+    for row in replays:
+        if row.get("not_run") is not True:
+            continue
+        result = {"command": row.get("command"), "exit_code": None, "status": "unsupported"}
+        checks.append(result)
+        selection = _deferred_selection(row)
+        if selection is None:
+            continue
+        try:
+            # A previous validator may have written files. Start each observation at the recorded tree.
+            with _checkout(repo, baseline, timeout, candidate_tree=candidate) as (tree, env, python):
+                if any(not (tree / name).resolve().is_relative_to(tree) for name in selection.files):
+                    raise ValueError("recorded path resolves outside the candidate checkout")
+                args = [*selection.filters, "--", *selection.targets]
+                if selection.tool == "pytest":
+                    run = _run_pytest(tree, env, python, timeout, {"argv": args})
+                else:
+                    run = _run_ruff(tree, env, python, timeout, args, read_output=_output_tail)
+                result.update(exit_code=run.returncode, status="failed" if run.returncode else "passed",
+                              stdout_tail=run.stdout, stderr_tail=run.stderr)
+        except subprocess.TimeoutExpired as exc:
+            result.update(status="timed_out", error=_error_detail(exc))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            result.update(status="unavailable", error=_error_detail(exc))
+    if not checks:
+        return {"ok": False, "candidate_tree": candidate, "checks": [], "error": "no deferred checks in receipt"}
+    return {"ok": all(check["status"] == "passed" for check in checks), "candidate_tree": candidate, "checks": checks}
+
+
+def _unbound_context(replays: list[dict]) -> tuple[_CheckSelection, list[dict]]:
     for row in replays:
         if selection := _failed_pytest_selection(row):
-            return revision, tree, selection, [{**row, "returncode": row["reproduced_exit_code"]}]
+            return selection, [{**row, "returncode": row["reproduced_exit_code"]}]
     raise ValueError("no failed standalone pytest replay with supported test selectors in receipt")
 
 
-def _failed_pytest_selection(row: dict) -> _PytestSelection | None:
+def _failed_pytest_selection(row: dict) -> _CheckSelection | None:
     command = row.get("command")
     if not isinstance(command, str) or not (selection := _pytest_selection(command)):
         return None
@@ -374,7 +461,7 @@ def _failed_pytest_selection(row: dict) -> _PytestSelection | None:
     return None
 
 
-def _isolate_context(node: str, selection: _PytestSelection, rows: list[tuple[str, str]],
+def _isolate_context(node: str, selection: _CheckSelection, rows: list[tuple[str, str]],
                      observe: Callable[..., dict], *, by_node: bool, original: dict) -> dict:
     """Minimize a reproduced failure with ordered tests or with whole modules."""
     victim, separator, case_name = node.partition("::")
@@ -452,19 +539,22 @@ def _isolate_context(node: str, selection: _PytestSelection, rows: list[tuple[st
 
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "",
-                     repair_commit: str = "", order_node: str = "") -> dict[str, Any]:
-    """Compare observations in two private checkouts of the recorded snapshots."""
+                     repair_commit: str = "", order_node: str = "", run_deferred: bool = False) -> dict[str, Any]:
+    """Recover recorded checks in private checkouts of their historical snapshots."""
     repo = repo.resolve()
     verify = bool(repair_commit)
     try:
         if verify and (not _OBJECT_ID.fullmatch(repair_commit) or isolate_node or order_node):
             raise ValueError("repair verification requires a full Git commit ID and the original test selection")
-        if order_node and isolate_node:
-            raise ValueError("select either test order or module isolation")
+        if sum(map(bool, (order_node, isolate_node, repair_commit, run_deferred))) > 1:
+            raise ValueError("select one replay mode")
         record = json.loads(receipt.read_text(encoding="utf-8-sig"))
         context = candidate_tree = None
-        if "milestone_gate" in record:
-            target_id, candidate_tree, context, checks = _unbound_context(record)
+        if run_deferred or "milestone_gate" in record:
+            target_id, candidate_tree, replays = _unbound_snapshot(record)
+            if run_deferred:
+                return _run_deferred_checks(repo, target_id, candidate_tree, replays, timeout)
+            context, checks = _unbound_context(replays)
             candidate_id = target_id
         else:
             if isolate_node or order_node or repair_commit:

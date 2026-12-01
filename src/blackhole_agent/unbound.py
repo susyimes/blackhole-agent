@@ -68,7 +68,7 @@ from blackhole_agent.pattern_register import (
     maybe_resolve_from_goal,
     required_pattern_mission,
 )
-from blackhole_agent.promotion_replay import retain_rejected_pytest_snapshot
+from blackhole_agent.promotion_replay import retain_rejected_snapshot
 from blackhole_agent.protected_paths import evaluate_candidate_protected_paths
 from blackhole_agent.soul import read_soul_snapshot, render_soul_layer
 from blackhole_agent.validation_replay import (
@@ -1831,7 +1831,7 @@ def evaluate_milestone(
             turn_dir=turn_dir,
         )
         if turn_dir is not None and validation_replays:
-            retain_rejected_pytest_snapshot(workspace, validation_replays[0], command_replays)
+            retain_rejected_snapshot(workspace, validation_replays[0], command_replays)
         validation_replays.extend(command_replays)
         for replay in command_replays:
             if replay.get("ok"):
