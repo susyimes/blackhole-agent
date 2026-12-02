@@ -1266,14 +1266,15 @@ def test_python_introspection_skips_reexported_deep_nested_function(tmp_path: Pa
     assert result["spec"].callable_name == "codec.text.shout"
 
 
-def test_python_introspection_reflects_deep_nested_namespace_class_static(tmp_path: Path) -> None:
+def _inspect_nested_static_codec(tmp_path: Path, module: str, slug: str):
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns"
-    subpkg = ns / "codec"
-    subpkg.mkdir(parents=True)
-    (ns / "__init__.py").write_text("", encoding="utf-8")
-    (subpkg / "__init__.py").write_text("", encoding="utf-8")
-    (subpkg / "text.py").write_text(
+    directory = pkg
+    *packages, leaf = module.split(".")
+    for name in ("forage_ns", *packages):
+        directory /= name
+        directory.mkdir(parents=True)
+        (directory / "__init__.py").write_text("", encoding="utf-8")
+    (directory / f"{leaf}.py").write_text(
         "class Codec:\n"
         "    def __init__(self, *args, **kwargs):\n"
         "        raise TypeError('Codec cannot be constructed')\n"
@@ -1287,188 +1288,73 @@ def test_python_introspection_reflects_deep_nested_namespace_class_static(tmp_pa
     reflected = introspect_module(pkg, "forage_ns", ".")
     assert reflected["ok"], reflected
     names = [candidate["name"] for candidate in reflected["candidates"]]
-    assert "codec.text.Codec.encode" in names
+    expected = f"{module}.Codec.encode"
+    assert expected in names
+    encoded = next(candidate for candidate in reflected["candidates"] if candidate["name"] == expected)
+    result = infer_acquisition_spec(slug=slug, name=slug, source=pkg, staging_root=tmp_path / "infer",
+                                    hint="forage_ns", close_deps=False)
+    assert result["ok"], result
+    assert result["record"]["winner"] == expected
+    assert result["spec"].callable_name == expected
+    return names, encoded, result["record"]
+
+
+def test_python_introspection_reflects_deep_nested_namespace_class_static(tmp_path: Path) -> None:
+    names, encoded, record = _inspect_nested_static_codec(tmp_path, "codec.text", "forage-ns-deep-codec")
     assert "text.Codec.encode" not in names
     assert "Codec.encode" not in names
-    encoded = next(
-        candidate
-        for candidate in reflected["candidates"]
-        if candidate["name"] == "codec.text.Codec.encode"
-    )
     assert encoded["python_deep_nested_namespace_class_static"] is True
     assert encoded.get("python_nested_namespace_class_static") is not True
     assert encoded.get("python_triple_nested_namespace_class_static") is not True
     assert encoded.get("python_class_static") is not True
     assert encoded.get("python_class_instance") is not True
     assert encoded.get("python_deep_nested_namespace_function") is not True
-    result = infer_acquisition_spec(
-        slug="forage-ns-deep-codec",
-        name="forage-ns-deep-codec",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
-    assert result["record"]["winner"] == "codec.text.Codec.encode"
-    assert result["record"]["python_deep_nested_namespace_class_static"] is True
-    assert result["record"]["python_nested_namespace_class_static"] is False
-    assert result["record"].get("python_triple_nested_namespace_class_static") is not True
-    assert result["record"]["python_class_static"] is False
-    assert result["record"]["python_class_instance"] is False
-    assert result["record"]["python_deep_nested_namespace_function"] is False
-    assert result["spec"].callable_name == "codec.text.Codec.encode"
+    assert record["python_deep_nested_namespace_class_static"] is True
+    assert record["python_nested_namespace_class_static"] is False
+    assert record.get("python_triple_nested_namespace_class_static") is not True
+    assert record["python_class_static"] is False
+    assert record["python_class_instance"] is False
+    assert record["python_deep_nested_namespace_function"] is False
 
 
 def test_python_introspection_reflects_triple_nested_namespace_class_static(tmp_path: Path) -> None:
-    pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns" / "codec" / "text"
-    ns.mkdir(parents=True)
-    (pkg / "forage_ns" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe.py").write_text(
-        "class Codec:\n"
-        "    def __init__(self, *args, **kwargs):\n"
-        "        raise TypeError('Codec cannot be constructed')\n"
-        "    @staticmethod\n"
-        "    def encode(text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return text.upper()\n",
-        encoding="utf-8",
-    )
-    reflected = introspect_module(pkg, "forage_ns", ".")
-    assert reflected["ok"], reflected
-    names = [candidate["name"] for candidate in reflected["candidates"]]
-    assert "codec.text.safe.Codec.encode" in names
+    names, encoded, record = _inspect_nested_static_codec(tmp_path, "codec.text.safe", "forage-ns-triple-codec")
     assert "codec.text.Codec.encode" not in names
-    encoded = next(
-        candidate
-        for candidate in reflected["candidates"]
-        if candidate["name"] == "codec.text.safe.Codec.encode"
-    )
     assert encoded["python_triple_nested_namespace_class_static"] is True
     assert encoded.get("python_deep_nested_namespace_class_static") is not True
     assert encoded.get("python_nested_namespace_class_static") is not True
     assert encoded.get("python_class_static") is not True
-    result = infer_acquisition_spec(
-        slug="forage-ns-triple-codec",
-        name="forage-ns-triple-codec",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
-    assert result["record"]["winner"] == "codec.text.safe.Codec.encode"
-    assert result["record"]["python_triple_nested_namespace_class_static"] is True
-    assert result["record"]["python_deep_nested_namespace_class_static"] is False
-    assert result["record"]["python_nested_namespace_class_static"] is False
-    assert result["record"]["python_class_static"] is False
-    assert result["spec"].callable_name == "codec.text.safe.Codec.encode"
-    assert result["record"].get("python_quadruple_nested_namespace_class_static") is not True
+    assert record["python_triple_nested_namespace_class_static"] is True
+    assert record["python_deep_nested_namespace_class_static"] is False
+    assert record["python_nested_namespace_class_static"] is False
+    assert record["python_class_static"] is False
+    assert record.get("python_quadruple_nested_namespace_class_static") is not True
 
 
 def test_python_introspection_reflects_quadruple_nested_namespace_class_static(tmp_path: Path) -> None:
-    pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns" / "codec" / "text" / "safe"
-    ns.mkdir(parents=True)
-    (pkg / "forage_ns" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner.py").write_text(
-        "class Codec:\n"
-        "    def __init__(self, *args, **kwargs):\n"
-        "        raise TypeError('Codec cannot be constructed')\n"
-        "    @staticmethod\n"
-        "    def encode(text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return text.upper()\n",
-        encoding="utf-8",
-    )
-    reflected = introspect_module(pkg, "forage_ns", ".")
-    assert reflected["ok"], reflected
-    names = [candidate["name"] for candidate in reflected["candidates"]]
-    assert "codec.text.safe.inner.Codec.encode" in names
+    names, encoded, record = _inspect_nested_static_codec(tmp_path, "codec.text.safe.inner", "forage-ns-quadruple-codec")
     assert "codec.text.safe.Codec.encode" not in names
-    encoded = next(
-        candidate
-        for candidate in reflected["candidates"]
-        if candidate["name"] == "codec.text.safe.inner.Codec.encode"
-    )
     assert encoded["python_quadruple_nested_namespace_class_static"] is True
     assert encoded.get("python_triple_nested_namespace_class_static") is not True
     assert encoded.get("python_deep_nested_namespace_class_static") is not True
     assert encoded.get("python_nested_namespace_class_static") is not True
     assert encoded.get("python_class_static") is not True
-    result = infer_acquisition_spec(
-        slug="forage-ns-quadruple-codec",
-        name="forage-ns-quadruple-codec",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
-    assert result["record"]["winner"] == "codec.text.safe.inner.Codec.encode"
-    assert result["record"]["python_quadruple_nested_namespace_class_static"] is True
-    assert result["record"]["python_triple_nested_namespace_class_static"] is False
-    assert result["record"]["python_deep_nested_namespace_class_static"] is False
-    assert result["record"]["python_nested_namespace_class_static"] is False
-    assert result["record"]["python_class_static"] is False
-    assert result["spec"].callable_name == "codec.text.safe.inner.Codec.encode"
-    assert result["record"].get("python_quintuple_nested_namespace_class_static") is not True
+    assert record["python_quadruple_nested_namespace_class_static"] is True
+    assert record["python_triple_nested_namespace_class_static"] is False
+    assert record["python_deep_nested_namespace_class_static"] is False
+    assert record["python_nested_namespace_class_static"] is False
+    assert record["python_class_static"] is False
+    assert record.get("python_quintuple_nested_namespace_class_static") is not True
 
 
 def test_python_introspection_reflects_quintuple_nested_namespace_class_static(tmp_path: Path) -> None:
-    pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns" / "codec" / "text" / "safe" / "inner"
-    ns.mkdir(parents=True)
-    (pkg / "forage_ns" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf.py").write_text(
-        "class Codec:\n"
-        "    def __init__(self, *args, **kwargs):\n"
-        "        raise TypeError('Codec cannot be constructed')\n"
-        "    @staticmethod\n"
-        "    def encode(text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return text.upper()\n",
-        encoding="utf-8",
-    )
-    reflected = introspect_module(pkg, "forage_ns", ".")
-    assert reflected["ok"], reflected
-    names = [candidate["name"] for candidate in reflected["candidates"]]
-    assert "codec.text.safe.inner.leaf.Codec.encode" in names
-    encoded = next(
-        candidate
-        for candidate in reflected["candidates"]
-        if candidate["name"] == "codec.text.safe.inner.leaf.Codec.encode"
-    )
+    _, encoded, record = _inspect_nested_static_codec(tmp_path, "codec.text.safe.inner.leaf", "forage-ns-quintuple-codec")
     assert encoded["python_quintuple_nested_namespace_class_static"] is True
     assert encoded.get("python_quadruple_nested_namespace_class_static") is not True
     assert encoded.get("python_triple_nested_namespace_class_static") is not True
-    result = infer_acquisition_spec(
-        slug="forage-ns-quintuple-codec",
-        name="forage-ns-quintuple-codec",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
-    assert result["record"]["winner"] == "codec.text.safe.inner.leaf.Codec.encode"
-    assert result["record"]["python_quintuple_nested_namespace_class_static"] is True
-    assert result["record"]["python_quadruple_nested_namespace_class_static"] is False
-    assert result["spec"].callable_name == "codec.text.safe.inner.leaf.Codec.encode"
-    assert result["record"].get("python_sextuple_nested_namespace_class_static") is not True
+    assert record["python_quintuple_nested_namespace_class_static"] is True
+    assert record["python_quadruple_nested_namespace_class_static"] is False
+    assert record.get("python_sextuple_nested_namespace_class_static") is not True
 
 
 def test_import_root_detects_pep420_namespace_packages(tmp_path: Path) -> None:
@@ -1505,51 +1391,12 @@ def test_import_root_detects_namespace_with_only_modules(tmp_path: Path) -> None
 
 
 def test_python_introspection_reflects_sextuple_nested_namespace_class_static(tmp_path: Path) -> None:
-    pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf"
-    ns.mkdir(parents=True)
-    (pkg / "forage_ns" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf" / "core.py").write_text(
-        "class Codec:\n"
-        "    def __init__(self, *args, **kwargs):\n"
-        "        raise TypeError('Codec cannot be constructed')\n"
-        "    @staticmethod\n"
-        "    def encode(text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return text.upper()\n",
-        encoding="utf-8",
-    )
-    reflected = introspect_module(pkg, "forage_ns", ".")
-    assert reflected["ok"], reflected
-    names = [candidate["name"] for candidate in reflected["candidates"]]
-    assert "codec.text.safe.inner.leaf.core.Codec.encode" in names
-    encoded = next(
-        candidate
-        for candidate in reflected["candidates"]
-        if candidate["name"] == "codec.text.safe.inner.leaf.core.Codec.encode"
-    )
+    _, encoded, record = _inspect_nested_static_codec(tmp_path, "codec.text.safe.inner.leaf.core", "forage-ns-sextuple-codec")
     assert encoded["python_sextuple_nested_namespace_class_static"] is True
     assert encoded.get("python_quintuple_nested_namespace_class_static") is not True
     assert encoded.get("python_quadruple_nested_namespace_class_static") is not True
-    result = infer_acquisition_spec(
-        slug="forage-ns-sextuple-codec",
-        name="forage-ns-sextuple-codec",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
-    assert result["record"]["winner"] == "codec.text.safe.inner.leaf.core.Codec.encode"
-    assert result["record"]["python_sextuple_nested_namespace_class_static"] is True
-    assert result["record"]["python_quintuple_nested_namespace_class_static"] is False
-    assert result["spec"].callable_name == "codec.text.safe.inner.leaf.core.Codec.encode"
+    assert record["python_sextuple_nested_namespace_class_static"] is True
+    assert record["python_quintuple_nested_namespace_class_static"] is False
 
 
 def test_python_introspection_reflects_sextuple_nested_namespace_class_instance(tmp_path: Path) -> None:
@@ -1832,46 +1679,14 @@ def test_python_quintuple_nested_namespace_class_static_prefers_cwd_independent_
 
 
 def test_python_introspection_reflects_nested_namespace_class_static(tmp_path: Path) -> None:
-    pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns"
-    ns.mkdir(parents=True)
-    (ns / "__init__.py").write_text("", encoding="utf-8")
-    (ns / "codec.py").write_text(
-        "class Codec:\n"
-        "    def __init__(self, *args, **kwargs):\n"
-        "        raise TypeError('Codec cannot be constructed')\n"
-        "    @staticmethod\n"
-        "    def encode(text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return text.upper()\n",
-        encoding="utf-8",
-    )
-    reflected = introspect_module(pkg, "forage_ns", ".")
-    assert reflected["ok"], reflected
-    names = [candidate["name"] for candidate in reflected["candidates"]]
-    assert "codec.Codec.encode" in names
+    names, encoded, record = _inspect_nested_static_codec(tmp_path, "codec", "forage-ns")
     assert "Codec.encode" not in names
-    encoded = next(
-        candidate for candidate in reflected["candidates"] if candidate["name"] == "codec.Codec.encode"
-    )
     assert encoded["python_nested_namespace_class_static"] is True
     assert encoded.get("python_class_static") is not True
     assert encoded.get("python_class_instance") is not True
-    result = infer_acquisition_spec(
-        slug="forage-ns",
-        name="forage-ns",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
-    assert result["record"]["winner"] == "codec.Codec.encode"
-    assert result["record"]["python_nested_namespace_class_static"] is True
-    assert result["record"]["python_class_static"] is False
-    assert result["record"]["python_class_instance"] is False
-    assert result["spec"].callable_name == "codec.Codec.encode"
+    assert record["python_nested_namespace_class_static"] is True
+    assert record["python_class_static"] is False
+    assert record["python_class_instance"] is False
 
 
 def test_python_class_static_sdist_forages_marko(tmp_path: Path) -> None:

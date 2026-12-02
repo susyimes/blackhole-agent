@@ -3,6 +3,8 @@
 Shared inputs include tracked and nonignored files in Git, or project files in
 a standalone suite. Top-level tests are checked by name and by the bytes each
 shard used. Workers without import evidence depend on all top-level tests.
+On a collection interruption, a serial worker can re-import surviving modules.
+Previously entered test cases keep their original positions across retries.
 Use --no-resume for external state.
 """
 
@@ -176,16 +178,21 @@ def resolve_pytest_command() -> tuple[list[str], str]:
 class _CaseWatch:
     """Read flushed phase transitions outside pytest, including when its interpreter is stuck."""
 
-    def __init__(self, directory: Path, stream: BinaryIO, seconds: float | None):
+    def __init__(self, directory: Path, stream: BinaryIO, seconds: float | None, collection_seconds: float | None = None):
         self.directory = directory
         self.stream = stream
         self.seconds = seconds
+        self.collection_seconds = collection_seconds
+        self.collection_interruptions: list[dict[str, Any]] = []
+        self.omitted: set[str] = set()
+        self.module_nodeid = ""
+        self.maxfail = 0
         self.entered: set[int] = set()
         self.timeouts: list[dict[str, str]] = []
         self.crashes: list[dict[str, Any]] = []
         self.failures: list[dict[str, str]] = []
         self.durations: dict[str, float] = {}
-        self.active: tuple[int, str] | None = None
+        self.active: tuple[int | str, str] | None = None
         self.phase_reported = False
         self.started = 0.0
         self.worker_expired = False
@@ -196,8 +203,8 @@ class _CaseWatch:
         # Pytest flushes the selection before reporting the first case.
         return json.loads((self.directory / "collection.json").read_bytes())
 
-    def describe(self, index: int, phase: str) -> dict[str, str]:
-        return {"nodeid": self.collection["nodeids"][index], "phase": phase}
+    def describe(self, index: int | str, phase: str) -> dict[str, str]:
+        return {"nodeid": index if isinstance(index, str) else self.collection["nodeids"][index], "phase": phase}
 
     def refresh(self) -> None:
         while True:
@@ -225,18 +232,32 @@ class _CaseWatch:
             if event == "setup":
                 self.entered.add(index)
                 self.started = value
+                self.maxfail = self.collection["maxfail"]
+            elif event == "collection":
+                self.started, self.maxfail, self.module_nodeid = value
             self.active = None if event == "finished" else (index, event)
             self.phase_reported = False
 
     def is_set(self) -> bool:
         self.refresh()
-        return self.active is not None and self.seconds is not None and time.monotonic() - self.started >= self.seconds
+        if self.active is None:
+            return False
+        limit = self.collection_seconds if self.active[1] == "collection" else self.seconds
+        return limit is not None and time.monotonic() - self.started >= limit
 
-    def resume_remaining(self, crash_exit: int | None) -> bool:
-        """Save the interrupted case and select only unentered items for another worker."""
+    def resume_remaining(self, crash_exit: int | None, targets: list[str]) -> bool:
+        """Exclude the interrupted collector or case before restarting the worker."""
         assert self.active is not None
         case = self.describe(*self.active)
-        if crash_exit is None:
+        if case["phase"] == "collection":
+            file = case["nodeid"]
+            cause = {"reason": "timed_out"} if crash_exit is None else {"reason": "worker_exit", "exit_code": crash_exit}
+            self.collection_interruptions.append({"file": file, **cause})
+            if file not in targets:
+                return False  # Never retry an implicit target that cannot be removed from the invocation.
+            targets.remove(file)
+            self.omitted.add(self.module_nodeid)  # --rootdir can make the node ID differ from the target path.
+        elif crash_exit is None:
             self.timeouts.append(case)
         else:
             self.crashes.append({**case, "exit_code": crash_exit})
@@ -245,13 +266,14 @@ class _CaseWatch:
         self.active = None
         self.worker_expired = False
         self.pytest_exit = None
-        failures = len(self.timeouts) + len(self.failures) + len(self.crashes)
-        maxfail = self.collection["maxfail"]
-        if len(self.entered) == len(self.collection["nodeids"]) or (maxfail and failures >= maxfail):
+        failures = len(self.timeouts) + len(self.failures) + len(self.crashes) + len(self.collection_interruptions)
+        if not targets or (self.maxfail and failures >= self.maxfail):
             return False
-        (self.directory / "recovery.json").write_text(
-            json.dumps({"entered": sorted(self.entered), "failures": failures}), encoding="ascii",
-        )
+        if self.entered and all(i in self.entered or node.partition("::")[0] in self.omitted
+                                for i, node in enumerate(self.collection["nodeids"])):
+            return False
+        recovery = {"entered": sorted(self.entered), "omitted": sorted(self.omitted), "failures": failures}
+        (self.directory / "recovery.json").write_text(json.dumps(recovery), encoding="ascii")
         return True
 
 
@@ -275,28 +297,29 @@ def _run_shard(
     env: dict[str, str],
     pytest_command: Sequence[str],
     case_timeout: float | None,
+    collection_timeout: float | None,
     directory: Path,
 ) -> dict[str, Any]:
     started = time.monotonic()
     directory.mkdir()
     shutil.copyfile(Path(__file__).with_name("_promotion_pytest.py"), directory / "_blackhole_pytest_cases.py")
-    command = [*pytest_command, "-q", "--durations=0", "-p", "_blackhole_pytest_cases",
-               *(str(path.relative_to(repo_root)) for path in files)]
+    command = [*pytest_command, "-q", "--durations=0", "-p", "_blackhole_pytest_cases"]
+    targets = [path.relative_to(repo_root).as_posix() for path in files]
     env = dict(env, PYTHONPATH=os.pathsep.join(filter(None, (str(directory), env.get("PYTHONPATH")))),
-               _BLACKHOLE_CASE_DEADLINE=str(case_timeout) if case_timeout is not None else "")
+               _BLACKHOLE_CASE_DEADLINE=str(case_timeout or ""), _BLACKHOLE_COLLECTION_DEADLINE=str(collection_timeout or ""))
     shard_expiry = None
     code, status, output = None, "timed_out", ""
     with (directory / "events").open("w+b") as events:
-        watch = _CaseWatch(directory, events, case_timeout)
+        watch = _CaseWatch(directory, events, case_timeout, collection_timeout)
         while (remaining := started + timeout - time.monotonic()) > 0:
             crash_exit = None
             try:
-                completed = run_captured_process(command, cwd=repo_root, env=env, timeout=remaining,
-                                                 cancel_event=watch if case_timeout is not None else None)
+                completed = run_captured_process([*command, *targets], cwd=repo_root, env=env, timeout=remaining,
+                                                 cancel_event=watch if case_timeout or collection_timeout else None)
                 output = completed.stdout + completed.stderr
                 watch.refresh()
                 if watch.pytest_exit == completed.returncode:
-                    if not (watch.crashes or watch.timeouts):
+                    if not (watch.crashes or watch.timeouts or watch.collection_interruptions):
                         code = completed.returncode
                         status = "passed" if code == 0 else "failed"
                     elif completed.returncode not in (0, 1):
@@ -319,13 +342,14 @@ def _run_shard(
             except (OSError, RuntimeError) as error:
                 status, output = "error", f"{type(error).__name__}: {error}"
                 break
-            if not watch.resume_remaining(crash_exit):
+            if not watch.resume_remaining(crash_exit, targets):
                 break
         watch.refresh()
     file_durations, slowest_tests = _duration_profile(watch.durations) if watch.entered else parse_test_durations(output)
     return {
         "status": status, "exit_code": code, "duration_seconds": round(time.monotonic() - started, 3),
         "timed_out_cases": watch.timeouts, "crashed_cases": watch.crashes, "failed_cases": watch.failures,
+        "collection_interruptions": watch.collection_interruptions,
         "active_at_shard_timeout": shard_expiry, "pytest_exit_code": watch.pytest_exit,
         "file_durations": file_durations, "slowest_tests": slowest_tests, "output_tail": output[-400:],
     }
@@ -337,13 +361,15 @@ def run_suite_shards(
     shard_count: int = DEFAULT_SHARD_COUNT,
     shard_timeout: int = DEFAULT_SHARD_TIMEOUT,
     case_timeout: float | None = None,
+    collection_timeout: float | None = None,
     ledger_path: Path | None = None,
     resume: bool = True,
     balance: bool = True,
 ) -> dict[str, Any]:
     """Save each verified shard before starting the next one."""
-    if case_timeout is not None and (not math.isfinite(case_timeout) or case_timeout <= 0):
-        raise ValueError("case_timeout must be positive and finite")
+    for name, limit in (("case_timeout", case_timeout), ("collection_timeout", collection_timeout)):
+        if limit is not None and (not math.isfinite(limit) or limit <= 0):
+            raise ValueError(f"{name} must be positive and finite")
     root = Path(repo_root).resolve()
     ledger_file = (root / (ledger_path or DEFAULT_LEDGER)).resolve()
     ledger = _load_ledger(ledger_file)
@@ -371,6 +397,8 @@ def run_suite_shards(
                 pytest_runner, pytest_command, settings]
     if case_timeout is not None:
         identity.append(case_timeout)
+    if collection_timeout is not None:
+        identity.append({"collection_timeout": collection_timeout})
     context = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     records: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="blackhole-suite-shards-") as overlay:
@@ -400,7 +428,7 @@ def run_suite_shards(
                     continue
             else:
                 result = _run_shard(root, group, timeout=shard_timeout, env=env, pytest_command=pytest_command,
-                                    case_timeout=case_timeout, directory=directory)
+                                    case_timeout=case_timeout, collection_timeout=collection_timeout, directory=directory)
                 entry.update(result)
             if initial is None:
                 continue
@@ -457,6 +485,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--shard-timeout", type=int, default=DEFAULT_SHARD_TIMEOUT, help="per-shard timeout in seconds")
     parser.add_argument("--case-timeout", type=float, default=os.environ.get("BLACKHOLE_PYTEST_CASE_TIMEOUT"),
                         help="stop a stalled serial pytest case and run remaining cases within the shard deadline")
+    parser.add_argument("--collection-timeout", type=float, default=os.environ.get("BLACKHOLE_PYTEST_COLLECTION_TIMEOUT"),
+                        help="stop a stalled serial file or class collector and run the remaining modules")
     parser.add_argument("--ledger", default="", help="ledger path; defaults to artifacts/suite-shards-ledger.json")
     parser.add_argument("--no-resume", action="store_true", help="re-run shards even when the ledger is green")
     parser.add_argument("--no-balance", action="store_true", help="pack round-robin and ignore duration profiles")
@@ -473,13 +503,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if any((args.isolate_pytest_modules, args.isolate_pytest_order, args.verify_pytest_repair,
             args.run_deferred, args.isolate_changes, args.verify_behavior_repair)):
         parser.error("replay modes require --replay-promotion")
-    if args.case_timeout is not None and (not math.isfinite(args.case_timeout) or args.case_timeout <= 0):
-        parser.error("--case-timeout must be positive and finite")
+    for name in ("case_timeout", "collection_timeout"):
+        limit = getattr(args, name)
+        if limit is not None and (not math.isfinite(limit) or limit <= 0):
+            parser.error(f"--{name.replace('_', '-')} must be positive and finite")
     report = run_suite_shards(
         Path(args.repo),
         shard_count=args.shards,
         shard_timeout=args.shard_timeout,
         case_timeout=args.case_timeout,
+        collection_timeout=args.collection_timeout,
         ledger_path=Path(args.ledger) if args.ledger else None,
         resume=not args.no_resume,
         balance=not args.no_balance,

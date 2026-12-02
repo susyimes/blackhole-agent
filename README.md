@@ -746,21 +746,23 @@ Run tests:
 uv run pytest
 ```
 
-To isolate a hanging test in a serial pytest shard, give each case a deadline in seconds.
+To keep independent tests running when a serial pytest worker hangs, set deadlines for collection and test execution in seconds.
 
 ```bash
-uv run python -m blackhole_agent.suite_shards --repo . --shards 8 --shard-timeout 900 --case-timeout 60
+uv run python -m blackhole_agent.suite_shards --repo . --shards 8 --shard-timeout 900 --collection-timeout 30 --case-timeout 60
 ```
 
-If a worker exits during a serial test, `crashed_cases` gives the node ID, phase and
-process exit code, including zero. Case deadlines report the node and phase in
-`timed_out_cases`. In either case the runner cleans up the worker's child processes and
-starts a fresh pytest session for the unentered cases. Session fixtures run again.
-Each restart respects `--maxfail` and the original shard deadline. Assertion failures
-appear in `failed_cases`. An interrupted shard exits nonzero and runs again on the next
-invocation. Scheduled callers can set `BLACKHOLE_PYTEST_CASE_TIMEOUT` in seconds.
-With only a shard deadline, `active_at_shard_timeout` identifies the serial case running
-when the budget expired. A timeout during collection has no active case.
+If a worker exits during file or class collection, `collection_interruptions` names the
+module and its exit code, including zero. A collection deadline records `timed_out` for
+that module. The next worker omits it and can re-import surviving modules. During test
+execution, `crashed_cases` and `timed_out_cases` identify the case and phase.
+Assertion failures appear in `failed_cases`.
+
+Each restart cleans up the worker's child processes, honors `--maxfail` and the original
+shard deadline, and runs only unentered cases. Session fixtures run again. An interrupted
+shard exits nonzero and runs again on the next invocation. At the shard deadline,
+`active_at_shard_timeout` identifies the active case or module when available. Scheduled
+callers can set `BLACKHOLE_PYTEST_COLLECTION_TIMEOUT` and `BLACKHOLE_PYTEST_CASE_TIMEOUT`.
 
 On resume, each shard checks the top-level test modules it imported or read, including
 modules collected by another shard. A worker that launches a subprocess checks all

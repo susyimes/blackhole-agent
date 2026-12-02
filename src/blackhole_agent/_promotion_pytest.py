@@ -94,38 +94,63 @@ def _failure_detail(report):
 
 
 def pytest_configure(config):
-    limit = 0
+    limit = collection_limit = 0
     if __name__ == "_blackhole_pytest_cases":
         limit = float(os.environ.get("_BLACKHOLE_CASE_DEADLINE") or 0)
+        collection_limit = float(os.environ.get("_BLACKHOLE_COLLECTION_DEADLINE") or 0)
     else:
         # A pytest subprocess launched by a test is a separate invocation.
         plugins = os.environ.get("PYTEST_PLUGINS", "").split(",")
         os.environ["PYTEST_PLUGINS"] = ",".join(plugin for plugin in plugins if plugin != __name__)
-    _register_phases(config, Path(__file__).resolve().parent, limit)
+    _register_phases(config, Path(__file__).resolve().parent, limit, collection_limit)
 
 
-def _register_phases(config, directory, limit=0):
+def _register_phases(config, directory, limit=0, collection_limit=0):
     parallel = config.getoption("numprocesses", default=0) or config.getoption("dist", default="no") != "no"
     if parallel or hasattr(config, "workerinput"):
-        if limit:
-            raise pytest.UsageError("Blackhole case deadlines require serial pytest execution")
+        if limit or collection_limit:
+            raise pytest.UsageError("Blackhole deadlines require serial pytest execution")
         return
     if __name__ == "_blackhole_pytest_cases":
         atexit.register(_save_test_imports)
-    config.pluginmanager.register(_Cases(directory, limit))
+    config.pluginmanager.register(_Cases(config, directory, limit, collection_limit))
 
 
 class _Cases:
-    def __init__(self, directory, limit):
+    def __init__(self, config, directory, limit, collection_limit):
         self.directory = directory
+        recovery = directory / "recovery.json"
+        prior = json.loads(recovery.read_bytes()) if recovery.exists() else {}
+        self.entered = set(prior.get("entered", ()))
+        self.omitted = set(prior.get("omitted", ()))
+        self.maxfail = config.option.maxfail
+        if self.maxfail:
+            config.option.maxfail -= prior.get("failures", 0)
         self.events = (directory / "events").open("a", encoding="ascii", buffering=1)
         self.positions = defaultdict(deque)
         self.current = None
         self.limit = limit
+        self.collection_limit = collection_limit
+        self.collection_root = config.invocation_params.dir if __name__ == "_blackhole_pytest_cases" else None
         self.deadline = 0.0
 
     def pytest_unconfigure(self):
         self.events.close()
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_make_collect_report(self, collector):
+        root = self.collection_root
+        if (root is None or self.current is not None
+                or not isinstance(collector, (pytest.File, pytest.Class)) or not collector.path.is_relative_to(root)):
+            yield
+            return
+        self.current = collector.path.relative_to(root).as_posix()
+        started = time.monotonic()
+        self.deadline = started + self.collection_limit if self.collection_limit else 0
+        self.record("collection", (started, self.maxfail, collector.nodeid.partition("::")[0]))
+        yield
+        self.next_phase("finished")
+        self.current = None
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_collection_modifyitems(self, config, items):
@@ -133,28 +158,30 @@ class _Cases:
         collection = self.directory / "collection.json"
         names = [item.nodeid for item in items]
         if collection.exists():
-            if names != json.loads(collection.read_bytes())["nodeids"]:
+            original = json.loads(collection.read_bytes())["nodeids"]
+            indices = [i for i, node in enumerate(original) if node.partition("::")[0] not in self.omitted]
+            if names != [original[i] for i in indices]:
                 raise pytest.UsageError("pytest collection changed during shard recovery")
-            recovery = json.loads((self.directory / "recovery.json").read_bytes())
-            entered = set(recovery["entered"])
-            if config.option.maxfail:
-                config.option.maxfail -= recovery["failures"]
         else:
-            collection.write_text(json.dumps({"nodeids": names, "maxfail": config.option.maxfail}), encoding="ascii")
-            entered = set()
-        for i, item in enumerate(items):
-            if i not in entered:
+            collection.write_text(json.dumps({"nodeids": names, "maxfail": self.maxfail}), encoding="ascii")
+            indices = range(len(items))
+        selected, deselected = [], []
+        for i, item in zip(indices, items):
+            if i in self.entered:
+                deselected.append(item)
+            else:
                 self.positions[item].append(i)
-        if entered:
-            config.hook.pytest_deselected(items=[item for i, item in enumerate(items) if i in entered])
-            items[:] = [item for i, item in enumerate(items) if i not in entered]
+                selected.append(item)
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+            items[:] = selected
 
     def record(self, event, value):
         print(json.dumps([self.current, event, value]), file=self.events)
 
     def next_phase(self, phase):
         now = time.monotonic()
-        if self.limit and now >= self.deadline:
+        if self.deadline and now >= self.deadline:
             # The old phase overran between parent polls. Stop before entering another phase.
             self.record("expired", None)
             os._exit(124)
@@ -164,7 +191,7 @@ class _Cases:
     def pytest_runtest_protocol(self, item):
         self.current = self.positions[item].popleft()
         started = time.monotonic()
-        self.deadline = started + self.limit
+        self.deadline = started + self.limit if self.limit else 0
         self.record("setup", started)
         yield
         self.next_phase("finished")
