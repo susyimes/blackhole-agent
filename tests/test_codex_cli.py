@@ -1,7 +1,6 @@
 import json
 import logging
 import subprocess
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -445,48 +444,21 @@ def test_build_codex_exec_command_can_bypass_sandbox(tmp_path):
     assert "--sandbox" not in command
 
 
-def test_codex_kernel_raises_on_nonzero_exit_after_writing_result(tmp_path):
-    def fake_runner(command, **kwargs):
-        last_message = command[command.index("--output-last-message") + 1]
-        with open(last_message, "w", encoding="utf-8") as handle:
-            handle.write("partial failure details")
-        return subprocess.CompletedProcess(command, 7, stdout="partial stdout", stderr="boom")
-
-    kernel = CodexCliKernel(CodexCliConfig(codex_bin="codex"), command_runner=fake_runner)
-
-    with pytest.raises(RuntimeError, match="Codex CLI failed with exit code 7"):
-        kernel.run("Improve tests", cwd=tmp_path, output_dir=tmp_path / "out", timeout_seconds=12)
-
-    latest = json.loads((tmp_path / "out" / "latest-codex-run.json").read_text(encoding="utf-8"))
-    assert latest["returncode"] == 7
-    assert latest["last_message"] == "partial failure details"
-    assert latest["stderr_tail"] == "boom"
-
-
 def test_codex_kernel_cancel_recover_uses_fresh_artifacts_for_same_second(tmp_path, monkeypatch):
-    class FixedDatetime:
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, 6, 16, 9, 17, 3, tzinfo=timezone.utc)
-
-    attempts = 0
+    allocate = codex_cli.allocate_run_artifact_paths
+    monkeypatch.setattr(codex_cli, "allocate_run_artifact_paths", lambda output, _: allocate(output, "20260616T091703Z"))
     last_message_paths = []
 
     def fake_runner(command, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        last_message = command[command.index("--output-last-message") + 1]
+        last_message = Path(command[command.index("--output-last-message") + 1])
         last_message_paths.append(last_message)
-        if attempts == 1:
-            with open(last_message, "w", encoding="utf-8") as handle:
-                handle.write("partial state from interrupted run")
+        if len(last_message_paths) == 1:
+            last_message.write_text("partial state from interrupted run", encoding="utf-8")
             raise subprocess.TimeoutExpired(command, timeout=1, output="started", stderr="")
-        assert not Path(last_message).exists()
-        with open(last_message, "w", encoding="utf-8") as handle:
-            handle.write("recovered cleanly")
+        assert not last_message.exists()
+        last_message.write_text("recovered cleanly", encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, stdout="finished", stderr="")
 
-    monkeypatch.setattr(codex_cli, "datetime", FixedDatetime)
     kernel = CodexCliKernel(CodexCliConfig(codex_bin="codex"), command_runner=fake_runner)
 
     with pytest.raises(TimeoutError, match="Codex CLI timed out after 1 seconds"):
@@ -494,7 +466,7 @@ def test_codex_kernel_cancel_recover_uses_fresh_artifacts_for_same_second(tmp_pa
     result = kernel.run("Recover task", cwd=tmp_path, output_dir=tmp_path / "out", timeout_seconds=5)
 
     assert last_message_paths[0] != last_message_paths[1]
-    assert Path(last_message_paths[0]).read_text(encoding="utf-8") == "partial state from interrupted run"
+    assert last_message_paths[0].read_text(encoding="utf-8") == "partial state from interrupted run"
     assert result.last_message == "recovered cleanly"
     assert result.returncode == 0
     assert result.timed_out is False

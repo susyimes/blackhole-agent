@@ -96,7 +96,8 @@ def reserve_run_paths(provider: str, output_dir: Path, timestamp: str) -> tuple[
         task = output_dir / f"{provider}-task-{suffix}.md"
         message = output_dir / f"{provider}-last-message-{suffix}.md"
         receipt = output_dir / f"{provider}-run-{suffix}.json"
-        if message.exists() or receipt.exists() or receipt.with_suffix(".patch").exists():
+        occupied = (message, receipt, receipt.with_suffix(".patch"), receipt.with_suffix(".staged.patch"))
+        if any(path.exists() for path in occupied):
             continue
         try:
             task.touch(exist_ok=False)

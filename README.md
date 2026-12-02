@@ -689,6 +689,13 @@ worktree and its growth output have been removed. Ignored untracked files stay l
 Pending protected filenames, links and nested repositories stop dispatch before the branch
 switch. Older receipts containing only a dirty status and reset commands have no saved file contents.
 
+If a growth kernel exits with an error or times out after starting clean, open `edit_recovery`
+in its run receipt. Use a fresh checkout at `base_head` and resolve patch filenames relative
+to the receipt. Apply `patch` with `git apply <file>` to recover the working files. Apply
+`staged_patch` with `git apply --cached <file>` to recover the staged contents and modes. Run each command
+whose field is present, even if both fields name the same file. A staged-only change can
+have just the second field. A `partial` receipt lists the available patches and explains the gap.
+
 ## Autonomy Model
 
 This repo is designed for local autonomous evolution first. The agent should be able to change its own checkout, validate the change, and leave rollback artifacts as the control surface.

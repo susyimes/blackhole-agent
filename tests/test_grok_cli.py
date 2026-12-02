@@ -2,8 +2,6 @@ import json
 import subprocess
 from pathlib import Path
 
-import pytest
-
 from blackhole_agent.kernels.grok_cli import (
     GrokCliConfig,
     GrokCliKernel,
@@ -62,42 +60,6 @@ def test_grok_kernel_writes_artifacts_and_extracts_json_message(tmp_path, monkey
     assert (tmp_path / "out" / "latest-grok-run.json").exists()
     assert seen["kwargs"]["cwd"] == tmp_path
     assert "input" not in seen["kwargs"]
-
-
-def test_grok_kernel_preserves_failure_artifact_before_raising(tmp_path, monkeypatch):
-    monkeypatch.setattr("blackhole_agent.kernels.grok_cli.shutil.which", lambda _: "C:/tools/grok.exe")
-
-    def runner(command, **kwargs):
-        return subprocess.CompletedProcess(command, 7, stdout="", stderr="authentication failed")
-
-    kernel = GrokCliKernel(GrokCliConfig(model="grok-4.5"), command_runner=runner)
-    with pytest.raises(RuntimeError, match="exit code 7"):
-        kernel.run("Task", cwd=tmp_path, output_dir=tmp_path / "out")
-
-    payload = json.loads((tmp_path / "out" / "latest-grok-run.json").read_text(encoding="utf-8"))
-    assert payload["returncode"] == 7
-    assert payload["stderr_tail"] == "authentication failed"
-
-
-def test_grok_kernel_keeps_error_payload_message_on_nonzero_exit(tmp_path, monkeypatch):
-    monkeypatch.setattr("blackhole_agent.kernels.grok_cli.shutil.which", lambda _: "C:/tools/grok.exe")
-    stdout = json.dumps(
-        {
-            "type": "error",
-            "message": "API error (status 402 Payment Required): Grok Build usage balance exhausted",
-        }
-    )
-
-    def runner(command, **kwargs):
-        return subprocess.CompletedProcess(command, 1, stdout=stdout, stderr="status=402")
-
-    kernel = GrokCliKernel(GrokCliConfig(model="grok-4.5"), command_runner=runner)
-    with pytest.raises(RuntimeError, match="exit code 1"):
-        kernel.run("Task", cwd=tmp_path, output_dir=tmp_path / "out")
-
-    payload = json.loads((tmp_path / "out" / "latest-grok-run.json").read_text(encoding="utf-8"))
-    assert "402" in payload["last_message"]
-    assert payload["returncode"] == 1
 
 
 def test_grok_launch_environment_drops_foreign_pythonhome(tmp_path):

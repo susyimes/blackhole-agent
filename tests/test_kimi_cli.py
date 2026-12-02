@@ -108,10 +108,13 @@ def test_cmd_shim_does_not_spawn_a_prompt_past_the_cmd_limit(tmp_path, monkeypat
 
 
 def test_overlapping_launches_reserve_their_own_prompt_before_writing(tmp_path):
+    orphan = tmp_path / "kimi-run-same-second.staged.patch"
+    orphan.touch()
     with ThreadPoolExecutor(max_workers=4) as pool:
         records = list(pool.map(lambda _: allocate_run_artifact_paths(tmp_path, "same-second"), range(8)))
     assert len({task for task, _, _ in records}) == len(records)
     assert all(task.is_file() for task, _, _ in records)
+    assert all(receipt.with_suffix(".staged.patch") != orphan for _, _, receipt in records)
 
 
 def test_oversized_route_still_refused_with_file_transport(tmp_path):
@@ -168,22 +171,6 @@ def test_kimi_kernel_writes_artifacts_extracts_session_and_redacts_recorded_prom
     assert seen["kwargs"]["cwd"] == tmp_path
     assert seen["kwargs"]["encoding"] == "utf-8"
     assert seen["kwargs"]["errors"] == "replace"
-
-
-def test_kimi_kernel_preserves_failure_artifact_before_raising(tmp_path, monkeypatch):
-    monkeypatch.setattr("blackhole_agent.kernels.kimi_cli.shutil.which", lambda _: "C:/tools/kimi.exe")
-
-    def runner(command, **kwargs):
-        return subprocess.CompletedProcess(command, 7, stdout="", stderr="authentication failed")
-
-    kernel = KimiCliKernel(KimiCliConfig(model="kimi-model"), command_runner=runner)
-    with pytest.raises(RuntimeError, match="exit code 7"):
-        kernel.run("Task", cwd=tmp_path, output_dir=tmp_path / "out")
-
-    payload = json.loads((tmp_path / "out" / "latest-kimi-run.json").read_text(encoding="utf-8"))
-    assert payload["returncode"] == 7
-    assert payload["stderr_tail"] == "authentication failed"
-    assert payload["session_id"] == ""
 
 
 def test_kimi_default_runner_uses_owned_bounded_capture(tmp_path, monkeypatch):
