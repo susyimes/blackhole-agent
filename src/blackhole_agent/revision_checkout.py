@@ -6,9 +6,13 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
+
+
+class CheckoutRemainder(NamedTuple):
+    worktree: Path
+    paths: tuple[bytes, ...]
 
 
 def parse_worktrees(listing: str) -> list[dict[str, str]]:
@@ -17,7 +21,8 @@ def parse_worktrees(listing: str) -> list[dict[str, str]]:
 
 
 def resume_checkout(
-    repo: Path, workspace: Path, branch: str, head: str, run_git: Callable[..., str], approve: Callable[[], object],
+    repo: Path, workspace: Path, branch: str, head: str, run_git: Callable[..., str],
+    approve: Callable[[CheckoutRemainder], object],
 ) -> bool:
     gitfile = workspace / ".git"
     if workspace.resolve() != workspace or not gitfile.is_file() or gitfile.is_symlink():
@@ -37,7 +42,7 @@ def resume_checkout(
 
 
 def _restore_checkout_files(
-    workspace: Path, branch: str, head: str, run_git: Callable[..., str], approve: Callable[[], object],
+    workspace: Path, branch: str, head: str, run_git: Callable[..., str], approve: Callable[[CheckoutRemainder], object],
 ) -> bool:
     """Finish an interrupted checkout whose only changes are absent tracked files."""
     def git(*args: str, **kwargs) -> str:
@@ -48,15 +53,20 @@ def _restore_checkout_files(
     if os.path.lexists(lock) or index.is_symlink():
         return False
     missing_index = not index.exists()
-    scratch = tempfile.TemporaryDirectory(prefix="resume-", dir=index.parent) if missing_index else nullcontext()
     status_args = ("status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=none")
     headers = {f"# branch.oid {head}", f"# branch.head {branch}"}
-    with scratch as folder:
-        staged = Path(folder) / "index" if folder else index
-        env = {**os.environ, "GIT_INDEX_FILE": str(staged), "GIT_ATTR_SOURCE": head}
+    with tempfile.TemporaryDirectory(prefix="resume-", dir=index.parent) as folder:
+        staged = Path(folder) / "index"
+        pinned = {**os.environ, "GIT_INDEX_FILE": str(staged), "GIT_ATTR_SOURCE": head}
+        live = pinned if missing_index else {**pinned, "GIT_INDEX_FILE": str(index)}
+        read_tree = ("-c", "core.splitIndex=false", "read-tree", "--no-sparse-checkout", head)
         if missing_index:
-            git("read-tree", "--no-sparse-checkout", head, env=env)
-        status = git(*status_args, "--ignored=matching", env=env).split("\0")[:-1]
+            git(*read_tree, env=pinned)
+
+        def current_status():
+            return git(*status_args, "--ignored=matching", env=live).split("\0")[:-1]
+
+        status = current_status()
         if not headers.issubset(status):
             return False
         changes = [record for record in status if not record.startswith(("# ", "! "))]
@@ -72,12 +82,15 @@ def _restore_checkout_files(
             target = workspace / name
             if target.parent.resolve() != target.parent or os.path.lexists(target):
                 return False
-            missing.append(name)
-        approve()
-        if os.path.lexists(lock):
+            missing.append(name.encode("utf-8"))
+        if not missing_index:
+            # Restore the priced revision even if the live index is replaced during admission.
+            git(*read_tree, env=pinned)
+        approve(CheckoutRemainder(workspace, tuple(missing)))
+        if os.path.lexists(lock) or (missing_index and os.path.lexists(index)) or current_status() != status:
             return False
         if missing:
-            git("checkout-index", "-z", "--stdin", env=env, input_bytes=("\0".join(missing) + "\0").encode())
+            git("checkout-index", "-z", "--stdin", env=pinned, input_bytes=b"\0".join(missing) + b"\0")
         if missing_index:
             os.link(staged, index)  # Fail if a concurrent writer installed an index.
         final = git(*status_args).split("\0")[:-1]
@@ -125,17 +138,24 @@ def _output_bytes(command: list[str], repo: Path, env: dict[str, str], requests:
         return count.result()
 
 
-def checkout_payload_bytes(repo: Path, commit: str, *, timeout: float | None = None) -> int:
-    """Price a full, non-recursive worktree at a pinned commit without writing its files."""
+def checkout_payload_bytes(repo: Path, commit: str, *, remaining: CheckoutRemainder | None = None,
+                           timeout: float | None = None) -> int:
+    """Price the pending writes at a pinned commit using their destination's Git configuration."""
     with tempfile.TemporaryDirectory(prefix="blackhole-checkout-price-") as scratch:
-        checkout = RevisionCheckout(repo, commit, Path(scratch), for_pricing=True, timeout=timeout)
-        return _checkout_payload_bytes(checkout)
+        destination = remaining.worktree if remaining is not None else repo
+        checkout = RevisionCheckout(destination, commit, Path(scratch), for_pricing=True, timeout=timeout)
+        return _checkout_payload_bytes(checkout, remaining)
 
 
-def _checkout_payload_bytes(checkout: "RevisionCheckout") -> int:
+def _checkout_payload_bytes(checkout: "RevisionCheckout", remaining: CheckoutRemainder | None) -> int:
     listing = checkout.git("ls-files", "-z", "--abbrev=64",
-                           "--format=%(objectmode) %(objectname) %(objectsize)%x09%(eolattr)%x09%(path)")
+                           "--format=%(objectmode) %(objectname)%x09%(eolattr)%x09%(path)")
     entries = [entry.split(b"\t", 2) for entry in listing.split(b"\0")[:-1]]
+    if remaining is not None:
+        wanted = set(remaining.paths)
+        entries = [entry for entry in entries if entry[2] in wanted]
+        if len(entries) != len(wanted):
+            raise ValueError("Recovery paths do not match the pinned Git index")
     preserved = {name for meta, eol, name in entries if meta.startswith(b"100")
                  and eol in (b"-text", b"text eol=lf", b"text=auto eol=lf")}
     # Git resolves the text action above. --all reports only defined attributes,
@@ -146,14 +166,20 @@ def _checkout_payload_bytes(checkout: "RevisionCheckout") -> int:
         if attr in (b"ident", b"working-tree-encoding", b"filter"):
             preserved.discard(name)
 
+    # A filtered batch reports a missing blob on stdout and still exits zero.
+    blobs = {meta.split()[1] for meta, _, _ in entries if not meta.startswith(b"160000 ")}
+    availability = checkout.git("cat-file", "--batch-check=%(objectname) %(objectsize)", "-Z", paths=sorted(blobs))
+    sizes = dict(row.split() for row in availability.split(b"\0")[:-1])
+    if b"missing" in sizes.values():
+        raise FileNotFoundError("Git checkout blob unavailable")
     requests = bytearray()
     size_total = regular_files = 0
     for metadata, _, name in entries:
-        mode, oid, size = metadata.split()
+        mode, oid = metadata.split()
         if mode == b"160000":
             continue  # Git leaves an uninitialized submodule directory.
         if mode == b"120000" or name in preserved:
-            size_total += int(size)
+            size_total += int(sizes[oid])
         elif name[:1].isspace():
             # Batch input strips leading whitespace from the path. --path preserves it verbatim.
             size_total += checkout.filtered_bytes("--path=" + os.fsdecode(name), oid.decode())

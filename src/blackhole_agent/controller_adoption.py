@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -32,41 +33,15 @@ sys.stdout.write(str(value))
 """
 
 
-def _git_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_MERGE_AUTOEDIT"] = "no"
-    return env
-
-
 def _run(
     command: Sequence[str],
     cwd: Path,
     command_runner: Callable[..., Any],
 ) -> subprocess.CompletedProcess[str]:
-    if command_runner is subprocess.run:
-        completed = subprocess.run(
-            list(command),
-            cwd=cwd,
-            env=_git_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    else:
-        completed = command_runner(
-            list(command),
-            cwd=cwd,
-            env=_git_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=120,
-        )
+    timeout = {} if command_runner is subprocess.run else {"timeout": 120}
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_MERGE_AUTOEDIT="no")
+    completed = command_runner(list(command), cwd=cwd, env=env, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", check=False, **timeout)
     if not isinstance(getattr(completed, "stdout", None), str):
         completed.stdout = "" if completed.stdout is None else str(completed.stdout)
     if not isinstance(getattr(completed, "stderr", None), str):
@@ -86,14 +61,13 @@ def _blank(
     published: str = "",
     commands: list[str] | None = None,
 ) -> dict[str, Any]:
-    current = head
     return {
         "adopted": False,
         "moved": False,
         "reason": reason,
         "branch": branch,
-        "head_before": current,
-        "head_after": current,
+        "head_before": head,
+        "head_after": head,
         "published": published,
         "reset_used": False,
         "commands": list(commands or []),
@@ -137,94 +111,35 @@ def adopt_published_controller(
     if head_cmd.returncode != 0:
         return _blank(branch=branch, reason="no_head", published=published, commands=commands)
     head_before = _text(head_cmd)
+    unchanged = partial(_blank, branch=branch, head=head_before, published=published, commands=commands)
 
     checked_out = git("rev-parse", "--abbrev-ref", "HEAD")
     current_branch = _text(checked_out)
     if checked_out.returncode != 0 or current_branch in {"", "HEAD"}:
-        return _blank(
-            branch=branch,
-            reason="detached",
-            head=head_before,
-            published=published,
-            commands=commands,
-        )
+        return unchanged(reason="detached")
     if current_branch != branch:
-        return _blank(
-            branch=branch,
-            reason="not_controller_branch",
-            head=head_before,
-            published=published,
-            commands=commands,
-        )
+        return unchanged(reason="not_controller_branch")
 
     if head_before == published:
-        return {
-            "adopted": True,
-            "moved": False,
-            "reason": "already_current",
-            "branch": branch,
-            "head_before": head_before,
-            "head_after": head_before,
-            "published": published,
-            "reset_used": False,
-            "commands": commands,
-        }
+        return {**unchanged(reason="already_current"), "adopted": True}
 
     status = git("status", "--porcelain=v1", "--untracked-files=normal")
     if status.returncode != 0:
-        return _blank(
-            branch=branch,
-            reason="status_failed",
-            head=head_before,
-            published=published,
-            commands=commands,
-        )
+        return unchanged(reason="status_failed")
     if (status.stdout or "").strip():
-        return _blank(
-            branch=branch,
-            reason="dirty",
-            head=head_before,
-            published=published,
-            commands=commands,
-        )
+        return unchanged(reason="dirty")
 
     ancestor = git("merge-base", "--is-ancestor", head_before, published)
     if ancestor.returncode != 0:
-        return _blank(
-            branch=branch,
-            reason="not_fast_forward",
-            head=head_before,
-            published=published,
-            commands=commands,
-        )
+        return unchanged(reason="not_fast_forward")
 
     merged = git("merge", "--ff-only", "--no-edit", published)
     head_after_cmd = git("rev-parse", "--verify", "HEAD")
     head_after = _text(head_after_cmd) or head_before
-    moved = head_after == published and head_after != head_before
-    if merged.returncode != 0 or not moved:
-        return {
-            "adopted": False,
-            "moved": False,
-            "reason": "merge_failed",
-            "branch": branch,
-            "head_before": head_before,
-            "head_after": head_after,
-            "published": published,
-            "reset_used": False,
-            "commands": commands,
-        }
-    return {
-        "adopted": True,
-        "moved": True,
-        "reason": "fast_forward",
-        "branch": branch,
-        "head_before": head_before,
-        "head_after": head_after,
-        "published": published,
-        "reset_used": False,
-        "commands": commands,
-    }
+    moved = merged.returncode == 0 and head_after == published and head_after != head_before
+    result = unchanged(reason="fast_forward" if moved else "merge_failed")
+    result.update(head_after=head_after, adopted=moved, moved=moved)
+    return result
 
 
 def adopt_remote_controller(
@@ -360,80 +275,47 @@ import sys
 from inspect import signature
 from pathlib import Path
 
-root = Path(sys.argv[1])
-payload_path = Path(sys.argv[2])
-result_path = Path(sys.argv[3])
+root, result_path = map(Path, sys.argv[1:])
 sys.path.insert(0, str(root / "src"))
 from blackhole_agent.unbound import create_mission
 
-payload = json.loads(payload_path.read_text(encoding="utf-8"))
-
-def as_path(value):
-    if value is None or value == "":
-        return None
-    return Path(value)
-
-state = create_mission(
-    repo_path=Path(payload["repo_path"]),
-    goal=payload.get("goal") or "",
-    done_when=payload.get("done_when") or "",
-    kernel=payload.get("kernel") or "grok",
-    model=payload.get("model"),
-    profile=payload.get("profile"),
-    target_branch=payload.get("target_branch") or "main",
-    branch_prefix=payload.get("branch_prefix") or "unbound",
-    output_dir=as_path(payload.get("output_dir")) or Path(".blackhole-agent/unbound"),
-    worktree_parent=as_path(payload.get("worktree_parent")),
-    timeout_seconds=int(payload.get("timeout_seconds") or 7200),
-    **({"creation_id": payload["creation_id"]} if payload.get("creation_id") and
-       "creation_id" in signature(create_mission).parameters else {}),
-)
-result_path.write_text(str(state), encoding="utf-8")
+payload = json.load(sys.stdin)
+for key in ("repo_path", "output_dir", "worktree_parent"):
+    if payload.get(key):
+        payload[key] = Path(payload[key])
+if not payload.get("creation_id") or "creation_id" not in signature(create_mission).parameters:
+    payload.pop("creation_id", None)
+try:
+    result = {"state": str(create_mission(**payload))}
+except Exception as error:
+    storage = sys.modules.get("blackhole_agent.storage_budget")
+    if not isinstance(error, getattr(storage, "StorageBudgetRefusal", ())):
+        raise
+    result = {"refusal": error.reason, "receipt": error.receipt}
+result_path.write_text(json.dumps(result), encoding="utf-8")
 """
 
 
-def _json_ready(value: Any) -> Any:
-    if isinstance(value, Path):
-        return str(value)
-    return value
-
-
 def _spawn_published_creator(repo_path: Path, call: Mapping[str, Any]) -> Path:
-    """Run the checkout's create_mission in a fresh interpreter.
-
-    The fresh process does not reuse this process's ``sys.modules``, so it
-    loads the published creator and the published storage gate together.
-    """
+    """Return the published creator's state path or propagate its storage refusal across the process boundary."""
 
     repo_path = repo_path.resolve()
-    payload = {
-        "repo_path": str(call.get("repo_path") or repo_path),
-        "goal": call.get("goal") or "",
-        "done_when": call.get("done_when") or "",
-        "kernel": call.get("kernel") or "grok",
-        "model": call.get("model"),
-        "profile": call.get("profile"),
-        "target_branch": call.get("target_branch") or "main",
-        "branch_prefix": call.get("branch_prefix") or "unbound",
-        "output_dir": _json_ready(call.get("output_dir") or ".blackhole-agent/unbound"),
-        "worktree_parent": _json_ready(call.get("worktree_parent")),
-        "timeout_seconds": int(call.get("timeout_seconds") or 7200),
-        "creation_id": call.get("creation_id", ""),
-    }
-    env = os.environ.copy()
-    env.pop("PYTHONPATH", None)
-    env.pop("PYTHONHOME", None)
+    options = ("goal", "done_when", "kernel", "target_branch", "branch_prefix",
+               "output_dir", "worktree_parent", "creation_id")
+    payload = {key: call[key] for key in options if call.get(key)}
+    payload.update(repo_path=call.get("repo_path") or repo_path, model=call.get("model"), profile=call.get("profile"),
+                   timeout_seconds=int(call.get("timeout_seconds") or 7200))
+    env = {key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", "PYTHONHOME"}}
     env["GIT_TERMINAL_PROMPT"] = "0"
     with tempfile.TemporaryDirectory(prefix="bh-creator-") as tmp:
         directory = Path(tmp)
-        payload_path = directory / "payload.json"
-        result_path = directory / "result.txt"
-        payload_path.write_text(json.dumps(payload), encoding="utf-8")
+        result_path = directory / "result.json"
         # A fast-forward can replace a module with same-size source in the same timestamp tick.
         completed = subprocess.run(
             [sys.executable, "-I", "-B", "-X", f"pycache_prefix={directory / 'cache'}", "-c",
-             _PUBLISHED_CREATOR_SCRIPT, str(repo_path), str(payload_path), str(result_path)],
+             _PUBLISHED_CREATOR_SCRIPT, str(repo_path), str(result_path)],
             cwd=repo_path,
+            input=json.dumps(payload, default=os.fspath),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -444,7 +326,12 @@ def _spawn_published_creator(repo_path: Path, call: Mapping[str, Any]) -> Path:
         if completed.returncode != 0 or not result_path.is_file():
             detail = (completed.stderr or completed.stdout or "").strip() or f"exit {completed.returncode}"
             raise RuntimeError(detail[-2000:])
-        text = result_path.read_text(encoding="utf-8").strip()
+        result = json.loads(result_path.read_bytes())
+    if "refusal" in result:
+        from blackhole_agent.storage_budget import StorageBudgetRefusal
+
+        raise StorageBudgetRefusal(result["refusal"], result["receipt"])
+    text = result["state"].strip()
     if not text:
         raise RuntimeError("published create_mission returned an empty path")
     return Path(text)

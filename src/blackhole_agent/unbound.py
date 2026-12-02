@@ -70,6 +70,7 @@ from blackhole_agent.pattern_register import (
 )
 from blackhole_agent.promotion_replay import retain_rejected_snapshot
 from blackhole_agent.publication_resilience import PublicationResult, publish_lineage
+from blackhole_agent.revision_checkout import CheckoutRemainder, resume_checkout
 from blackhole_agent.soul import read_soul_snapshot, render_soul_layer
 from blackhole_agent.validation_replay import (
     VALIDATION_REPLAY_TIMEOUT_SECONDS,
@@ -796,21 +797,21 @@ def new_mission_id() -> str:
     return f"{compact_utc_timestamp()}-{uuid.uuid4().hex[:8]}"
 
 
-def _authorize_checkout(repo_path: Path, target_ref: str, command_runner: Callable[..., Any]) -> dict[str, Any]:
+def _authorize_checkout(repo_path: Path, target_ref: str, command_runner: Callable[..., Any],
+                        remaining: CheckoutRemainder | None = None) -> dict[str, Any]:
     from blackhole_agent.controller_adoption import reimport_published_storage_budget
 
     try:
         storage_budget = reimport_published_storage_budget(repo_path, command_runner=command_runner)
     except Exception:
         import blackhole_agent.storage_budget as storage_budget
-    return storage_budget.authorize_mission_worktree(repo_path, target_ref, command_runner=command_runner)
+    options = {"remaining": remaining} if remaining is not None else {}
+    return storage_budget.authorize_mission_worktree(repo_path, target_ref, command_runner=command_runner, **options)
 
 
 def _recover_mission_checkout(
     repo_path: Path, workspace: Path, state: UnboundMission, command_runner: Callable[..., Any],
 ) -> bool:
-    from blackhole_agent.revision_checkout import resume_checkout
-
     def git(*args: str, cwd: Path, **kwargs: Any) -> str:
         return run_command(["git", "--no-optional-locks", *args], cwd=cwd,
                            command_runner=command_runner, exact_stdout=True, **kwargs).stdout
@@ -831,19 +832,14 @@ def _prepare_mission_creation(
         state = UnboundMission.from_dict(intent["state"])
         if (state.mission_id, Path(state.repo_path), Path(state.workspace_path)) != (mission_id, repo_path, workspace):
             raise ValueError("Creation intent does not match the pending checkout")
-        target_branch = state.base_head
-        if workspace.exists() or workspace.is_symlink():
-            if _recover_mission_checkout(repo_path, workspace, state, command_runner):
-                return state, intent["kernel_resolution"], True
+        existing = os.path.lexists(workspace)
+        if not existing:
+            _authorize_checkout(repo_path, state.base_head, command_runner)
+        elif not _recover_mission_checkout(repo_path, workspace, state, command_runner):
             raise RuntimeError(f"Interrupted checkout is incomplete or changed. Preserved at {workspace}")
-    else:
-        intent = None
-        kernel, resolution = kernel_resolver(kernel)
-
-    admission = _authorize_checkout(repo_path, target_branch, command_runner)
-    if intent is not None:
-        return state, intent["kernel_resolution"], False
-    base_head = admission["expansion"]["checkout_commit"]
+        return state, intent["kernel_resolution"], existing
+    kernel, resolution = kernel_resolver(kernel)
+    base_head = _authorize_checkout(repo_path, target_branch, command_runner)["expansion"]["checkout_commit"]
     operator_supplied = bool(goal.strip())
     if not operator_supplied and (forced := required_pattern_mission(repo_path)):
         goal, done_when = forced["goal"], done_when.strip() or forced["done_when"]
@@ -2958,13 +2954,15 @@ def run_continuous_loop(
                             reload_default=mission_creator is create_mission,
                         )
                     except Exception as error:
-                        loop_state["creation_id"] = ""
+                        from blackhole_agent.storage_budget import StorageBudgetRefusal
+
+                        intent = state_path.parent / "missions" / creation_id / "creation.json"
+                        if not (isinstance(error, StorageBudgetRefusal) and error.reason in {"at_cap", "would_cross_cap"}
+                                and intent.is_file()):
+                            loop_state["creation_id"] = ""
                         creation_error = str(error) or error.__class__.__name__
-                        loop_state["mission_create_failure_count"] = (
-                            int(loop_state["mission_create_failure_count"]) + 1
-                        )
-                        loop_state["last_mission_create_error"] = creation_error
-                        loop_state["last_error"] = creation_error
+                        loop_state["mission_create_failure_count"] += 1
+                        loop_state.update(last_mission_create_error=creation_error, last_error=creation_error)
                         if pause_before_retry(
                             "sleeping_mission_create_retry", "mission_create_failed", base_ref=lineage_ref,
                             error=creation_error, error_type=error.__class__.__name__,

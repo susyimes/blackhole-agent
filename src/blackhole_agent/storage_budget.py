@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from blackhole_agent.revision_checkout import parse_worktrees
+from blackhole_agent.revision_checkout import CheckoutRemainder, parse_worktrees
 
 POLICY_ID = "BA_LOCAL_STORAGE_BUDGET_V1"
 SCHEMA_VERSION = 1
@@ -237,22 +237,19 @@ def govern_expansion(
     receipt_path: Path | str | None = None,
     already_measured: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Measure, reclaim only named expendable targets when required, then authorize.
+    """Authorize pending bytes against measured usage, including files already on disk.
 
-    Housekeeping runs when the measured lower bound is already at the preventive
-    threshold, or when the next addition would meet or cross the cap. Explicit
-    paths are validated again immediately before each rotation or delete. A
-    broad root, ``.git``, credentials, active paths, and reparse points are
-    not removed. An incomplete measurement refuses expansion and does not
-    report the cap as satisfied. ``already_measured`` skips the first walk when
-    the caller measured the same roots and has not changed them.
+    At the preventive threshold or on projected overflow, recheck each named
+    cleanup target before reclaiming it. Incomplete measurements refuse admission.
+    A caller can reuse a measurement while its scope and contents are unchanged.
     """
 
     chosen = policy or BudgetPolicy()
     if additional_bytes is not None and additional_bytes < 0:
         raise ValueError("additional_bytes cannot be negative")
     before = already_measured if already_measured is not None else measure_roots(roots)
-    needs_housekeeping = _needs_housekeeping(before, additional_bytes or 0, chosen)
+    used = int(before["logical_bytes"])
+    needs_housekeeping = used >= chosen.preventive_bytes or used + (additional_bytes or 0) > chosen.cap_bytes
     actions: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     if before["complete"] and needs_housekeeping and (closed_logs or scratch_dirs):
@@ -358,9 +355,8 @@ def _remote_lineage_refs(repo: Path) -> tuple[str, ...]:
     return ("main",)
 
 
-def _compact_worktree_reclaim(report: dict[str, Any]) -> dict[str, Any]:
+def _record_mission_reclaim(receipt: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
     reclaimed: list[dict[str, Any]] = []
-    commands: list[list[str]] = []
     for item in report.get("reclaimed") or []:
         if not isinstance(item, dict):
             continue
@@ -369,23 +365,24 @@ def _compact_worktree_reclaim(report: dict[str, Any]) -> dict[str, Any]:
         if item.get("evidence_path"):
             row["evidence_path"] = item["evidence_path"]
         reclaimed.append({**row, "remove_command": command})
-        if command:
-            commands.append(command)
     kept = [
         {"mission_id": item.get("mission_id"), "reason": item.get("reason")}
         for item in report.get("kept") or []
         if isinstance(item, dict)
     ]
-    return {
+    compact = {
         "ok": report.get("ok"),
         "force_removal": report.get("force_removal"),
         "keep_recent": report.get("keep_recent"),
         "ancestor_refs": list(report.get("ancestor_refs") or []),
         "reclaimed": reclaimed,
-        "remove_commands": commands,
+        "remove_commands": [row["remove_command"] for row in reclaimed if row["remove_command"]],
         "kept": kept,
         "errors": list(report.get("errors") or []),
     }
+    receipt["worktree_reclaim"] = compact
+    _record_removals(receipt, compact, mission=True)
+    return compact
 
 
 def reclaim_completed_for_budget(repo_path: Path) -> dict[str, Any]:
@@ -405,16 +402,16 @@ def reclaim_completed_for_budget(repo_path: Path) -> dict[str, Any]:
     )
 
 
-def _checkout_cleanup_targets(compact: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    for item in compact["reclaimed"]:
-        if item["removed"] is True:
-            target = {
-                "path": item["workspace"], "action": "git_worktree_remove", "outcome": "removed",
-                "mission_id": item["mission_id"], "command": item["remove_command"], "force": False,
-            }
-            if "evidence_path" in item:
-                target["evidence_path"] = item["evidence_path"]
-            yield target
+def _record_removals(receipt: dict[str, Any], report: dict[str, Any], *, mission: bool = False) -> None:
+    targets = [item for item in receipt.get("cleanup_targets") or [] if isinstance(item, dict)]
+    for item in report.get("reclaimed") or []:
+        if isinstance(item, dict) and item.get("removed") is True:
+            target = {"path": item.get("workspace"), "action": "git_worktree_remove", "outcome": "removed",
+                      "command": item.get("remove_command"), "force": False}
+            if mission:
+                target.update({key: item[key] for key in ("mission_id", "evidence_path") if key in item})
+            targets.append(target)
+    receipt["cleanup_targets"] = targets
 
 
 def _read_storage_receipt(path: Path) -> dict[str, Any]:
@@ -483,7 +480,7 @@ def _receipt_still_counts_removed_checkout(receipt: dict[str, Any]) -> bool:
     additional = int(expansion.get("additional_bytes") or 0)
     before = receipt.get("bytes_before")
     after = receipt.get("bytes_after")
-    return additional == 0 and before is not None and before == after
+    return "resume_workspace" not in expansion and additional == 0 and before is not None and before == after
 
 
 def _refresh_receipt_after_checkout_reclaim(repo: Path, receipt: dict[str, Any]) -> None:
@@ -499,33 +496,17 @@ def _refresh_receipt_after_checkout_reclaim(repo: Path, receipt: dict[str, Any])
         growth = None
     cap = int(receipt.get("cap_bytes") or CAP_BYTES)
     preventive = int(receipt.get("preventive_bytes") or PREVENTIVE_BYTES)
-    if preventive > cap:
-        preventive = cap
     if cap < 1 or preventive < 1:
-        cap = CAP_BYTES
-        preventive = PREVENTIVE_BYTES
-    policy = BudgetPolicy(cap_bytes=cap, preventive_bytes=preventive)
-    allowed, reason, cap_satisfied = _authorize(after, growth, policy)
-    if "bytes_before" not in receipt and receipt.get("bytes_after") is not None:
-        receipt["bytes_before"] = receipt.get("bytes_after")
-    if "file_count_before" not in receipt and receipt.get("file_count_after") is not None:
-        receipt["file_count_before"] = receipt.get("file_count_after")
-    receipt["bytes_after"] = int(after["logical_bytes"])
-    receipt["file_count_after"] = int(after["file_count"])
-    receipt["measurement_after"] = _compact_measurement(after)
-    receipt["roots"] = after["declared_roots"]
-    receipt["timestamp"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    receipt["honesty"] = after["honesty"]
-    receipt["size_kind"] = after["size_kind"]
-    receipt["cap_bytes"] = policy.cap_bytes
-    receipt["preventive_bytes"] = policy.preventive_bytes
-    receipt["expansion"] = {
-        **expansion,
-        "allowed": allowed,
-        "reason": reason,
-        "additional_bytes": growth,
-        "cap_satisfied": cap_satisfied,
-    }
+        cap, preventive = CAP_BYTES, PREVENTIVE_BYTES
+    policy = BudgetPolicy(cap_bytes=cap, preventive_bytes=min(preventive, cap))
+    fresh = govern_expansion(after["declared_roots"], policy=policy, additional_bytes=growth, already_measured=after)
+    for metric in ("bytes", "file_count"):
+        if receipt.get(f"{metric}_after") is not None:
+            receipt.setdefault(f"{metric}_before", receipt[f"{metric}_after"])
+    for key in ("bytes_after", "file_count_after", "measurement_after", "roots", "timestamp", "honesty",
+                "size_kind", "cap_bytes", "preventive_bytes"):
+        receipt[key] = fresh[key]
+    receipt["expansion"] = {**expansion, **fresh["expansion"]}
 
 
 def reclaim_published_checkouts_on_turn(repo_path: Path) -> dict[str, Any]:
@@ -539,15 +520,10 @@ def reclaim_published_checkouts_on_turn(repo_path: Path) -> dict[str, Any]:
         if _receipt_still_counts_removed_checkout(existing):
             _refresh_receipt_after_checkout_reclaim(repo, existing)
             _write_receipt(receipt_path, existing)
-        refreshed = existing.get("worktree_reclaim")
-        return refreshed if isinstance(refreshed, dict) else recorded
+        return recorded
     report = reclaim_completed_for_budget(repo)
-    compact = _compact_worktree_reclaim(report)
     receipt = _read_storage_receipt(receipt_path)
-    receipt["worktree_reclaim"] = compact
-    targets = [item for item in receipt.get("cleanup_targets") or [] if isinstance(item, dict)]
-    targets.extend(_checkout_cleanup_targets(compact))
-    receipt["cleanup_targets"] = targets
+    compact = _record_mission_reclaim(receipt, report)
     supervisor = reclaim_supervisor_evolution_checkouts(repo, record_receipt=False)
     _merge_supervisor_reclaim(receipt, supervisor)
     _refresh_receipt_after_checkout_reclaim(repo, receipt)
@@ -759,20 +735,7 @@ def _merge_supervisor_reclaim(receipt: dict[str, Any], report: dict[str, Any]) -
         "kept": list(report.get("kept") or []),
         "errors": list(report.get("errors") or []),
     }
-    targets = [item for item in receipt.get("cleanup_targets") or [] if isinstance(item, dict)]
-    for item in report.get("reclaimed") or []:
-        if not isinstance(item, dict) or item.get("removed") is not True:
-            continue
-        targets.append(
-            {
-                "path": item.get("workspace"),
-                "action": "git_worktree_remove",
-                "outcome": "removed",
-                "command": item.get("remove_command"),
-                "force": False,
-            }
-        )
-    receipt["cleanup_targets"] = targets
+    _record_removals(receipt, report)
 
 
 def _record_supervisor_reclaim(repo: Path, report: dict[str, Any]) -> None:
@@ -997,6 +960,7 @@ def checkout_gaps(repo: Path, commit: str, env: dict[str, str] | None = None) ->
 
 def authorize_mission_worktree(
     repo_path: Path, target_ref: str = "HEAD", *, command_runner: Callable[..., Any] = subprocess.run,
+    remaining: CheckoutRemainder | None = None,
 ) -> dict[str, Any]:
     """Price the requested commit against shared storage after eligible reclamation."""
     from blackhole_agent.revision_checkout import checkout_payload_bytes
@@ -1010,19 +974,26 @@ def authorize_mission_worktree(
     target_head = git_text(repo, ["git", "rev-parse", "--verify", "--end-of-options", f"{target_ref}^{{commit}}"],
                            command_runner=command_runner)
     pricing_details: dict[str, Any] = {"checkout_commit": target_head}
+    if remaining is not None:
+        pricing_details.update(resume_workspace=str(remaining.worktree), missing_path_count=len(remaining.paths))
     try:
         try:
-            price = checkout_payload_bytes(repo, target_head)
+            price = checkout_payload_bytes(repo, target_head, remaining=remaining)
         except subprocess.TimeoutExpired:
             # Restart from a clean scratch index, on the same pinned revision.
             pricing_details["pricing_retried"] = True
-            price = checkout_payload_bytes(repo, target_head, timeout=120)
+            price = checkout_payload_bytes(repo, target_head, remaining=remaining, timeout=120)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = getattr(error, "stderr", None)
         pricing_details["pricing_error"] = (detail.decode(errors="replace").strip() if detail else str(error))[-500:]
-        if isinstance(error, subprocess.CalledProcessError) and {"read-tree", "ls-files"}.intersection(error.cmd):
+        if isinstance(error, FileNotFoundError) or (
+            isinstance(error, subprocess.CalledProcessError) and {"read-tree", "ls-files"}.intersection(error.cmd)
+        ):
             try:
                 trees, unavailable = checkout_gaps(repo, target_head)
+                if remaining is not None and unavailable:
+                    paths = set(remaining.paths)
+                    unavailable = {name: oid for name, oid in unavailable.items() if os.fsencode(name) in paths}
             except (OSError, subprocess.SubprocessError):
                 trees, unavailable = [], {}  # Keep the original pricing diagnostic.
             if trees:
@@ -1042,27 +1013,19 @@ def authorize_mission_worktree(
     before = measure_roots(roots)
     after = before
     temp_reclaim: dict[str, Any] = {}
-    reclaim_report: dict[str, Any] | None = None
-    supervisor_report: dict[str, Any] | None = None
+    housekeeping: dict[str, Any] = {}
     if price is not None and before["complete"]:
-        temp_reclaim = reclaim_process_attributable_temps(active_paths=[repo])
-        reclaim_report = reclaim_completed_for_budget(repo)
-        supervisor_report = reclaim_supervisor_evolution_checkouts(repo, record_receipt=False)
+        active = [repo, remaining.worktree] if remaining is not None else [repo]
+        temp_reclaim = reclaim_process_attributable_temps(active_paths=active)
+        _record_mission_reclaim(housekeeping, reclaim_completed_for_budget(repo))
+        _merge_supervisor_reclaim(housekeeping, reclaim_supervisor_evolution_checkouts(repo, record_receipt=False))
+        housekeeping.update(bytes_before=int(before["logical_bytes"]), file_count_before=int(before["file_count"]),
+                            measurement_before=_compact_measurement(before))
         after = measure_roots(roots)
     receipt = govern_expansion(roots, additional_bytes=price, policy=policy, already_measured=after)
+    receipt.update(housekeeping)
     expansion = receipt["expansion"]
     expansion.update(pricing_details)
-    if reclaim_report is not None:
-        compact = _compact_worktree_reclaim(reclaim_report)
-        receipt["bytes_before"] = int(before["logical_bytes"])
-        receipt["file_count_before"] = int(before["file_count"])
-        receipt["measurement_before"] = _compact_measurement(before)
-        receipt["worktree_reclaim"] = compact
-        targets = list(receipt.get("cleanup_targets") or [])
-        targets.extend(_checkout_cleanup_targets(compact))
-        receipt["cleanup_targets"] = targets
-    if supervisor_report is not None:
-        _merge_supervisor_reclaim(receipt, supervisor_report)
     receipt["temp_reclaim"] = {
         "removed": list(temp_reclaim.get("removed") or []),
         "skipped": list(temp_reclaim.get("skipped") or [])[:20],
@@ -1071,11 +1034,6 @@ def authorize_mission_worktree(
     if expansion.get("allowed") is not True:
         raise StorageBudgetRefusal(str(expansion.get("reason") or "refused"), receipt)
     return receipt
-
-
-def _needs_housekeeping(measurement: dict[str, Any], additional_bytes: int, policy: BudgetPolicy) -> bool:
-    logical = int(measurement["logical_bytes"])
-    return logical >= policy.preventive_bytes or logical + additional_bytes > policy.cap_bytes or logical >= policy.cap_bytes
 
 
 def _authorize(measurement: dict[str, Any], additional_bytes: int | None, policy: BudgetPolicy) -> tuple[bool, str, bool]:
@@ -1096,28 +1054,16 @@ def _authorize(measurement: dict[str, Any], additional_bytes: int | None, policy
 def _compact_measurement(measurement: dict[str, Any]) -> dict[str, Any]:
     ranked = sorted(measurement["roots"], key=lambda item: int(item["logical_bytes"]), reverse=True)
     detailed = {item["root"] for item in ranked[:12]}
-    return {
-        "size_kind": measurement["size_kind"],
-        "logical_bytes": measurement["logical_bytes"],
-        "file_count": measurement["file_count"],
-        "complete": measurement["complete"],
-        "unmeasured_owned_count": measurement["unmeasured_owned_count"],
-        "unmeasured_owned": measurement["unmeasured_owned"],
-        "reparse_not_followed_count": measurement["reparse_not_followed_count"],
-        "reparse_not_followed": measurement["reparse_not_followed"],
-        "nested_roots": measurement["nested_roots"],
-        "roots": [
-            {
-                "root": item["root"],
-                "logical_bytes": item["logical_bytes"],
-                "file_count": item["file_count"],
-                "reparse_count": item["reparse_count"],
-                "unmeasured_count": item["unmeasured_count"],
-                "top_children": item["top_children"] if item["root"] in detailed else [],
-            }
-            for item in measurement["roots"]
-        ],
-    }
+    fields = ("size_kind", "logical_bytes", "file_count", "complete", "unmeasured_owned_count", "unmeasured_owned",
+              "reparse_not_followed_count", "reparse_not_followed", "nested_roots")
+    compact = {key: measurement[key] for key in fields}
+    root_fields = ("root", "logical_bytes", "file_count", "reparse_count", "unmeasured_count")
+    compact["roots"] = []
+    for item in measurement["roots"]:
+        row = {key: item[key] for key in root_fields}
+        row["top_children"] = item["top_children"] if item["root"] in detailed else []
+        compact["roots"].append(row)
+    return compact
 
 
 def _entry_stats(
