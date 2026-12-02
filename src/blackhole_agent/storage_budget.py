@@ -1120,27 +1120,44 @@ def _compact_measurement(measurement: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _entry_stats(directory: str, issues: list[dict[str, Any]]) -> Iterator[tuple[os.DirEntry, os.stat_result]]:
+def _entry_stats(
+    directory: str, issues: list[dict[str, Any]], *, fresh: bool = False,
+) -> Iterator[tuple[os.DirEntry, os.stat_result]]:
+    # Windows can return a cached length for an open writer even in a new directory listing.
+    windows = os.name == "nt"
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
                 try:
-                    yield entry, entry.stat(follow_symlinks=False)
+                    if windows and fresh:
+                        info = os.lstat(entry.path)
+                    else:
+                        info = entry.stat(follow_symlinks=False)
+                        # A newly initialized lock can keep its cached length at zero until released.
+                        if windows and info.st_size == 0 and stat.S_ISREG(info.st_mode):
+                            info = os.lstat(entry.path)
                 except OSError as exc:
                     issues.append({"path": entry.path, "reason": str(exc)})
+                else:
+                    yield entry, info
     except OSError as exc:
         issues.append({"path": directory, "reason": str(exc)})
 
 
+_EntryStamp = int | tuple[int, ...]
+_PathSnapshot = tuple[tuple[int, ...], dict[str, _EntryStamp] | None]
+_DIRECTORY_ENTRY = (stat.S_IFDIR,)
+
+
 def _measure_stable(roots: Sequence[Path]) -> list[dict[str, Any]]:
-    """Verify directory membership across the scan and retry changed roots once."""
+    """Verify names and logical sizes across the scan, retrying changed roots once."""
     scans = {root: _measure_one(root) for root in roots}
     for attempt in range(2):
         # Even an earlier root can change while a later root is being walked.
-        drift = {root: issues for root, (_, stamps) in scans.items() if (issues := _directory_drift(stamps))}
+        drift = {root: issues for root, (_, paths) in scans.items() if (issues := _storage_drift(paths))}
         if not drift or attempt:
             break
-        scans.update((root, _measure_one(root)) for root in drift)
+        scans.update((root, _measure_one(root, fresh=True)) for root in drift)
     for root, issues in drift.items():
         report = scans[root][0]
         report["unmeasured_owned"].extend(issues)
@@ -1150,23 +1167,23 @@ def _measure_stable(roots: Sequence[Path]) -> list[dict[str, Any]]:
     return [report for report, _ in scans.values()]
 
 
-def _measure_one(root: Path) -> tuple[dict[str, Any], dict[str, tuple[tuple[int, ...], set[str]]]]:
+def _measure_one(root: Path, *, fresh: bool = False) -> tuple[dict[str, Any], dict[str, _PathSnapshot]]:
     root_abs = os.path.abspath(root)
     unmeasured: list[dict[str, Any]] = []
     reparses: list[dict[str, Any]] = []
     children: dict[str, tuple[int, int]] = {}
-    directories: dict[str, tuple[tuple[int, ...], set[str]]] = {}
+    paths: dict[str, _PathSnapshot] = {}
 
-    def record(path: str, info: os.stat_result, child: str) -> None:
-        if _reparse_stat(info):
+    def record(path: str, entry: _EntryStamp, child: str) -> None:
+        if isinstance(entry, int):
+            size, count = children.get(child, (0, 0))
+            children[child] = (size + entry, count + 1)
+        elif entry[0] == stat.S_IFLNK:
             row = _reparse_record(path, root_abs)
             reparses.append(row)
             if not child or row["counts_as_unmeasured_owned"]:
                 reason = row["unmeasured_reason"] if child else "root is a reparse point and was not followed"
                 unmeasured.append({"path": path, "reason": reason})
-        elif stat.S_ISREG(info.st_mode):
-            size, count = children.get(child, (0, 0))
-            children[child] = (size + info.st_size, count + 1)
         else:
             unmeasured.append({"path": path, "reason": "not a regular file"})
 
@@ -1176,32 +1193,35 @@ def _measure_one(root: Path) -> tuple[dict[str, Any], dict[str, tuple[tuple[int,
         try:
             info = os.lstat(path)
         except FileNotFoundError:
-            if not branch:
-                unmeasured.append({"path": path, "reason": "root missing"})
+            unmeasured.append({"path": path, "reason": "directory disappeared during scan" if branch else "root missing"})
             continue
         except OSError as exc:
             unmeasured.append({"path": path, "reason": str(exc)})
             continue
-        if _reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
-            record(path, info, branch)
+        entry_stamp = _entry_stamp(info)
+        stamp = _storage_stamp(info, entry_stamp)
+        if entry_stamp != _DIRECTORY_ENTRY:
+            if not branch:
+                paths[path] = (stamp, None)
+            record(path, entry_stamp, branch)
             continue
-        names: set[str] = set()
-        directories[path] = (_directory_stamp(info), names)
+        entries: dict[str, _EntryStamp] = {}
+        paths[path] = (stamp, entries)
         pending = []
-        for entry, info in _entry_stats(path, unmeasured):
-            names.add(entry.name)
+        for entry, info in _entry_stats(path, unmeasured, fresh=fresh):
+            entry_stamp = entries[entry.name] = _entry_stamp(info)
             child = branch or entry.name
-            if stat.S_ISDIR(info.st_mode) and not _reparse_stat(info):
+            if entry_stamp == _DIRECTORY_ENTRY:
                 pending.append((entry.path, child))
             else:
-                record(entry.path, info, child)
+                record(entry.path, entry_stamp, child)
         stack.extend(reversed(pending))
     root_counts = children.pop("", (0, 0))
     return {
         "root": root_abs,
         "logical_bytes": root_counts[0] + sum(size for size, _ in children.values()),
         "file_count": root_counts[1] + sum(count for _, count in children.values()),
-        "directory_count": len(directories) - int(root_abs in directories),
+        "directory_count": len(paths) - 1 if paths else 0,
         "reparse_count": len(reparses),
         "unmeasured_count": len(unmeasured),
         "unmeasured_owned": unmeasured,
@@ -1210,29 +1230,39 @@ def _measure_one(root: Path) -> tuple[dict[str, Any], dict[str, tuple[tuple[int,
             {"name": name, "logical_bytes": size, "files": count}
             for name, (size, count) in sorted(children.items(), key=lambda item: item[1][0], reverse=True)[:15]
         ],
-    }, directories
+    }, paths
 
 
-def _directory_drift(directories: dict[str, tuple[tuple[int, ...], set[str]]]) -> list[dict[str, str]]:
-    issues = []
-    for path, (stamp, names) in directories.items():
+def _storage_drift(paths: dict[str, _PathSnapshot]) -> list[dict[str, str]]:
+    issues: list[dict[str, str]] = []
+    for path, (stamp, entries) in paths.items():
         try:
-            # Directory timestamps can miss consecutive renames on Windows.
-            if stamp == _directory_stamp(os.lstat(path)) and names == set(os.listdir(path)):
-                continue
-            reason = "directory changed during rescan"
+            info = os.lstat(path)
+            if stamp == _storage_stamp(info, _entry_stamp(info)):
+                if entries is None:
+                    continue
+                previous_errors = len(issues)
+                current = {entry.name: _entry_stamp(info) for entry, info in _entry_stats(path, issues, fresh=True)}
+                if entries == current and len(issues) == previous_errors:
+                    continue
+            reason = "storage entries or file lengths changed during rescan"
         except OSError as exc:
             reason = str(exc)
         issues.append({"path": path, "reason": reason})
     return issues
 
 
-def _directory_stamp(info: os.stat_result) -> tuple[int, ...]:
-    # Windows may change other file attributes on access without changing membership.
-    return (
-        info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns,
-        _reparse_stat(info),
-    )
+def _storage_stamp(info: os.stat_result, entry: _EntryStamp) -> tuple[int, ...]:
+    # A same-size write cannot change the budget. Directory times still help detect renames.
+    identity = (info.st_dev, info.st_ino, info.st_mode)
+    return (*identity, entry) if isinstance(entry, int) else (*identity, *entry, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _entry_stamp(info: os.stat_result) -> _EntryStamp:
+    if _reparse_stat(info):
+        return stat.S_IFLNK, info.st_size, info.st_mtime_ns
+    mode = stat.S_IFMT(info.st_mode)
+    return info.st_size if mode == stat.S_IFREG else (mode,)
 
 
 def _reparse_record(path: str, root_abs: str) -> dict[str, Any]:

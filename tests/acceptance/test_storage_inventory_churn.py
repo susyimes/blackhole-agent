@@ -3,9 +3,8 @@
 import json
 import os
 import subprocess
-import sys
 import tempfile
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +12,23 @@ from typer.testing import CliRunner
 
 from blackhole_agent import storage_budget as budget
 from blackhole_agent.unbound import app, create_mission
+
+
+@contextmanager
+def during_inventory_walk(change):
+    measure, scandir = budget._measure_one, os.scandir
+
+    def scan(path):
+        change(Path(path))
+        return scandir(path)
+
+    def sample(root, **kwargs):
+        with patch.object(os, "scandir", scan):
+            return measure(root, **kwargs)
+
+    # Keep the mutation on the enumeration being measured. Verification now reads lengths, too.
+    with patch.object(budget, "_measure_one", sample):
+        yield
 
 
 def observe(root, entry, change, size):
@@ -40,15 +56,12 @@ def observe(root, entry, change, size):
     receipt = root / "receipt.json"
     mutations = 0
     walks = 0
-    armed = True
 
-    def rotate(event, args):
+    def rotate(path):
         nonlocal mutations, walks
-        if not armed or event != "os.scandir":
-            return
-        if args[0] in (repo, str(repo)):
+        if path == repo:
             walks += 1
-        if args[0] not in (trigger, str(trigger)) or (change == "nested_replace" and walks < 2):
+        if path != trigger or (change == "nested_replace" and walks < 2):
             return
         if change == "nested_unreadable":
             raise PermissionError("owned scratch access denied by fixture")
@@ -71,34 +84,28 @@ def observe(root, entry, change, size):
                 pending.rename(new)
         mutations += 1
 
-    # The hook schedules a filesystem event. All discovery, accounting, Git and
-    # authorization calls still execute against the real temporary directories.
-    sys.addaudithook(rotate)
-    environment = dict(TEMP=str(temp), TMP=str(temp), HOME=str(home), USERPROFILE=str(home), UV_OFFLINE="1")
-    try:
-        with patch.dict(os.environ, environment):
-            if entry == "cli":
-                result = CliRunner().invoke(app, [
-                    "storage-budget", "--repo-path", str(repo), "--receipt", str(receipt),
-                    "--additional-bytes", str(budget.CAP_BYTES - 1024),
-                ])
-                if result.exit_code:
-                    raise RuntimeError(result.output) from result.exception
-            else:
-                git = ["git", "-C", str(repo)]
-                subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
-                subprocess.run([*git, "add", "payload"], check=True)
-                subprocess.run([*git, "-c", "user.name=Probe", "-c", "user.email=p@example.invalid",
-                                "commit", "-qm", "fixture"], check=True)
-                head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-                # Bind the configurable test cap to this Git checkout, as the controller does.
-                with patch.multiple(budget, LOADED_CONTROLLER_SHA=head, CAP_BYTES=131072, PREVENTIVE_BYTES=131072):
-                    with suppress(budget.StorageBudgetRefusal):
-                        create_mission(repo_path=repo, goal="Inventory probe", done_when="checkout exists",
-                                       worktree_parent=destination)
-                receipt = repo / ".blackhole-agent" / "unbound" / "storage-budget.json"
-    finally:
-        armed = False
+    with (
+        during_inventory_walk(rotate),
+        patch.dict(os.environ, TEMP=str(temp), TMP=str(temp), UV_OFFLINE="1"),
+        patch.object(Path, "home", return_value=home),
+    ):
+        if entry == "cli":
+            result = CliRunner().invoke(app, ["storage-budget", "--repo-path", str(repo), "--receipt", str(receipt),
+                                            "--additional-bytes", str(budget.CAP_BYTES - 1024)])
+            if result.exit_code:
+                raise RuntimeError(result.output) from result.exception
+        else:
+            git = ["git", "-C", str(repo)]
+            subprocess.run([*git, "init", "-qb", "main"], check=True)
+            subprocess.run([*git, "add", "payload"], check=True)
+            subprocess.run([*git, "-c", "user.name=Probe", "-c", "user.email=p@example.invalid",
+                            "commit", "-qm", "fixture"], check=True)
+            head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            with (patch.multiple(budget, LOADED_CONTROLLER_SHA=head, CAP_BYTES=131072, PREVENTIVE_BYTES=131072),
+                  suppress(budget.StorageBudgetRefusal)):
+                create_mission(repo_path=repo, goal="Inventory probe", done_when="checkout exists",
+                               worktree_parent=destination)
+            receipt = repo / ".blackhole-agent/unbound/storage-budget.json"
     report = json.loads(receipt.read_text(encoding="utf-8"))
     after = report["measurement_after"]
     roots = {Path(item["root"]): item["logical_bytes"] for item in after["roots"]}
@@ -123,21 +130,17 @@ def observe_relocation(root, split, mode):
         trigger = later / "after-enumeration"
         trigger.mkdir()
     moves = 0
-    armed = True
 
-    def rotate(event, args):
+    def rotate(path):
         nonlocal moves, moving, destination
-        if armed and event == "os.scandir" and args[0] == str(trigger) and (not moves or mode == "churn"):
+        if path == trigger and (not moves or mode == "churn"):
             moving.rename(destination)
             moving, destination = destination, moving
             moves += 1
 
-    sys.addaudithook(rotate)
-    try:
+    with during_inventory_walk(rotate):
         roots = [earlier, later] if split else [root]
         report = budget.govern_expansion(roots, policy=budget.BudgetPolicy(cap, cap))
-    finally:
-        armed = False
     expansion = report["expansion"]
     actual = sum(p.stat().st_size for p in root.glob("*/*") if p.is_file())
     return dict(reason=expansion["reason"], allowed=expansion["allowed"], cap_satisfied=expansion["cap_satisfied"],
