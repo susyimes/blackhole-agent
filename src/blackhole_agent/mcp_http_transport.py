@@ -66,6 +66,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ACCEPT = "application/json, text/event-stream"
 SSE_ACCEPT = "text/event-stream"
 _SSE_LINE_END = re.compile(rb"\r\n|\r|\n")
+_RETRYABLE_STREAM_STATUS = {408, 429, 502, 503, 504}
+_CANCEL_NOTICE_SECONDS = 1.0
 
 MCP_HTTP_DONE_WHEN = (
     f"capability_exists:{MCP_HTTP_ID};"
@@ -205,6 +207,7 @@ class _ResponseDeadline:
 
     def __init__(self, timeout: float, limit: float = float("inf")) -> None:
         self.ends_at = min(time.monotonic() + timeout, limit)
+        self._socket_ends_at = self.ends_at
         self.cancelled = False
         self._finished = False
         self._lock = threading.Lock()
@@ -221,7 +224,10 @@ class _ResponseDeadline:
     def schedule_cancellation(self, delay: float, notify: Callable[[], None]) -> None:
         with self._lock:
             delay = max(0, delay)
-            if delay < self.ends_at - time.monotonic():
+            cancel_at = time.monotonic() + delay
+            if cancel_at < self.ends_at:
+                # A Windows socket read can outlive local shutdown. Bound sockets opened during recovery.
+                self._socket_ends_at = min(self.ends_at, cancel_at + _CANCEL_NOTICE_SECONDS)
                 self._timer.cancel()
                 self._timer = self._start_timer(delay, partial(self._cancel_remote, notify))
 
@@ -235,8 +241,8 @@ class _ResponseDeadline:
         finally:
             self._expire()
 
-    def remaining(self) -> float:
-        remaining = self.ends_at - time.monotonic()
+    def remaining(self, *, socket_wait: bool = False) -> float:
+        remaining = (self._socket_ends_at if socket_wait else self.ends_at) - time.monotonic()
         if remaining <= 0 or self.cancelled:
             raise TimeoutError("MCP HTTP response deadline exceeded")
         return remaining
@@ -545,7 +551,13 @@ class McpHttpSession(_McpRequestMethods):
 
     def _open_request(self, owner: ExitStack, deadline: _ResponseDeadline, request: Request) -> HTTPResponse:
         handler = _SessionHttpHandler(partial(self._own_connection, owner, deadline=deadline))
-        return build_opener(ProxyHandler({}), handler).open(request, timeout=deadline.remaining())
+        return build_opener(ProxyHandler({}), handler).open(request, timeout=deadline.remaining(socket_wait=True))
+
+    def _record_challenge(self, response: HTTPError | HTTPResponse) -> str:
+        challenge = str(response.headers.get("WWW-Authenticate") or "")
+        if challenge:
+            self.last_www_authenticate = challenge
+        return challenge
 
     def _post_events(self, response: HTTPResponse, owner: ExitStack, request_id: Any,
                      deadline: _ResponseDeadline, session: _HttpSessionState) -> dict[str, Any] | None:
@@ -600,7 +612,7 @@ class McpHttpSession(_McpRequestMethods):
                             self._post({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {
                                 "requestId": request_id, "reason": "caller cancellation timer",
                             }}, session=session, expect_response=False,
-                                       deadline_at=min(deadline.ends_at, time.monotonic() + 1),
+                                       deadline_at=min(deadline.ends_at, time.monotonic() + _CANCEL_NOTICE_SECONDS),
                                        retry_auth=False)
 
                     def send_body() -> Iterator[bytes]:
@@ -611,7 +623,21 @@ class McpHttpSession(_McpRequestMethods):
                     wire_body = send_body()
                     headers["Content-Length"] = str(len(body))
                 request = Request(self.url, data=wire_body, headers=headers, method="POST")
-                response = owner.enter_context(self._open_request(owner, deadline, request))
+                try:
+                    response = self._open_request(owner, deadline, request)
+                except HTTPError as error:
+                    if error.code != 401 or not retry_auth:
+                        raise
+                    challenge = self._record_challenge(error)
+                    error.close()
+                    owner.close()
+                    sent_token = headers.get("Authorization", "").removeprefix("Bearer ")
+                    if not self._authorize(challenge, sent_token, deadline):
+                        raise
+                    # Only a refusal of the original POST can repeat its body. Its timer is already armed.
+                    headers["Authorization"] = f"Bearer {self.access_token}"
+                    response = self._open_request(owner, deadline, Request(self.url, data=body, headers=headers))
+                response = owner.enter_context(response)
                 deadline.remaining()
                 if payload.get("method") == "initialize":
                     session.session_id = response.headers.get("Mcp-Session-Id") or ""
@@ -626,31 +652,26 @@ class McpHttpSession(_McpRequestMethods):
                 self._check_open()
                 deadline.cancel(delivering_result=True)
         except HTTPError as error:
-            www = str(error.headers.get("WWW-Authenticate") or "")
+            www = self._record_challenge(error)
             status_code = int(error.code)
             with suppress(OSError):
                 error.close()
             self._check_open()
-            if www:
-                self.last_www_authenticate = www
             assert deadline is not None
             if deadline.cancelled:
                 raise McpRequestCancelled(f"MCP tool request id={request_id} cancelled by caller") from error
-            if status_code == 401 and retry_auth and self.authorize_on_401 and self.client_secret:
-                sent_token = headers.get("Authorization", "").removeprefix("Bearer ")
-                if self._authorize(www, sent_token, deadline.ends_at):
-                    return self._post(payload, session=session, expect_response=expect_response,
-                                      deadline_at=deadline.ends_at, cancel_after=cancel_after, retry_auth=False)
             expired = status_code == 404 and expect_response and headers.get("Mcp-Session-Id")
             error_type = _ExpiredHttpSession if expired else McpProtocolError
             raise error_type(
                 f"http {status_code} waiting for response id={request_id}",
                 status_code=status_code, www_authenticate=www,
             ) from error
-        except (OSError, HTTPException) as error:
+        except (McpProtocolError, OSError, HTTPException) as error:
             self._check_open()
             if deadline is not None and deadline.cancelled:
                 raise McpRequestCancelled(f"MCP tool request id={request_id} cancelled by caller") from error
+            if isinstance(error, McpProtocolError):
+                raise
             kind = _http_failure_kind(error, deadline.ends_at if deadline is not None else deadline_at)
             raise McpHttpTransportError(kind, str(payload.get("method") or "reverse response"), request_id) from error
         try:
@@ -702,38 +723,36 @@ class McpHttpSession(_McpRequestMethods):
             )
         return response.get("result")
 
-    def _authorize(self, www_authenticate: str, sent_token: str, ends_at: float) -> bool:
+    def _authorize(self, www_authenticate: str, sent_token: str, deadline: _ResponseDeadline) -> bool:
         from blackhole_agent.mcp_http_auth import exchange_client_credentials, parse_www_authenticate
 
+        if not self.authorize_on_401 or not self.client_secret:
+            return False
         challenge = parse_www_authenticate(www_authenticate)
         if challenge.get("scheme", "").lower() != "bearer" or (sent_token and challenge.get("error") != "invalid_token"):
             return False
-        remaining = ends_at - time.monotonic()
-        if remaining <= 0 or not self._auth_lock.acquire(timeout=remaining):
-            raise McpProtocolError("timeout waiting for MCP HTTP authorization")
         try:
-            self._check_open()
-            if sent_token and not self.token_endpoint:
-                return False
-            # A concurrent call may have already replaced the token this POST used.
-            if sent_token != self.access_token:
-                return bool(self.access_token)
-            metadata_url = self.resource_metadata_url or challenge.get("resource_metadata", "")
             with ExitStack() as owner:
-                deadline = _ResponseDeadline(self.timeout_seconds, ends_at)
-                owner.callback(deadline.cancel)
+                while not self._auth_lock.acquire(timeout=min(0.1, deadline.remaining())):
+                    self._check_open()
+                owner.callback(self._auth_lock.release)
+                self._check_open()
+                if sent_token and not self.token_endpoint:
+                    return False
+                # Concurrent requests challenged for the same token share its replacement.
+                if sent_token != self.access_token:
+                    return bool(self.access_token)
+                metadata_url = self.resource_metadata_url or challenge.get("resource_metadata", "")
                 token, endpoint = exchange_client_credentials(
                     metadata_url, client_id=self.client_id, client_secret=self.client_secret, resource=self.url,
                     token_endpoint=self.token_endpoint, open_request=partial(self._open_request, owner, deadline),
                 )
-                deadline.cancel(delivering_result=True)
-            self._check_open()
-            self.resource_metadata_url, self.token_endpoint, self.access_token = metadata_url, endpoint, token
-            return token != sent_token
+                deadline.remaining()
+                self._check_open()
+                self.resource_metadata_url, self.token_endpoint, self.access_token = metadata_url, endpoint, token
+                return token != sent_token
         except TimeoutError as error:
             raise McpProtocolError("timeout waiting for MCP HTTP authorization") from error
-        finally:
-            self._auth_lock.release()
 
     def notify(self, method: str, params: Mapping[str, Any] | None = None) -> None:
         deadline_at = time.monotonic() + self.timeout_seconds
@@ -754,22 +773,34 @@ class McpHttpSession(_McpRequestMethods):
         url = urlsplit(self.url)
         connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
         target = (url.path or "/") + (f"?{url.query}" if url.query else "")
-        connection = self._own_connection(
-            owner, connection_type(url.netloc, timeout=deadline.remaining()), deadline=deadline,
-        )
-        sock = connection.sock
-        assert sock is not None
-        if subscription:
-            # Retirement must also interrupt a reconnect still waiting for its HTTP headers.
-            with self._transport_lock:
-                if session.retired.is_set():
-                    raise McpProtocolError("MCP HTTP session was retired")
-                session.event_socket = sock
-        headers: dict[str, str | bytes] = {**self._headers(SSE_ACCEPT, session), "Cache-Control": "no-cache"}
-        if last_event_id:
-            headers["Last-Event-ID"] = last_event_id
-        connection.request("GET", target, headers=headers)
-        return owner.enter_context(connection.getresponse()), sock
+        retry_auth = True
+        while True:
+            with ExitStack() as attempt:
+                connection = self._own_connection(
+                    attempt, connection_type(url.netloc, timeout=deadline.remaining(socket_wait=True)), deadline=deadline,
+                )
+                sock = connection.sock
+                assert sock is not None
+                if subscription:
+                    # Retirement must also interrupt a reconnect still waiting for its HTTP headers.
+                    with self._transport_lock:
+                        if session.retired.is_set():
+                            raise McpProtocolError("MCP HTTP session was retired")
+                        session.event_socket = sock
+                headers = self._headers(SSE_ACCEPT, session)
+                request_headers: dict[str, str | bytes] = {**headers, "Cache-Control": "no-cache"}
+                if last_event_id:
+                    request_headers["Last-Event-ID"] = last_event_id
+                connection.request("GET", target, headers=request_headers)
+                response = attempt.enter_context(connection.getresponse())
+                if response.status != 401:
+                    owner.enter_context(attempt.pop_all())
+                    return response, sock
+                challenge = self._record_challenge(response)
+            sent_token = headers.get("Authorization", "").removeprefix("Bearer ")
+            if not retry_auth or not self._authorize(challenge, sent_token, deadline):
+                raise McpProtocolError("GET returned 401 Unauthorized", status_code=401, www_authenticate=challenge)
+            retry_auth = False
 
     def _try_open_event_stream(self, session: _HttpSessionState, deadline_at: float) -> None:
         """Best-effort GET SSE; POST-only hosted plugins stay on the plane."""
@@ -808,13 +839,17 @@ class McpHttpSession(_McpRequestMethods):
                         return
                     else:
                         error = f"GET returned {response.status} {response.reason}"
-                        if response.status not in {408, 429, 502, 503, 504}:
+                        if response.status not in _RETRYABLE_STREAM_STATUS:
                             return
                         now = datetime.now(timezone.utc)
                         until = retry_after_deadline(response.headers.get("Retry-After", ""), now)
                         if until is not None:
                             retry_after = (until - now).total_seconds()
-            except (OSError, HTTPException, McpProtocolError) as exc:
+            except McpProtocolError as exc:
+                error = str(exc)
+                if exc.status_code not in _RETRYABLE_STREAM_STATUS:
+                    return
+            except (OSError, HTTPException) as exc:
                 error = str(exc)
             finally:
                 with self._transport_lock:

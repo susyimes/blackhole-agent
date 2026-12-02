@@ -1,36 +1,7 @@
-"""Acceptance probe: GET /mcp SSE pushes resources/updated for a watched URI.
-
-Streamable HTTP MCP hosts currently see resources.subscribe=false and
-resources/subscribe as method-not-found, so a host that opened GET /mcp
-never receives notifications/resources/updated when a watched catalog URI
-is quarantined or reinstated. This probe starts the invocation plane as a
-separate OS process and requires:
-
-1. GET /health reports mcp_resource_subscribe.
-2. POST /mcp initialize advertises resources.subscribe=true and returns
-   Mcp-Session-Id.
-3. GET /mcp without a session is HTTP 404.
-4. POST resources/subscribe for the watch-target catalog URI succeeds.
-5. GET /mcp with the session and Accept text/event-stream stays open.
-6. After that URI is quarantined in the served workspace, the open GET
-   stream delivers notifications/resources/updated for it (and not for the
-   unwatched catalog index) without the client re-reading first.
-7. A subsequent resources/read of the watched URI shows available false.
-8. Reinstating the URI delivers another updated notification and
-   resources/read shows available true.
-9. An unknown URI is JSON-RPC -32002.
-10. A follow-up REST POST /invoke of the original text-reverser still
-    returns the declared reverse output.
-
-On the pre-mission plane initialize advertises subscribe=false and
-resources/subscribe is method-not-found, so the probe reports passed=false.
-Both outcomes exit 0 with JSON ``passed`` and nonempty ``observed``.
-
-The controller copies this file to a scratch path and injects implementation
-src via ``python -I`` + sys.path. Serve children must load that injected
-tree: import capability_service from sys.path, then replace PYTHONPATH with
-that src root only. Joining ambient PYTHONPATH or deriving src from
-``__file__`` leaks the candidate tree into the baseline run.
+# replay-input: tests/acceptance/test_mcp_http_catalog_list_changed.py
+# replay-input: tests/acceptance/test_mcp_http_sse_progress_cancel.py
+"""Watch one catalog URI through quarantine and reinstatement on a separate HTTP service.
+Read its availability after each notification and verify a different tool can still serve requests.
 """
 
 from __future__ import annotations
@@ -44,14 +15,17 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib import request as urlrequest
-from urllib.error import HTTPError, URLError
+from runpy import run_path
 
-_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
+from blackhole_agent import __file__ as blackhole_file
+
+catalog = run_path(str(Path(blackhole_file).resolve().parents[2] / "tests/acceptance/test_mcp_http_catalog_list_changed.py"))
+_ledger_entry = catalog["_ledger_entry"]
+_write_tool = catalog["_write_tool"]
+_write_ledger = catalog["_write_ledger"]
+_request = catalog["_request"]
+_read_http_headers = catalog["_read_http_headers"]
+_read_ready_line = catalog["_read_ready_line"]
 
 PROBE_TEXT = "resource-subscribe-8e932ba0"
 EXPECTED = PROBE_TEXT[::-1]
@@ -60,58 +34,6 @@ WATCH_ID = "capability.absorbed-watch-target"
 WATCH_URI = "blackhole://capabilities/capability.absorbed-watch-target"
 CATALOG_URI = "blackhole://capabilities"
 REVERSER_ID = "capability.absorbed-text-reverser"
-
-
-def _ledger_entry(capability_id: str, name: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": name,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
-
-
-def _write_tool(root: Path, slug: str) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / slug
-    tool_dir.mkdir(parents=True, exist_ok=True)
-    (tool_dir / "tool.py").write_text(_TOOL, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": slug,
-                "name": f"probe {slug}",
-                "command": ["python", "tool.py"],
-                "requires": ["raw_text"],
-                "provides": ["reversed_text"],
-                "cases": [
-                    {"input": {"raw_text": "ab"}, "expect": {"reversed_text": "ba"}},
-                    {"input": {"raw_text": "cd"}, "expect": {"reversed_text": "dc"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def _write_ledger(root: Path, capabilities: dict) -> None:
-    path = root / "capabilities" / "ledger.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"schema_version": 1, "updated_at": "", "capabilities": capabilities}),
-        encoding="utf-8",
-    )
-    now = time.time()
-    os.utime(path, (now + 5, now + 5))
 
 
 def _build_root(base: Path) -> Path:
@@ -143,55 +65,6 @@ def _mutate_quarantine(root: Path, *, quarantined: bool) -> None:
         entry.pop("resource_quarantine", None)
     capabilities[WATCH_ID] = entry
     _write_ledger(root, capabilities)
-
-
-def _request(
-    method: str,
-    url: str,
-    payload: dict | None = None,
-    *,
-    headers: dict[str, str] | None = None,
-    timeout: int = 45,
-) -> tuple[int, object, dict[str, str]]:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urlrequest.Request(url, data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-        req.add_header("Accept", "application/json, text/event-stream")
-    for key, value in (headers or {}).items():
-        req.add_header(key, value)
-    try:
-        with urlrequest.urlopen(req, timeout=timeout) as response:
-            captured = {key.lower(): value for key, value in response.headers.items()}
-            raw = response.read().decode("utf-8")
-            try:
-                parsed: object = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = raw
-            return response.status, parsed, captured
-    except HTTPError as exc:
-        captured = {key.lower(): value for key, value in (exc.headers.items() if exc.headers else [])}
-        try:
-            return exc.code, json.loads(exc.read().decode("utf-8")), captured
-        except Exception:
-            return exc.code, None, captured
-    except (URLError, TimeoutError, OSError) as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}, {}
-
-
-def _read_http_headers(sock: socket.socket) -> tuple[int, bytes]:
-    buf = b""
-    sock.settimeout(10)
-    while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        buf += chunk
-    header, rest = buf.split(b"\r\n\r\n", 1) if b"\r\n\r\n" in buf else (buf, b"")
-    status_line = header.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
-    parts = status_line.split(" ", 2)
-    status = int(parts[1]) if len(parts) >= 2 else 0
-    return status, rest
 
 
 def _error_code(payload: object) -> object:
@@ -231,14 +104,6 @@ def _updated_uris(events: list[dict]) -> list[str]:
         if uri:
             uris.append(uri)
     return uris
-
-
-def _read_ready_line(process: subprocess.Popen, sink: dict) -> None:
-    line = process.stdout.readline()
-    try:
-        sink["ready"] = json.loads(line)
-    except Exception:
-        sink["ready"] = None
 
 
 def main() -> dict[str, object]:
@@ -340,17 +205,12 @@ def main() -> dict[str, object]:
             session_required = missing_status == 404
 
             hdr = {"Mcp-Session-Id": session} if session else None
-            sub_status, sub_body, _ = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "resources/subscribe",
-                    "params": {"uri": WATCH_URI},
-                },
-                headers=hdr,
-            )
+
+            def resource_call(request_id: int, method: str, uri: str):
+                rpc = {"jsonrpc": "2.0", "id": request_id, "method": f"resources/{method}", "params": {"uri": uri}}
+                return _request("POST", mcp, rpc, headers=hdr)
+
+            sub_status, sub_body, _ = resource_call(2, "subscribe", WATCH_URI)
             observed["subscribe_status"] = sub_status
             observed["subscribe_body"] = sub_body
             subscribe_ok = (
@@ -360,17 +220,7 @@ def main() -> dict[str, object]:
                 and "error" not in sub_body
             )
 
-            unknown_status, unknown_body, _ = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "resources/subscribe",
-                    "params": {"uri": "blackhole://capabilities/missing"},
-                },
-                headers=hdr,
-            )
+            unknown_status, unknown_body, _ = resource_call(3, "subscribe", "blackhole://capabilities/missing")
             unknown_code = _error_code(unknown_body)
             observed["unknown_subscribe_code"] = unknown_code
             unknown_ok = unknown_status == 200 and unknown_code == -32002
@@ -425,52 +275,28 @@ def main() -> dict[str, object]:
                     collector = threading.Thread(target=_collect, daemon=True)
                     collector.start()
 
+            def wait_for_updates(count: int) -> list[str]:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and _updated_uris(events).count(WATCH_URI) < count:
+                    time.sleep(0.05)
+                return _updated_uris(events)
+
             _mutate_quarantine(root, quarantined=True)
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline:
-                if WATCH_URI in _updated_uris(events):
-                    break
-                time.sleep(0.05)
-            after_quarantine = _updated_uris(events)
+            after_quarantine = wait_for_updates(1)
             observed["updated_after_quarantine"] = after_quarantine
             quarantine_updated = after_quarantine == [WATCH_URI]
 
-            read_status, read_body, _ = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "resources/read",
-                    "params": {"uri": WATCH_URI},
-                },
-                headers=hdr,
-            )
+            read_status, read_body, _ = resource_call(4, "read", WATCH_URI)
             quarantined_available = _resource_available(read_body)
             observed["quarantined_available"] = quarantined_available
             read_quarantined_ok = read_status == 200 and quarantined_available is False
 
             _mutate_quarantine(root, quarantined=False)
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline:
-                if _updated_uris(events).count(WATCH_URI) >= 2:
-                    break
-                time.sleep(0.05)
-            after_reinstatement = _updated_uris(events)
+            after_reinstatement = wait_for_updates(2)
             observed["updated_after_reinstatement"] = after_reinstatement
             reinstated_updated = after_reinstatement == [WATCH_URI, WATCH_URI]
 
-            live_status, live_body, _ = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "resources/read",
-                    "params": {"uri": WATCH_URI},
-                },
-                headers=hdr,
-            )
+            live_status, live_body, _ = resource_call(5, "read", WATCH_URI)
             live_available = _resource_available(live_body)
             observed["reinstated_available"] = live_available
             read_reinstated_ok = live_status == 200 and live_available is True

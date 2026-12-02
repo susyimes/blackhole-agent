@@ -46,11 +46,8 @@ _read_ready_line = wire["_read_ready_line"]
 _request = wire["_request"]
 _read_http_headers = wire["_read_http_headers"]
 
-_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
+_ledger_entry = wire["_ledger_entry"]
+_TOOL = wire["_FAST_TOOL"]
 
 PROBE_TEXT = "catalog-list-changed-46e40210"
 EXPECTED = PROBE_TEXT[::-1]
@@ -59,24 +56,6 @@ LATE_EXPECTED = LATE_TEXT[::-1]
 LATE_SLUG = "late-reverser"
 LATE_ID = "capability.absorbed-late-reverser"
 LATE_TOOL = "late-reverser"
-
-
-def _ledger_entry(capability_id: str, name: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": name,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
 
 
 def _write_tool(root: Path, slug: str) -> None:

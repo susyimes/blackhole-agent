@@ -75,6 +75,14 @@ continue receiving `notifications/resources/updated` and re-read the resource.
 HTTP 204 ends the listener. Closing or replacing the session cancels its
 pending reconnect. [MCP transport resumability](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#resumability-and-redelivery) · [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
 
+With `authorize_on_401=True` and client credentials, a session that acquired
+its bearer token can renew it when a stream GET receives an `invalid_token`
+challenge. Concurrent reads share the replacement token. Each GET keeps its
+own event cursor, so the client can receive an outstanding tool result and
+the next resource update after rotation. Both reads use the original session.
+If the peer rejects the replacement, the call reports HTTP 401 and a
+refused resource stream exposes the failure in `event_stream_error`. [Bearer token errors](https://www.rfc-editor.org/rfc/rfc6750.html#section-3.1)
+
 The wire formats follow MCP's
 [resources](https://modelcontextprotocol.io/specification/2025-03-26/server/resources)
 and [prompts](https://modelcontextprotocol.io/specification/2025-03-26/server/prompts)

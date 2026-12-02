@@ -1,3 +1,4 @@
+# replay-input: tests/acceptance/test_mcp_http_catalog_list_changed.py
 # replay-input: tests/acceptance/test_mcp_http_sse_progress_cancel.py
 """Replay a catalog change published while a real service client's GET is disconnected."""
 
@@ -18,35 +19,13 @@ from runpy import run_path
 from blackhole_agent import __file__ as blackhole_file
 
 SRC = Path(blackhole_file).resolve().parents[1]
-wire = run_path(str(SRC.parent / "tests/acceptance/test_mcp_http_sse_progress_cancel.py"))
-_request = wire["_request"]
-_ledger_entry = wire["_ledger_entry"]
-_TOOL = wire["_FAST_TOOL"]
+catalog = run_path(str(SRC.parent / "tests/acceptance/test_mcp_http_catalog_list_changed.py"))
+_request = catalog["_request"]
+_ledger_entry = catalog["_ledger_entry"]
+_write_tool = catalog["_write_tool"]
+_build_fixture_root = catalog["_build_fixture_root"]
 PROBE_TEXT = "sse-resume-d5b94bce"
 LATE_B_TEXT = "late-b-d5b94bce"
-
-
-def _write_tool(root: Path, slug: str) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / slug
-    tool_dir.mkdir(parents=True, exist_ok=True)
-    (tool_dir / "tool.py").write_text(_TOOL, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": slug,
-                "name": f"probe {slug}",
-                "command": ["python", "tool.py"],
-                "requires": ["raw_text"],
-                "provides": ["reversed_text"],
-                "cases": [
-                    {"input": {"raw_text": "ab"}, "expect": {"reversed_text": "ba"}},
-                    {"input": {"raw_text": "cd"}, "expect": {"reversed_text": "dc"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
 
 
 def _write_ledger(root: Path, capabilities: dict, *, bump: float = 5) -> None:
@@ -58,20 +37,6 @@ def _write_ledger(root: Path, capabilities: dict, *, bump: float = 5) -> None:
     )
     now = time.time()
     os.utime(path, (now + bump, now + bump))
-
-
-def _build_fixture_root(base: Path) -> Path:
-    root = base / "repo"
-    _write_tool(root, "text-reverser")
-    _write_ledger(
-        root,
-        {
-            "capability.absorbed-text-reverser": _ledger_entry(
-                "capability.absorbed-text-reverser", "probe text reverser"
-            ),
-        },
-    )
-    return root
 
 
 def _add_late_tool(root: Path, slug: str, capability_id: str, name: str, *, bump: float) -> None:
@@ -141,7 +106,7 @@ def _serving(root):
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as process:
         try:
             sink = {}
-            reader = threading.Thread(target=wire["_read_ready_line"], args=(process, sink), daemon=True)
+            reader = threading.Thread(target=catalog["_read_ready_line"], args=(process, sink), daemon=True)
             reader.start()
             reader.join(timeout=60)
             ready = sink.get("ready")
