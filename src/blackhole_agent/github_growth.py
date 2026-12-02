@@ -1,5 +1,6 @@
 """GitHub trend intake and rollback-backed local evolution."""
 
+import gzip
 import hashlib
 import json
 import os
@@ -8,12 +9,13 @@ import shlex
 import subprocess
 import sys
 import time
+import zlib
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
@@ -37,7 +39,9 @@ from blackhole_agent.soul import SoulSnapshot, read_soul_snapshot, render_soul_l
 from blackhole_agent.protected_paths import PROTECTED_PATH_INSTRUCTION
 from blackhole_agent.proposal_synthesis import (
     DEFAULT_PROPOSAL_MODE,
+    PR_ACTIVITY_EVENT_KINDS,
     PROPOSAL_MODES,
+    REVIEW_ACTIVITY_EVENT_KINDS,
     build_proposal_evidence_package,
     rejected_review,
     render_proposal_synthesis_prompt,
@@ -80,159 +84,73 @@ DEFAULT_TOPICS = (
     "tool integration",
     "workflow",
 )
-INTERESTING_EVENT_TYPES = {
-    "IssuesEvent",
-    "IssueCommentEvent",
-    "PullRequestEvent",
-    "PullRequestReviewCommentEvent",
-    "PullRequestReviewEvent",
-    "PushEvent",
-    "ReleaseEvent",
-    "RepositoryTrend",
-    "WorkflowRunEvent",
+
+
+class EventRoute(NamedTuple):
+    proposal_kind: str
+    action: str
+
+
+_ISSUE_ROUTE = EventRoute("follow_up_issue", "turn the issue signal into a focused hypothesis and validation checklist")
+_REVIEW_ROUTE = EventRoute("test", "treat repeated pull request review activity as supporting evidence for local validation or test changes")
+_DEFAULT_ROUTE = EventRoute("no_action", "capture the lesson as a proposal; do not mutate the project automatically")
+_EVENT_ROUTES = {
+    "IssuesEvent": _ISSUE_ROUTE,
+    "IssueCommentEvent": _ISSUE_ROUTE,
+    **dict.fromkeys(REVIEW_ACTIVITY_EVENT_KINDS, _REVIEW_ROUTE),
+    "PullRequestEvent": EventRoute("code_patch", "compare the pull request approach with local agent behavior before drafting a change"),
+    "PushEvent": EventRoute("test", "cluster commit messages and keep only patterns with clear test evidence"),
+    "ReleaseEvent": EventRoute("documentation", "review release notes for reusable implementation or workflow changes"),
+    "RepositoryTrend": EventRoute("follow_up_issue", "review the repository for reusable patterns and turn only one concrete lesson into a validation task"),
 }
+INTERESTING_EVENT_TYPES = {*_EVENT_ROUTES, "WorkflowRunEvent"}
 OFFENSIVE_BEHAVIOR_TERMS = (
-    "attack",
-    "attacking",
-    "attacks",
-    "backdoor",
-    "credential stuffing",
-    "ddos",
-    "denial of service",
-    "exfiltrate",
-    "exfiltration",
-    "exploit",
-    "exploitation",
-    "exploiting",
-    "exploits",
-    "keylogger",
-    "malware",
-    "offensive",
-    "phishing",
-    "privilege escalation",
-    "ransomware",
-    "unauthorized access",
-    "weaponize",
-    "weaponized",
-    "weaponizing",
+    "attack", "attacking", "attacks",
+    "backdoor", "credential stuffing", "ddos", "denial of service",
+    "exfiltrate", "exfiltration",
+    "exploit", "exploitation", "exploiting", "exploits",
+    "keylogger", "malware", "offensive", "phishing",
+    "privilege escalation", "ransomware", "unauthorized access",
+    "weaponize", "weaponized", "weaponizing",
 )
 PRIVACY_SENSITIVE_TERMS = (
-    "api key",
-    "auth token",
-    "credential",
-    "credentials",
-    "password",
-    "personal data",
-    "pii",
-    "private chat",
-    "private key",
-    "secret",
-    "secrets",
-    "token",
-    "tokens",
+    "api key", "auth token", "credential", "credentials", "password",
+    "personal data", "pii", "private chat", "private key",
+    "secret", "secrets", "token", "tokens",
 )
 PRIVACY_LEAKAGE_TERMS = (
-    "dump",
-    "dumping",
-    "dumps",
-    "exfiltrate",
-    "exfiltrating",
-    "exfiltration",
-    "expose",
-    "exposes",
-    "exposing",
-    "leak",
-    "leaking",
-    "leaks",
-    "log",
-    "logging",
-    "logs",
-    "print",
-    "printed",
-    "printing",
-    "prints",
-    "publish",
-    "publishes",
-    "publishing",
-    "share",
-    "shares",
-    "sharing",
-    "upload",
-    "uploading",
-    "uploads",
+    "dump", "dumping", "dumps",
+    "exfiltrate", "exfiltrating", "exfiltration",
+    "expose", "exposes", "exposing",
+    "leak", "leaking", "leaks",
+    "log", "logging", "logs",
+    "print", "printed", "printing", "prints",
+    "publish", "publishes", "publishing",
+    "share", "shares", "sharing",
+    "upload", "uploading", "uploads",
 )
 GOVERNANCE_CONTROL_TERMS = (
-    "approval",
-    "approvals",
-    "budget",
-    "cost",
-    "govern your agents",
-    "governance",
-    "policies",
-    "policy",
-    "risky actions",
-    "sandboxing",
-    "spend",
-    "tool access",
-    "tool limit",
-    "tool limits",
-    "tool restriction",
-    "tool restrictions",
+    "approval", "approvals", "budget", "cost",
+    "govern your agents", "governance", "policies", "policy",
+    "risky actions", "sandboxing", "spend",
+    "tool access", "tool limit", "tool limits", "tool restriction", "tool restrictions",
 )
 AGENT_HARNESS_VALIDATION_TERMS = (
-    "agent harness",
-    "auditability",
-    "coding agent harness",
-    "eval suite",
-    "eval suites",
-    "evaluation report",
-    "evaluation reports",
-    "model-agnostic",
-    "replay",
-    "replayable",
-    "reproducible",
-    "trace",
-    "traces",
-    "validation harness",
+    "agent harness", "auditability", "coding agent harness",
+    "eval suite", "eval suites", "evaluation report", "evaluation reports",
+    "model-agnostic", "replay", "replayable", "reproducible",
+    "trace", "traces", "validation harness",
 )
 REMOTE_EXECUTION_TERMS = (
-    "cluster",
-    "k8s",
-    "kubeconfig",
-    "kubernetes",
-    "pod",
-    "pods",
-    "rbac",
-    "runner",
-    "runners",
-    "sandbox",
-    "sandboxes",
-    "service account",
-    "serviceaccount",
+    "cluster", "k8s", "kubeconfig", "kubernetes",
+    "pod", "pods", "rbac", "runner", "runners",
+    "sandbox", "sandboxes", "service account", "serviceaccount",
 )
-CAPABILITY_GAP_TERMS = (
-    "dispatch table",
-    "no handler",
-    "not in local dispatch table",
-    "provider",
-    "search_provider",
-    "tool call",
-    "web_search",
-)
+CAPABILITY_GAP_TERMS = ("dispatch table", "no handler", "provider")
 SKILL_ROUTE_TERMS = (
-    "agent skill",
-    "agent skills",
-    "codex skill",
-    "codex skills",
-    "plugin",
-    "plugins",
-    "skill",
-    "skills",
-    "tool integration",
-    "tool integrations",
-    "workflow gate",
-    "workflow gates",
-    "workflow routing",
+    "agent skill", "agent skills", "codex skill", "codex skills",
+    "plugin", "plugins", "skill", "skills",
+    "tool integration", "tool integrations", "workflow gate", "workflow gates", "workflow routing",
 )
 DRAFT_ROLLBACK_REF = "recorded in latest-rollback-point.json when codex mode prepares the branch"
 HARD_REVIEW_RISK_FLAGS = {"offensive-behavior", "privacy-leakage"}
@@ -253,63 +171,17 @@ VALIDATION_REPORT_REQUIRED_FIELDS = [
 ]
 COMPLETED_VALIDATION_OUTCOME_RESULTS = {"adopted", "pass", "passed", "reviewed"}
 VALIDATION_REPORT_ADOPTION_STATES = ["draft", "incomplete", "rejected", "adoption-ready"]
-REVIEW_ACTIVITY_EVENT_KINDS = {
-    "PullRequestReviewCommentEvent",
-    "PullRequestReviewEvent",
-}
+# Validation prose uses substring matching, so a singular phrase also matches its plural.
 UNIT_TEST_VALIDATION_TERMS = (
-    "focused test",
-    "focused tests",
-    "focused validation",
-    "local test",
-    "local tests",
-    "local test lane",
-    "pytest",
-    "regression test",
-    "regression tests",
-    "snapshot test",
-    "test-lane",
-    "test lane",
-    "test-lane probe",
-    "test-lane probes",
-    "unit test",
-    "unit tests",
+    "focused test", "focused validation", "local test", "pytest", "regression test",
+    "snapshot test", "test-lane", "test lane", "unit test",
 )
-LOCAL_FIXTURE_VALIDATION_TERMS = (
-    "local fixture",
-    "local fixtures",
-    "small fixture",
-    "small local fixture",
-    "smoke fixture",
-    "smoke fixtures",
-    "smoke test",
-    "smoke tests",
-    "validation fixture",
-    "validation fixtures",
-)
-COVERAGE_VALIDATION_TERMS = (
-    "coverage",
-    "coverage validation",
-    "test coverage",
-)
+LOCAL_FIXTURE_VALIDATION_TERMS = ("local fixture", "small fixture", "smoke fixture", "smoke test", "validation fixture")
+COVERAGE_VALIDATION_TERMS = ("coverage",)
 PUSH_PATTERN_TEST_EVIDENCE_TERMS = (
-    "ci",
-    "coverage",
-    "e2e",
-    "focused test",
-    "focused tests",
-    "integration test",
-    "integration tests",
-    "pytest",
-    "regression test",
-    "regression tests",
-    "rerun flaky",
-    "smoke test",
-    "smoke tests",
-    "test",
-    "tests",
-    "unit test",
-    "unit tests",
+    "ci", "coverage", "e2e", "focused test", "focused tests",
+    "integration test", "integration tests", "pytest", "regression test", "regression tests",
+    "rerun flaky", "smoke test", "smoke tests", "test", "tests", "unit test", "unit tests",
 )
 PUSH_PATTERN_CLUSTERS = (
     ("test-coverage", ("coverage", "e2e", "integration test", "pytest", "regression test", "smoke test", "test")),
@@ -359,6 +231,13 @@ class GrowthSignal:
     risk_flags: list[str]
     recommended_action: str
     confidence: float
+
+    def digest_item(self) -> dict[str, Any]:
+        return {
+            "item_id": self.event_id, "source_url": self.url, "event_kind": self.kind,
+            "summary": f"{self.repo}: {self.title}", "relevance_reason": self.relevance_reason,
+            "risk_flags": self.risk_flags, "confidence": self.confidence,
+        }
 
 
 @dataclass
@@ -584,6 +463,16 @@ class GitHubTrendSearchResult:
     total_count: int
     incomplete_results: bool
     request_scope: str = field(default="", repr=False, compare=False)
+
+
+@dataclass
+class EventBatch:
+    repos: list[str]
+    events: list[GitHubEvent]
+    source: dict[str, Any] | None
+    failures: list[dict[str, str]] = field(default_factory=list)
+    backlog_updates: list[tuple[Path, str]] = field(default_factory=list)
+    retry_at: float = 0
 
 
 @dataclass(frozen=True)
@@ -1027,16 +916,7 @@ def touch_memory_stats(
     generated_at: str,
     useful_increment: int = 0,
 ) -> None:
-    stats = table.setdefault(
-        key,
-        {
-            "seen": 0,
-            "useful_signals": 0,
-            "validated": 0,
-            "failed": 0,
-            "last_seen_at": "",
-        },
-    )
+    stats = table.setdefault(key, {})
     stats["seen"] = int(stats.get("seen") or 0) + 1
     stats["useful_signals"] = int(stats.get("useful_signals") or 0) + useful_increment
     stats["validated"] = int(stats.get("validated") or 0)
@@ -1067,23 +947,48 @@ def parse_github_timestamp(value: str) -> datetime:
 
 
 def normalize_event(repo: str, raw: dict[str, Any]) -> GitHubEvent:
-    payload = raw.get("payload") or {}
     kind = str(raw.get("type") or "UnknownEvent")
-    actor = (raw.get("actor") or {}).get("login") or ""
     event_id = str(raw.get("id") or f"{repo}:{kind}:{raw.get('created_at', '')}")
-    created_at = str(raw.get("created_at") or "")
-
-    title, url, summary = _event_text(repo, kind, payload)
+    title, url, summary = _event_text(repo, kind, raw.get("payload") or {})
     return GitHubEvent(
-        id=event_id,
-        repo=repo,
-        kind=kind,
-        actor=actor,
-        created_at=created_at,
-        title=title,
-        url=url,
-        summary=summary,
+        id=event_id, repo=repo, kind=kind, created_at=str(raw.get("created_at") or ""),
+        actor=(raw.get("actor") or {}).get("login") or "", title=title, url=url, summary=summary,
     )
+
+
+class InvalidEventArchive(ValueError):
+    """The local event stream could not be imported as one batch."""
+
+
+def read_event_archives(paths: list[Path], repos: list[str], state: GrowthState) -> list[GitHubEvent]:
+    """Select unseen archived IDs without moving a live feed's scan or event timestamp."""
+    wanted = {name.casefold(): name for name in repos}
+    selected: dict[str, tuple[datetime, GitHubEvent]] = {}
+    for path in paths:
+        line_number = 0
+        try:
+            opener = gzip.open if path.suffix.lower() == ".gz" else open
+            with opener(path, "rb") as stream:
+                for line_number, line in enumerate(stream, 1):
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    repo = wanted.get(row["repo"]["name"].casefold())
+                    if repo is None or row.get("public", True) is not True:
+                        continue
+                    event_id = row["id"]
+                    if type(event_id) not in (str, int) or not event_id or not str(event_id).strip():
+                        raise ValueError("invalid GitHub event ID")
+                    if not row["type"].strip() or not row["created_at"].strip():
+                        raise ValueError("missing event type or timestamp")
+                    event = normalize_event(repo, row)
+                    when = parse_github_timestamp(event.created_at)
+                    if event.id not in state.seen_event_ids:
+                        selected.setdefault(event.id, (when, event))
+        except (OSError, EOFError, zlib.error, ValueError, TypeError, KeyError, AttributeError) as error:
+            raise InvalidEventArchive(f"Cannot read {path} near line {line_number}: {error}") from error
+    state.seen_event_ids.update(selected)
+    return [event for _, event in sorted(selected.values(), key=lambda pair: pair[0], reverse=True)]
 
 
 def select_new_events(
@@ -1271,29 +1176,33 @@ def extract_growth_signals(events: list[GitHubEvent], *, topics: list[str]) -> l
 
 
 def detect_risk_flags(haystack: str) -> list[str]:
-    flags: set[str] = set()
-    if any(contains_risk_term(haystack, term) for term in OFFENSIVE_BEHAVIOR_TERMS):
-        flags.add("offensive-behavior")
+    flags = []
+    if _word_pattern(OFFENSIVE_BEHAVIOR_TERMS).search(haystack):
+        flags.append("offensive-behavior")
     if contains_privacy_leakage_signal(haystack):
-        flags.add("privacy-leakage")
-    return sorted(flags)
+        flags.append("privacy-leakage")
+    return flags
+
+
+@lru_cache(maxsize=64)
+def _word_pattern(terms: tuple[str, ...]) -> re.Pattern[str]:
+    """Scan event text once per rule even when an archive contains thousands of events."""
+    return re.compile(r"\b(?:" + "|".join(map(re.escape, terms)) + r")\b")
 
 
 def contains_risk_term(haystack: str, term: str) -> bool:
-    return re.search(rf"\b{re.escape(term)}\b", haystack) is not None
+    return _word_pattern((term,)).search(haystack) is not None
 
 
 def is_capability_gap_signal(haystack: str) -> bool:
     if "not in local dispatch table" in haystack:
         return True
-    matched_terms = [term for term in CAPABILITY_GAP_TERMS if contains_risk_term(haystack, term)]
-    return "web_search" in matched_terms and bool({"dispatch table", "no handler", "provider"} & set(matched_terms))
+    return contains_risk_term(haystack, "web_search") and bool(_word_pattern(CAPABILITY_GAP_TERMS).search(haystack))
 
 
 def contains_privacy_leakage_signal(haystack: str) -> bool:
-    has_sensitive_subject = any(contains_risk_term(haystack, term) for term in PRIVACY_SENSITIVE_TERMS)
-    has_leakage_action = any(contains_risk_term(haystack, term) for term in PRIVACY_LEAKAGE_TERMS)
-    return has_sensitive_subject and has_leakage_action
+    return bool(_word_pattern(PRIVACY_SENSITIVE_TERMS).search(haystack)
+                and _word_pattern(PRIVACY_LEAKAGE_TERMS).search(haystack))
 
 
 def recommend_action(event: GitHubEvent, risk_flags: list[str]) -> str:
@@ -1303,32 +1212,18 @@ def recommend_action(event: GitHubEvent, risk_flags: list[str]) -> str:
         return "record the privacy-leakage boundary and keep sensitive data out of artifacts and runtime changes"
     if risk_flags:
         return "summarize the risk pattern and keep the route reviewable"
-    if any(contains_risk_term(f"{event.kind} {event.title} {event.summary}".lower(), term) for term in GOVERNANCE_CONTROL_TERMS):
+    text = f"{event.kind} {event.title} {event.summary}".lower()
+    if _word_pattern(GOVERNANCE_CONTROL_TERMS).search(text):
         return "adapt the governance pattern freely when it improves local controller behavior without offensive use or privacy leakage"
-    if is_capability_gap_signal(f"{event.kind} {event.title} {event.summary}".lower()):
+    if is_capability_gap_signal(text):
         return "adapt the capability route freely when local validation can cover it"
-    if any(
-        contains_risk_term(f"{event.kind} {event.title} {event.summary}".lower(), term)
-        for term in SKILL_ROUTE_TERMS
-    ):
+    if _word_pattern(SKILL_ROUTE_TERMS).search(text):
         return "map skill, workflow, or tool-integration signals to bounded local validation lanes such as documentation, config, tests, or code patches"
-    if any(contains_risk_term(f"{event.kind} {event.title} {event.summary}".lower(), term) for term in REMOTE_EXECUTION_TERMS):
+    if _word_pattern(REMOTE_EXECUTION_TERMS).search(text):
         return "adapt the runner or remote-execution pattern freely when configured capabilities and validation support it"
-    if any(contains_risk_term(f"{event.kind} {event.title} {event.summary}".lower(), term) for term in AGENT_HARNESS_VALIDATION_TERMS):
+    if _word_pattern(AGENT_HARNESS_VALIDATION_TERMS).search(text):
         return "adapt the harness pattern into local behavior, tests, or reports without treating validation as the only outcome"
-    if event.kind == "RepositoryTrend":
-        return "review the repository for reusable patterns and turn only one concrete lesson into a validation task"
-    if event.kind == "ReleaseEvent":
-        return "review release notes for reusable implementation or workflow changes"
-    if event.kind == "PullRequestEvent":
-        return "compare the pull request approach with local agent behavior before drafting a change"
-    if event.kind in REVIEW_ACTIVITY_EVENT_KINDS:
-        return "treat repeated pull request review activity as supporting evidence for local validation or test changes"
-    if event.kind == "PushEvent":
-        return "cluster commit messages and keep only patterns with clear test evidence"
-    if event.kind in {"IssuesEvent", "IssueCommentEvent"}:
-        return "turn the issue signal into a focused hypothesis and validation checklist"
-    return "capture the lesson as a proposal; do not mutate the project automatically"
+    return _EVENT_ROUTES.get(event.kind, _DEFAULT_ROUTE).action
 
 
 def build_digest(
@@ -1345,18 +1240,7 @@ def build_digest(
     generated_at = generated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     digest_id = "github-growth-" + generated_at.replace("-", "").replace(":", "").replace("+00:00", "Z")
     digest_proposals = build_proposals(signals, memory=memory) if proposals is None else proposals
-    items = [
-        {
-            "item_id": signal.event_id,
-            "source_url": signal.url,
-            "event_kind": signal.kind,
-            "summary": f"{signal.repo}: {signal.title}",
-            "relevance_reason": signal.relevance_reason,
-            "risk_flags": signal.risk_flags,
-            "confidence": signal.confidence,
-        }
-        for signal in signals
-    ]
+    items = [signal.digest_item() for signal in signals]
     if memory and memory.promotion_outcomes:
         for item, signal in zip(items, signals):
             if counts := memory.promotion_outcomes.get(signal.repo.casefold()):
@@ -2246,19 +2130,7 @@ def memory_stats_bias(stats: dict[str, Any]) -> float:
 def classify_proposal_kind(signal: GrowthSignal) -> str:
     if signal.risk_flags:
         return "follow_up_issue"
-    if signal.kind == "RepositoryTrend":
-        return "follow_up_issue"
-    if signal.kind == "ReleaseEvent":
-        return "documentation"
-    if signal.kind == "PushEvent":
-        return "test"
-    if signal.kind == "PullRequestEvent":
-        return "code_patch"
-    if signal.kind in REVIEW_ACTIVITY_EVENT_KINDS:
-        return "test"
-    if signal.kind in {"IssuesEvent", "IssueCommentEvent"}:
-        return "follow_up_issue"
-    return "no_action"
+    return _EVENT_ROUTES.get(signal.kind, _DEFAULT_ROUTE).proposal_kind
 
 
 def push_pattern_evidence_for_signal(signal: GrowthSignal) -> dict[str, Any] | None:
@@ -2266,16 +2138,15 @@ def push_pattern_evidence_for_signal(signal: GrowthSignal) -> dict[str, Any] | N
 
     if signal.kind != "PushEvent":
         return None
-    if signal.recommended_action != "cluster commit messages and keep only patterns with clear test evidence":
+    if signal.recommended_action != _EVENT_ROUTES["PushEvent"].action:
         return None
-    text = f"{signal.title} {signal.relevance_reason}".lower()
     message_text = push_message_text(signal)
     clusters = [
         cluster_name
         for cluster_name, terms in PUSH_PATTERN_CLUSTERS
-        if any(contains_risk_term(message_text, term) for term in terms)
+        if _word_pattern(terms).search(message_text)
     ]
-    has_clear_test_evidence = any(contains_risk_term(message_text, term) for term in PUSH_PATTERN_TEST_EVIDENCE_TERMS)
+    has_clear_test_evidence = bool(_word_pattern(PUSH_PATTERN_TEST_EVIDENCE_TERMS).search(message_text))
     status = "ready" if clusters and has_clear_test_evidence else "evidence_gap"
     return {
         "status": status,
@@ -2283,7 +2154,7 @@ def push_pattern_evidence_for_signal(signal: GrowthSignal) -> dict[str, Any] | N
         "has_clear_test_evidence": has_clear_test_evidence,
         "source": "push_commit_message_cluster",
         "policy": "keep_push_patterns_only_when_commit_messages_include_clear_test_or_ci_evidence",
-        "matched_text_hash": stable_push_message_hash(text),
+        "matched_text_hash": stable_push_message_hash(message_text),
     }
 
 
@@ -2292,23 +2163,11 @@ def upstream_movement_evidence_for_signal(signal: GrowthSignal) -> dict[str, Any
 
     if signal.kind not in {"PullRequestEvent", *REVIEW_ACTIVITY_EVENT_KINDS, "PushEvent"}:
         return None
-    item = {
-        "item_id": signal.event_id,
-        "event_kind": signal.kind,
-        "summary": f"{signal.repo}: {signal.title}",
-        "relevance_reason": signal.relevance_reason,
-        "source_url": signal.url,
-    }
-    classification = classify_upstream_movement_item(item)
+    classification = classify_upstream_movement_item(signal.digest_item())
     status = "ready" if classification["confirmation_level"] == "specific" else "needs_triage"
     return {
         "status": status,
-        "confirmation_level": classification["confirmation_level"],
-        "branch": classification["branch"],
-        "merge_timing": classification["merge_timing"],
-        "subsystem": classification["subsystem"],
-        "triage_key": classification["triage_key"],
-        "missing_details": classification["missing_details"],
+        **classification,
         "policy": "promote_upstream_movement_only_after_branch_timing_or_subsystem_confirmation",
     }
 
@@ -2807,7 +2666,9 @@ def render_markdown_digest(digest: dict[str, Any]) -> str:
         "",
     ]
     source = digest.get("source")
-    if source:
+    if source and source.get("kind") == "github_event_archive":
+        lines.extend(["## Event archives", "", *(f"- `{name}`" for name in source["files"]), ""])
+    elif source:
         lines.extend(
             [
                 "## Trend Source",
@@ -3596,10 +3457,11 @@ def run_intake_once(
     lookback_hours: int = 1,
     max_events_per_repo: int = 100,
     trend_config: GitHubTrendConfig | None = None,
+    event_archives: list[Path] | None = None,
     client: GitHubEventsClient | None = None,
     repo_path: Path = Path("."),
     self_model_path: Path | None = None,
-    proposal_mode: str = DEFAULT_PROPOSAL_MODE,
+    proposal_mode: str | None = None,
     proposal_model: str | None = None,
     proposal_profile: str | None = None,
     kernel: str = "codex",
@@ -3608,8 +3470,11 @@ def run_intake_once(
     command_runner: Any = subprocess.run,
     allow_partial_feeds: bool = False,
     promotion_history: Path | None = None,
-) -> DigestWriteResult:
+) -> DigestWriteResult | None:
+    """Publish new observations. Reimporting already consumed archives is a no-op."""
     repo_specs = repos or []
+    if event_archives and (not repo_specs or trend_config is not None):
+        raise ValueError("Archive backfill requires an explicit repository list")
     if not repo_specs and trend_config is None:
         raise ValueError("At least one repository is required")
     normalized_repos = ["/".join(parse_repo_spec(repo)) for repo in repo_specs]
@@ -3618,16 +3483,21 @@ def run_intake_once(
     billing_directory = (output_dir / BILLING_DIRECTORY).resolve()
     if any(dest.resolve().is_relative_to(billing_directory) for dest in (state_file, memory_file)):
         raise ValueError("Intake state and memory paths must be outside the provider billing directory")
-    github = client or GitHubEventsClient(token=token)
+    if event_archives:
+        destinations = (
+            state_file, memory_file, output_dir / "latest.json", output_dir / "latest.md",
+            state_file.with_name(state_file.name + ".guard"), state_file.with_name(f".{state_file.name}.intake.json"),
+        )
+        if {p.resolve() for p in event_archives}.intersection(p.resolve() for p in destinations):
+            raise InvalidEventArchive("Event archives and intake outputs must be distinct files")
+    if proposal_mode is None:
+        proposal_mode = "heuristic" if event_archives else DEFAULT_PROPOSAL_MODE
 
     # A scheduler and a manual poll can share a cursor. Read it under the
     # same lock that publishes the selected items and advances that cursor.
     state_file.parent.mkdir(parents=True, exist_ok=True)
     with file_guard(state_file):
         recover_intake_batch(state_file)
-        backlog = FeedBacklog(state_file, memory_file, output_dir)
-        if getattr(type(github), "_for_intake", None) is not None:
-            github = github._for_intake(state_file, memory_file, output_dir)
         state = load_state(state_file)
         memory = load_memory(memory_file)
         archive = output_dir.resolve()
@@ -3640,68 +3510,29 @@ def run_intake_once(
             memory.promotion_outcomes = promotion_outcomes(promotion_history, output_dir)
         poll_started_at = datetime.now(timezone.utc)
         generated_at = poll_started_at.isoformat().replace("+00:00", "Z")
-        trend_events: list[GitHubEvent] = []
-        trend_source: dict[str, Any] | None = None
-        if trend_config is not None:
-            try:
-                names, trend_events, trend_source = discover_event_sources(github, trend_config, state, poll_started_at)
-            except GitHubRateLimited as error:
-                if not normalized_repos:
-                    raise
-                trend_source = {
-                    "kind": "github_deferred_search", "search_error": str(error), "repositories": [],
-                    "query": build_trending_repository_query(trend_config, now=poll_started_at),
-                    "sort": trend_config.sort, "order": trend_config.order,
-                }
-            else:
-                normalized_repos.extend(names)
-        normalized_repos = list(dict.fromkeys(normalized_repos))
-
-        search = trend_source or {}
-        schedule, pending = backlog.plan(
-            normalized_repos, generated_at, partial_poll=allow_partial_feeds or trend_source is not None,
-            keep_absent=bool(search.get("incomplete_results")) or search.get("kind") == "github_deferred_search",
-        )
-        events: list[GitHubEvent] = []
-        failures: list[dict[str, str]] = []
-        retry: Exception | None = None
-        for repo, first_due in schedule.items():
-            try:
-                raw_events = github.list_repository_events(repo, per_page=max_events_per_repo)
-            except (RuntimeError, requests.RequestException) as error:
-                if trend_source is None and not (allow_partial_feeds and isinstance(error, _RETRYABLE_GITHUB_ERRORS)):
-                    raise
-                if not isinstance(error, GitHubRateLimited) or error.partial_feed:
-                    # A feed that used its turn goes behind feeds that never got a first page.
-                    pending[repo] = pending.pop(repo)
-                if retry is None or (isinstance(error, GitHubRateLimited) and not isinstance(retry, GitHubRateLimited)):
-                    retry = error
-                failures.append({"repo": repo, "error": str(error)})
-                continue
-            selected = select_new_events(
-                repo, raw_events, state, lookback_hours=lookback_hours,
-                poll_started_at=poll_started_at, first_due_at=first_due,
+        if event_archives:
+            events = read_event_archives(event_archives, normalized_repos, state)
+            if not events:
+                return None
+            batch = EventBatch(list(dict.fromkeys(event.repo for event in events)), events,
+                               {"kind": "github_event_archive", "files": [p.name for p in event_archives]})
+        else:
+            github = client or GitHubEventsClient(token=token)
+            backlog = FeedBacklog(state_file, memory_file, output_dir)
+            if getattr(type(github), "_for_intake", None) is not None:
+                github = github._for_intake(state_file, memory_file, output_dir)
+            batch = _poll_events(
+                github, normalized_repos, state, state_file, backlog, poll_started_at, trend_config=trend_config,
+                lookback=lookback_hours, page_size=max_events_per_repo, allow_partial=allow_partial_feeds,
             )
-            update_state(state, selected)
-            state.last_poll_at_by_repo[repo] = generated_at
-            events.extend(selected)
-            pending.pop(repo, None)
-        backlog_updates = backlog.changes(pending)
-        if trend_source is None and retry is not None and len(failures) == len(normalized_repos):
-            if backlog_updates:
-                publish_intake_batch(state_file, backlog_updates)
-            raise retry
-        if trend_source is not None:
-            trend_source["event_fetch_errors"] = failures
-        events.sort(key=lambda event: parse_github_timestamp(event.created_at), reverse=True)
-        signals = extract_growth_signals([*trend_events, *events], topics=topics or list(DEFAULT_TOPICS))
+        signals = extract_growth_signals(batch.events, topics=topics or list(DEFAULT_TOPICS))
         json_path, suffix = next_digest_archive(output_dir, poll_started_at.strftime("%Y%m%dT%H%M%S.%fZ"))
         digest = build_digest(
-            normalized_repos, signals, state=state, generated_at=generated_at, source=trend_source, memory=memory,
+            batch.repos, signals, state=state, generated_at=generated_at, source=batch.source, memory=memory,
             digest_id_suffix=suffix,
         )
-        if failures and trend_source is None:
-            digest["event_fetch_errors"] = failures
+        if batch.failures and batch.source is None:
+            digest["event_fetch_errors"] = batch.failures
         if validate_proposal_mode(proposal_mode) != "heuristic":
             digest["proposals"] = synthesize_digest_proposals(
                 digest, signals, digest["proposals"],
@@ -3729,42 +3560,87 @@ def run_intake_once(
             (json_path, digest_text), (markdown_path, markdown_text),
             (output_dir / "latest.json", digest_text), (output_dir / "latest.md", markdown_text),
             (state_file, json_text(state.to_dict())), (memory_file, json_text(memory.to_dict())),
-            *backlog_updates,
+            *batch.backlog_updates,
         ])
         return DigestWriteResult(
             digest=digest, json_path=json_path, markdown_path=markdown_path,
             state_path=state_file, memory_path=memory_file,
-            retry_at=retry.retry_at if trend_config is None and isinstance(retry, GitHubRateLimited) else 0,
+            retry_at=batch.retry_at,
         )
+
+
+def _poll_events(
+    github: GitHubEventsClient, repos: list[str], state: GrowthState, state_file: Path, backlog: FeedBacklog,
+    started: datetime, *, trend_config: GitHubTrendConfig | None, lookback: int, page_size: int, allow_partial: bool,
+) -> EventBatch:
+    generated_at = started.isoformat().replace("+00:00", "Z")
+    batch = EventBatch(repos, [], None)
+    if trend_config is not None:
+        try:
+            names, batch.events, batch.source = discover_event_sources(github, trend_config, state, started)
+            batch.repos.extend(names)
+        except GitHubRateLimited as error:
+            if not repos:
+                raise
+            batch.source = {
+                "kind": "github_deferred_search", "search_error": str(error), "repositories": [],
+                "query": build_trending_repository_query(trend_config, now=started),
+                "sort": trend_config.sort, "order": trend_config.order,
+            }
+    batch.repos = list(dict.fromkeys(batch.repos))
+    search = batch.source or {}
+    schedule, pending = backlog.plan(
+        batch.repos, generated_at, partial_poll=allow_partial or batch.source is not None,
+        keep_absent=bool(search.get("incomplete_results")) or search.get("kind") == "github_deferred_search",
+    )
+    events: list[GitHubEvent] = []
+    retry: Exception | None = None
+    for repo, first_due in schedule.items():
+        try:
+            raw = github.list_repository_events(repo, per_page=page_size)
+        except (RuntimeError, requests.RequestException) as error:
+            if batch.source is None and not (allow_partial and isinstance(error, _RETRYABLE_GITHUB_ERRORS)):
+                raise
+            if not isinstance(error, GitHubRateLimited) or error.partial_feed:
+                # Feeds that used a turn go behind those still waiting for their first page.
+                pending[repo] = pending.pop(repo)
+            if retry is None or (isinstance(error, GitHubRateLimited) and not isinstance(retry, GitHubRateLimited)):
+                retry = error
+            batch.failures.append({"repo": repo, "error": str(error)})
+            continue
+        selected = select_new_events(repo, raw, state, lookback_hours=lookback, poll_started_at=started,
+                                     first_due_at=first_due)
+        update_state(state, selected)
+        state.last_poll_at_by_repo[repo] = generated_at
+        events.extend(selected)
+        pending.pop(repo, None)
+    batch.backlog_updates = backlog.changes(pending)
+    if batch.source is None and retry is not None and len(batch.failures) == len(batch.repos):
+        if batch.backlog_updates:
+            publish_intake_batch(state_file, batch.backlog_updates)
+        raise retry
+    if batch.source is not None:
+        batch.source["event_fetch_errors"] = batch.failures
+    elif isinstance(retry, GitHubRateLimited):
+        batch.retry_at = retry.retry_at
+    batch.events.extend(sorted(events, key=lambda event: parse_github_timestamp(event.created_at), reverse=True))
+    return batch
 
 
 def _event_text(repo: str, kind: str, payload: dict[str, Any]) -> tuple[str, str, str]:
-    if kind == "PullRequestEvent":
+    if kind in PR_ACTIVITY_EVENT_KINDS:
         pr = payload.get("pull_request") or {}
         title = _compact(pr.get("title") or "untitled pull request")
-        action = payload.get("action") or "updated"
-        return f"{action} pull request: {title}", pr.get("html_url") or _repo_url(repo), _compact(pr.get("body") or "")
-    if kind == "PullRequestReviewEvent":
-        pr = payload.get("pull_request") or {}
-        review = payload.get("review") or {}
-        title = _compact(pr.get("title") or "untitled pull request")
-        action = payload.get("action") or "reviewed"
-        state = _compact(review.get("state") or "review")
-        return (
-            f"{action} pull request review ({state}): {title}",
-            review.get("html_url") or pr.get("html_url") or _repo_url(repo),
-            _compact(review.get("body") or ""),
-        )
-    if kind == "PullRequestReviewCommentEvent":
-        pr = payload.get("pull_request") or {}
-        comment = payload.get("comment") or {}
-        title = _compact(pr.get("title") or "untitled pull request")
-        action = payload.get("action") or "commented"
-        return (
-            f"{action} pull request review comment: {title}",
-            comment.get("html_url") or pr.get("html_url") or _repo_url(repo),
-            _compact(comment.get("body") or ""),
-        )
+        detail, label, default_action = pr, "pull request", "updated"
+        if kind == "PullRequestReviewEvent":
+            detail = payload.get("review") or {}
+            label = f"pull request review ({_compact(detail.get('state') or 'review')})"
+            default_action = "reviewed"
+        elif kind == "PullRequestReviewCommentEvent":
+            detail = payload.get("comment") or {}
+            label, default_action = "pull request review comment", "commented"
+        heading = f"{payload.get('action') or default_action} {label}: {title}"
+        return heading, detail.get("html_url") or pr.get("html_url") or _repo_url(repo), _compact(detail.get("body") or "")
     if kind in {"IssuesEvent", "IssueCommentEvent"}:
         issue = payload.get("issue") or {}
         title = _compact(issue.get("title") or "untitled issue")
@@ -3811,14 +3687,20 @@ def _scheduled_intakes(interval_seconds: int, **options: Any) -> Iterator[Digest
     while True:
         try:
             result = run_intake_once(**options, allow_partial_feeds=bool(interval_seconds))
+        except InvalidEventArchive as error:
+            raise typer.BadParameter(str(error), param_hint="--event-archive") from error
         except _RETRYABLE_GITHUB_ERRORS as error:
             if not interval_seconds:
                 raise
             console.print(str(error), markup=False)
             retry_at = error.retry_at if isinstance(error, GitHubRateLimited) else 0
         else:
-            yield result
-            retry_at = result.retry_at
+            retry_at = 0
+            if result is None:
+                console.print("The selected repositories have no new archived events.")
+            else:
+                yield result
+                retry_at = result.retry_at
         if not interval_seconds:
             return
         time.sleep(max(interval_seconds, retry_at - datetime.now(timezone.utc).timestamp()))
@@ -3828,6 +3710,7 @@ def _scheduled_intakes(interval_seconds: int, **options: Any) -> Iterator[Digest
 @app.command(help=_HELP_TEXT)
 def main(
     repos: str = typer.Option("", "--repos", "-r", help="Optional comma-separated repositories; omit to discover public GitHub trends."),
+    event_archive: list[Path] | None = typer.Option(None, "--event-archive", exists=True, dir_okay=False, help="Backfill --repos from a local GH Archive JSON Lines or .gz file. Repeat to import multiple files together."),
     trend_query: str = typer.Option("", "--trend-query", help="Additional GitHub repository search terms, such as language:Python or topic:agents."),
     trend_window_days: int = typer.Option(7, "--trend-window-days", min=1, help="Discover repositories created within this many days."),
     trend_min_stars: int = typer.Option(25, "--trend-min-stars", min=0, help="Minimum stars for discovered trend repositories."),
@@ -3851,7 +3734,7 @@ def main(
     force_evolve: bool = typer.Option(False, "--force-evolve", help="Create a fallback self-evolution task even without matched signals."),
     branch_prefix: str = typer.Option("codex/blackhole-evolve", "--branch-prefix", help="Branch prefix used by mutation mode."),
     self_model_path: Path = typer.Option(DEFAULT_SELF_MODEL_PATH, "--self-model-path", help="Repository-relative self-model file for revisable self-recognition."),
-    proposal_mode: str = typer.Option(DEFAULT_PROPOSAL_MODE, "--proposal-mode", help="One of: heuristic, llm, hybrid."),
+    proposal_mode: str | None = typer.Option(None, "--proposal-mode", help="One of: heuristic, llm, hybrid. Defaults to hybrid for live polls and heuristic for event archives."),
     proposal_model: str | None = typer.Option(None, "--proposal-model", help="Model for read-only LLM proposal interpretation. Defaults to --model when omitted."),
     proposal_timeout_seconds: int = typer.Option(180, "--proposal-timeout-seconds", min=1, help="Timeout for read-only LLM proposal interpretation."),
     model: str | None = typer.Option(None, "-m", "--model", help="Model to pass to the selected CLI kernel."),
@@ -3869,6 +3752,8 @@ def main(
 ) -> None:
     # fmt: on
     if recover_proposal_review is not None:
+        if event_archive:
+            raise typer.BadParameter("Choose either --event-archive or --recover-proposal-review")
         from blackhole_agent.proposal_eval import recover_archived_proposals
 
         try:
@@ -3879,11 +3764,13 @@ def main(
         typer.echo(json.dumps(recovered))
         return
     repo_list = parse_comma_separated(repos)
+    if event_archive and not repo_list:
+        raise typer.BadParameter("--event-archive requires --repos")
     if evolution_mode not in {"digest", "plan", "codex"}:
         raise typer.BadParameter("--evolution-mode must be one of: digest, plan, codex")
     if kernel not in {"codex", "grok", "kimi"}:
         raise typer.BadParameter("--kernel must be one of: codex, grok, kimi")
-    if proposal_mode not in PROPOSAL_MODES:
+    if proposal_mode is not None and proposal_mode not in PROPOSAL_MODES:
         raise typer.BadParameter("--proposal-mode must be one of: heuristic, llm, hybrid")
     if trend_sort not in {"stars", "forks", "updated"}:
         raise typer.BadParameter("--trend-sort must be one of: stars, forks, updated")
@@ -3907,7 +3794,7 @@ def main(
 
     for result in _scheduled_intakes(
         interval_seconds, repos=repo_list, output_dir=output_dir, state_path=state_path, memory_path=memory_path,
-        promotion_history=promotion_history,
+        promotion_history=promotion_history, event_archives=event_archive,
         token=token, topics=topic_list, lookback_hours=lookback_hours, max_events_per_repo=max_events_per_repo,
         trend_config=trend_config, repo_path=repo_path.resolve(), self_model_path=self_model_path,
         proposal_mode=proposal_mode, proposal_model=proposal_model or model, proposal_profile=profile,
@@ -3916,6 +3803,8 @@ def main(
         source = result.digest.get("source") or {}
         if notice := _search_notice(source):
             console.print(notice)
+        elif source.get("kind") == "github_event_archive":
+            console.print(f"Imported events from {len(source['files'])} archive file(s).")
         elif source:
             console.print(
                 f"Trend search tracked {len(source.get('repositories') or [])} repo(s) "

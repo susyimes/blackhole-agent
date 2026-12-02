@@ -14,31 +14,13 @@
           "error": { "type": "string" }
         }
       }
-    }
-  },
-  "additionalProperties": false,
-  "required": ["digest_id", "generated_at", "repositories", "items", "proposals"],
-  "properties": {
-    "digest_id": { "type": "string" },
-    "generated_at": { "type": "string", "format": "date-time" },
-    "repositories": {
-      "type": "array",
-      "items": { "type": "string" }
     },
-    "cursor": {
-      "type": "object",
-      "additionalProperties": { "type": "string" }
-    },
-    "event_fetch_errors": { "$ref": "#/$defs/eventFetchErrors" },
-    "source": {
+    "repositorySearchSource": {
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "query", "sort", "order", "repositories"],
       "properties": {
-        "kind": {
-          "type": "string",
-          "enum": ["github_trending_repositories", "github_cached_watchlist", "github_deferred_search"]
-        },
+        "kind": { "enum": ["github_trending_repositories", "github_cached_watchlist", "github_deferred_search"] },
         "discovered_at": { "type": "string", "format": "date-time" },
         "search_error": { "type": "string" },
         "query": { "type": "string" },
@@ -93,6 +75,49 @@
           }
         }
       }
+    }
+  },
+  "additionalProperties": false,
+  "required": ["digest_id", "generated_at", "repositories", "items", "proposals"],
+  "properties": {
+    "digest_id": { "type": "string" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "repositories": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "cursor": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "event_fetch_errors": { "$ref": "#/$defs/eventFetchErrors" },
+    "upstream_movement_triage": { "type": "object" },
+    "upstream_evidence_capability_step": { "type": "object" },
+    "capability_theme_window": { "type": "object" },
+    "evolution_route": { "type": "object" },
+    "evolution_surface": { "type": "string" },
+    "supervisor_next_action": { "type": "string" },
+    "experience_fuel": {
+      "type": "object",
+      "required": ["candidates", "forced"],
+      "properties": {
+        "candidates": { "type": "array", "items": { "type": "object" } },
+        "forced": { "type": ["object", "null"] }
+      }
+    },
+    "source": {
+      "oneOf": [
+        { "$ref": "#/$defs/repositorySearchSource" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "files"],
+          "properties": {
+            "kind": { "const": "github_event_archive" },
+            "files": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          }
+        }
+      ]
     },
     "items": {
       "type": "array",
@@ -133,16 +158,29 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["proposal_id", "kind", "summary", "requires_approval"],
+        "if": {
+          "required": ["proposal_source"],
+          "properties": { "proposal_source": { "const": "experience" } }
+        },
+        "then": {
+          "required": ["experience_class_id", "experience_forced"],
+          "properties": { "kind": { "enum": ["repair", "test"] } }
+        },
+        "else": {
+          "properties": {
+            "kind": { "enum": ["documentation", "test", "code_patch", "config", "follow_up_issue", "no_action"] },
+            "implementation_scope": { "enum": ["local_validation_candidate", "risk_review_before_local_change", "reviewable_proposal_only"] },
+            "experience_class_id": false,
+            "experience_forced": false
+          }
+        },
         "properties": {
           "proposal_id": { "type": "string" },
           "proposal_source": {
             "type": "string",
-            "enum": ["heuristic", "llm_interpretation"]
+            "enum": ["heuristic", "llm_interpretation", "experience"]
           },
-          "kind": {
-            "type": "string",
-            "enum": ["documentation", "test", "code_patch", "config", "follow_up_issue", "no_action"]
-          },
+          "kind": { "type": "string" },
           "summary": { "type": "string" },
           "evidence_urls": {
             "type": "array",
@@ -156,10 +194,11 @@
             "type": "array",
             "items": { "type": "string" }
           },
-          "implementation_scope": {
-            "type": "string",
-            "enum": ["local_validation_candidate", "risk_review_before_local_change", "reviewable_proposal_only"]
-          },
+          "implementation_scope": { "type": "string" },
+          "experience_class_id": { "type": "string" },
+          "experience_forced": { "type": "boolean" },
+          "push_pattern_evidence": { "type": "object" },
+          "upstream_movement_evidence": { "type": "object" },
           "validation_gate": { "type": "string" },
           "validation_task": { "type": "string" },
           "rationale": { "type": "string" },

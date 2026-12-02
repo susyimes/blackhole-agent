@@ -120,6 +120,15 @@ uv run blackhole \
   --output-dir .blackhole-agent/github-growth
 ```
 
+To recover missed public events, pass a local hourly file and the same output directory used for live polling. If live polling uses custom `--state` or `--memory` paths, pass those too. Hourly files are available from [GH Archive](https://www.gharchive.org/).
+
+```bash
+uv run blackhole --repos vpg/titon.cache --event-archive 2015-01-01-15.json.gz \
+  --output-dir .blackhole-agent/github-growth
+```
+
+Repeat `--event-archive` to read several plain or gzipped JSON Lines files in one batch. The default import runs offline. It adds unseen events that match the live digest rules and preserves the checkpoint for the next live poll.
+
 Create an autonomous self-evolution plan without running Codex:
 
 ```bash
