@@ -68,9 +68,10 @@ Webhook senders can recover a lost acknowledgment by resending the same signed
 bytes to the same hook. While the delivery is retained, HTTP 409 includes the
 original `run_id`. Poll `GET /hooks/{run_id}` through any server sharing the
 root. If a worker exits before dispatch, a replica with the same hook binding
-can start the accepted job. An `interrupted` run may already have produced
-effects and requires reconciliation. Drain older webhook servers before
-upgrading a shared root.
+can start the accepted job. If the worker exited during execution, inspect
+the tool's effects. An operator can send `{"output": {...}}` or
+`{"error": "..."}` to `POST /hooks/{run_id}/reconcile` to record the observed
+outcome on that delivery. Drain older webhook servers before upgrading a shared root.
 
 [Interval schedules](docs/invocation-schedules.md) share one execution owner
 per service root. Other service processes remain available as standbys and

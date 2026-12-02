@@ -205,6 +205,7 @@ def public_run_record(record: Mapping[str, Any]) -> dict[str, Any]:
         "output": record.get("output"),
         "run_id": record.get("run_id"),
         "status": record.get("status"),
+        **({"reconciled": True} if record.get("reconciled") else {}),
     }
 
 
@@ -273,6 +274,38 @@ class WebhookPlane:
             and record.get("status") in ACTIVE_STATUSES
             and "pending_input" not in record
         )
+
+    def reconcile_run(self, run_id: str, decision: dict[str, Any]) -> dict[str, Any]:
+        """Record an operator-observed outcome on the original interrupted run."""
+        current = self.get_run(run_id)
+        if current["status"] != "interrupted" and not current.get("reconciled"):
+            raise WebhookError(409, "webhook_run_not_interrupted")
+        output, error = decision.get("output"), decision.get("error")
+        if set(decision) == {"output"} and isinstance(output, dict):
+            status = "completed"
+        elif set(decision) == {"error"} and isinstance(error, str) and error.strip() and len(error) <= 400:
+            status = "failed"
+        else:
+            raise WebhookError(422, "supply an output object or an error message of 1-400 characters")
+        try:
+            serialized = json.dumps(decision, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise WebhookError(422, "invalid_webhook_resolution") from exc
+        path = self._runs / f"{run_id}.json"
+        try:
+            # Once interrupted, a run can only be settled. A competing operator holds this lock briefly.
+            with file_guard(path):
+                record = self._read_run(path)
+                if record.get("status") == "interrupted":
+                    record.update(status=status, output=output, error=error, reconciled=True)
+                    atomic_write_json(path, record, ensure_ascii=True)
+                else:
+                    saved = {key: record.get(key) for key in decision}
+                    if not record.get("reconciled") or json.dumps(saved, sort_keys=True) != serialized:
+                        raise WebhookError(409, "webhook_resolution_conflict")
+        except OSError as exc:
+            raise WebhookError(500, "webhook_run_unavailable") from exc
+        return public_run_record(record)
 
     def accept_post(self, name: str, raw_body: bytes, signature_header: str | None) -> dict[str, Any]:
         if not self.enabled:

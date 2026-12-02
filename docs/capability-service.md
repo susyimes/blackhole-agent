@@ -312,6 +312,16 @@
   A retained duplicate returns HTTP 409 with the original run ID when the hook
   and tool match the reservation. If intake stopped after saving the reservation
   but before saving the job, that signed retry also queues the job under the same ID.
+  If the run is `interrupted`, inspect the tool's effects. On a replica with
+  webhooks and `--token` configured, send the operator bearer to
+  `POST /hooks/{run_id}/reconcile` with `{"output": {"receipt": "R-42"}}`
+  for an observed success or `{"error": "Receipt was voided"}` for an observed
+  failure. The error message accepts 1–400 characters. HTTP 200 returns the
+  original run with `reconciled: true` and status `completed` or `failed`.
+  Anyone with the run ID can read that outcome through the existing GET endpoint.
+  This records the operator's finding without invoking the tool. Repeating the
+  same decision returns the saved run. A different decision, a live job, or
+  a result already recorded by the worker returns HTTP 409.
 - Interval schedules are opt-in. `--schedule` (or `BLACKHOLE_SCHEDULE`)
   enables `POST /schedules`: the body names one invocable tool, its
   `input`, and `every_seconds`. The plane persists the cadence in

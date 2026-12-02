@@ -185,12 +185,48 @@ def test_capacity_error_from_dispatched_tool_is_terminal(tmp_path):
     try:
         run = _post(plane, "attempted")
         assert _wait_completed(plane, run["run_id"])["status"] == "failed"
+        with pytest.raises(WebhookError, match="webhook_run_not_interrupted"):
+            plane.reconcile_run(run["run_id"], {"output": {}})
         with pytest.raises(WebhookError) as duplicate:
             _post(plane, "attempted")
         assert duplicate.value.status == 409 and duplicate.value.extra == {"run_id": run["run_id"]}
         assert effects == [{"text": "attempted"}]
     finally:
         plane.stop()
+
+
+def test_settle_legacy_interruption_after_write_failure(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from unittest.mock import patch
+
+    plane = WebhookPlane(tmp_path, _config())
+    path = tmp_path / RUNS_RELATIVE / "legacy.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"schema_version": 2, "run_id": "legacy", "status": "interrupted"}), encoding="utf-8")
+    decision = {"error": "Issuer confirmed the receipt was voided"}
+    for invalid in ({"retry": True}, {"output": None}, {**decision, "output": {}}, {"error": " "}):
+        with pytest.raises(WebhookError) as refused:
+            plane.reconcile_run("legacy", invalid)
+        assert refused.value.status == 422
+    with patch("blackhole_agent.invocation_webhooks.atomic_write_json", side_effect=OSError("disk full")):
+        with pytest.raises(WebhookError, match="webhook_run_unavailable"):
+            plane.reconcile_run("legacy", decision)
+    assert plane.get_run("legacy")["status"] == "interrupted"
+    barrier = Barrier(2)
+
+    def settle(reason):
+        barrier.wait(timeout=5)
+        return plane.reconcile_run("legacy", {"error": reason})
+
+    reasons = [decision["error"], "Issuer reported a duplicate"]
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        writes = [clients.submit(settle, reason) for reason in reasons]
+    saved, = [w.result() for w in writes if w.exception() is None]
+    conflict, = [w.exception() for w in writes if w.exception() is not None]
+    assert isinstance(conflict, WebhookError) and conflict.status == 409
+    assert saved["status"] == "failed" and saved["error"] in reasons and saved["reconciled"]
+    assert plane.reconcile_run("legacy", {"error": saved["error"]}) == plane.get_run("legacy") == saved
 
 
 @pytest.mark.parametrize("hook, clause", [

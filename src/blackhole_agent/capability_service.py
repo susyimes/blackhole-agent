@@ -2317,12 +2317,6 @@ def build_server(
             _json_response(self, 403, {"ok": False, "error": ADMIN_REQUIRED})
             return False
 
-        def _webhook_plane(self) -> WebhookPlane:
-            plane = getattr(self.server, "webhook_plane", None)
-            if isinstance(plane, WebhookPlane):
-                return plane
-            return WebhookPlane(service_root, DISABLED_WEBHOOKS)
-
         def _handle_schedule_get(self, path: str) -> bool:
             name = parse_schedules_path(path)
             if name is None:
@@ -2461,36 +2455,41 @@ def build_server(
             _json_response(self, 200, payload)
             return True
 
-        def _handle_webhook_get(self, path: str) -> bool:
+        def _handle_webhook(self, path: str) -> bool:
             name = parse_hooks_path(path)
+            reconcile = self.command == "POST" and name is None and path.endswith("/reconcile")
+            if reconcile:
+                name = parse_hooks_path(path.removesuffix("/reconcile")) or None
             if name is None:
                 return False
+            plane = getattr(self.server, "webhook_plane", None)
+            if not isinstance(plane, WebhookPlane):
+                plane = WebhookPlane(service_root, DISABLED_WEBHOOKS)
             try:
-                result = lookup_webhook_run(self._webhook_plane(), name)
-            except WebhookError as exc:
-                _json_response(self, exc.status, exc.payload)
-                return True
-            _json_response(self, 200, result)
-            return True
-
-        def _handle_webhook_post(self, path: str) -> bool:
-            name = parse_hooks_path(path)
-            if name is None:
-                return False
-            raw = self._read_post_body(allow_empty=True)
-            if raw is None:
-                return True
-            try:
-                result = accept_webhook_post(
-                    self._webhook_plane(),
-                    name,
-                    raw,
-                    self.headers.get(WEBHOOK_SIGNATURE_HEADER),
-                )
+                if self.command == "GET":
+                    result = lookup_webhook_run(plane, name)
+                elif reconcile:
+                    if not plane.enabled:
+                        _drain_request_body(self)
+                        raise WebhookError(404, "webhook_disabled")
+                    if not invocation_token:
+                        _drain_request_body(self)
+                        raise WebhookError(403, "operator_token_required")
+                    if not self._authorize() or not self._require_operator():
+                        return True
+                    decision = self._read_json_object()
+                    if decision is None:
+                        return True
+                    result = plane.reconcile_run(name, decision)
+                else:
+                    raw = self._read_post_body(allow_empty=True)
+                    if raw is None:
+                        return True
+                    result = accept_webhook_post(plane, name, raw, self.headers.get(WEBHOOK_SIGNATURE_HEADER))
             except WebhookError as exc:
                 _json_response(self, exc.status, exc.payload, headers=_admission_retry_headers(exc.status, exc.payload))
                 return True
-            _json_response(self, 202, result)
+            _json_response(self, 202 if self.command == "POST" and not reconcile else 200, result)
             return True
 
         def _handle_oauth_get(self, path: str) -> bool:
@@ -2604,7 +2603,7 @@ def build_server(
                 return
             if self._handle_oauth_get(path):
                 return
-            if self._handle_webhook_get(path):
+            if self._handle_webhook(path):
                 return
             if not self._authorize():
                 return
@@ -2793,7 +2792,7 @@ def build_server(
                 _json_response(self, 417, {"ok": False, "error": "unsupported expectation"})
                 return
             path = self.path.split("?", 1)[0]
-            if self._handle_webhook_post(path):
+            if self._handle_webhook(path):
                 return
             if self._handle_oauth_post(path):
                 return
