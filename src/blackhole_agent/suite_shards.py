@@ -451,6 +451,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                              help="find the file changes sufficient to reproduce an archived pytest failure")
     replay_mode.add_argument("--verify-pytest-repair", metavar="COMMIT", default="",
                              help="verify that a commit repairs the reported failure in a rejected pytest shard")
+    replay_mode.add_argument("--verify-behavior-repair", metavar="COMMIT", default="",
+                             help="verify a repair commit with the acceptance probe from a rejected turn")
     parser.add_argument("--shards", type=int, default=DEFAULT_SHARD_COUNT, help="number of shards")
     parser.add_argument("--shard-timeout", type=int, default=DEFAULT_SHARD_TIMEOUT, help="per-shard timeout in seconds")
     parser.add_argument("--case-timeout", type=float, default=os.environ.get("BLACKHOLE_PYTEST_CASE_TIMEOUT"),
@@ -465,11 +467,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = replay_promotion(Path(args.repo), args.replay_promotion, timeout=args.shard_timeout,
                                   isolate_node=args.isolate_pytest_modules, repair_commit=args.verify_pytest_repair,
                                   order_node=args.isolate_pytest_order, run_deferred=args.run_deferred,
-                                  change_node=args.isolate_changes)
+                                  change_node=args.isolate_changes, behavior_repair=args.verify_behavior_repair)
         print(json.dumps(report, sort_keys=True))
         return 0 if report["ok"] else 1
     if any((args.isolate_pytest_modules, args.isolate_pytest_order, args.verify_pytest_repair,
-            args.run_deferred, args.isolate_changes)):
+            args.run_deferred, args.isolate_changes, args.verify_behavior_repair)):
         parser.error("replay modes require --replay-promotion")
     if args.case_timeout is not None and (not math.isfinite(args.case_timeout) or args.case_timeout <= 0):
         parser.error("--case-timeout must be positive and finite")

@@ -816,6 +816,20 @@ files, a reproduced failure at the rejected candidate, and a passing shard at th
 The report shows the rejected and proposed observations. A skipped case or a failure that no
 longer reproduces leaves the repair unverified and exits nonzero.
 
+To verify a repair after the acceptance probe itself failed, run
+
+```bash
+uv run --extra dev python -m blackhole_agent.suite_shards --replay-promotion path/to/turn.json --verify-behavior-repair FULL_COMMIT_ID
+```
+
+The command reruns the original probe on the baseline, the rejected tree and the proposed commit.
+It exits zero when the baseline is unmet, the rejected tree repeats its recorded observation or
+crash, and the repair meets the contract. A crash must match the original exit code and final
+diagnostic line. The repair uses the rejected tree's declared test helpers and fixtures.
+New receipts pin the exact probe bytes in Git alongside the two snapshots, including probes that
+were ignored by Git. For older receipts with snapshot IDs and input lists, verification can recover
+the probe from the rejected tree if its bytes match the recorded SHA-256.
+
 For a failed `ruff check .` or `uv run ruff check .`, replay runs Ruff with each
 revision's lint configuration. `lint.findings` reports new diagnostics as `introduced`, a
 matching diagnostic on an unchanged source span as `inherited` even if line numbers shifted,

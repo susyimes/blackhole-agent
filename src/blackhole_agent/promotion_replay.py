@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -114,23 +115,39 @@ def _error_detail(exc: BaseException) -> str:
     return str(exc)
 
 
-def retain_rejected_snapshot(repo: Path, acceptance: dict, replays: list[dict]) -> None:
-    """Keep both recorded snapshots reachable without moving the mission branch."""
+def retain_rejected_snapshot(
+    repo: Path, acceptance: dict, replays: list[dict], *, probe_source: bytes | None = None,
+) -> None:
+    """Pin the snapshots and, for a rejected behavior check, the exact bytes that ran."""
     baseline, tree = (acceptance.get(key, "") for key in ("baseline_commit", "candidate_tree"))
     has_snapshots = all(isinstance(oid, str) and _OBJECT_ID.fullmatch(oid) for oid in (baseline, tree))
-    if not has_snapshots or not any(_failed_pytest_selection(row) or _deferred_selection(row) for row in replays):
+    if not has_snapshots:
+        return
+    if probe_source is None and "probe_blob" not in acceptance and not any(
+        _failed_pytest_selection(row) or _deferred_selection(row) for row in replays
+    ):
         return
     namespace = "refs/blackhole-agent/rejected"
     refs = {f"{namespace}/baselines/{baseline}": baseline, f"{namespace}/trees/{tree}": tree}
-    updates = "".join(f"update {ref} {oid}\n" for ref, oid in refs.items())
     try:
+        if probe_source is not None:
+            blob = subprocess.check_output(["git", "hash-object", "-w", "--stdin", "--no-filters"], cwd=repo,
+                                           input=probe_source, stderr=subprocess.PIPE, timeout=30).decode("ascii").strip()
+            acceptance["probe_blob"] = blob
+        if blob := acceptance.get("probe_blob"):
+            if not isinstance(blob, str) or not _OBJECT_ID.fullmatch(blob):
+                raise ValueError("invalid archived acceptance probe blob")
+            refs[f"{namespace}/probes/{blob}"] = blob
+        updates = "".join(f"update {ref} {oid}\n" for ref, oid in refs.items())
         result = run_captured_process(["git", "update-ref", "--no-deref", "--stdin"], cwd=repo,
                                       input=updates.encode("ascii"), timeout=30)
         result.check_returncode()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         acceptance["retention_error"] = _error_detail(error)
     else:
         acceptance["retained_refs"] = refs
+        if "probe_blob" in acceptance:
+            acceptance.pop("retention_error", None)
 
 
 retain_rejected_pytest_snapshot = retain_rejected_snapshot
@@ -401,7 +418,7 @@ def _pytest_selection(command: str) -> _CheckSelection | None:
     return selection if selection and selection.tool == "pytest" else None
 
 
-def _unbound_snapshot(record: dict) -> tuple[str, str, list[dict]]:
+def _unbound_snapshot(record: dict) -> tuple[dict, list[dict]]:
     gate = record.get("milestone_gate")
     if not isinstance(gate, dict) or gate.get("accepted") is not False or not gate.get("requested"):
         raise ValueError("expected a rejected Unbound milestone receipt")
@@ -410,7 +427,65 @@ def _unbound_snapshot(record: dict) -> tuple[str, str, list[dict]]:
     revision, tree = (snapshot.get(key) for key in ("baseline_commit", "candidate_tree"))
     if not all(isinstance(oid, str) and _OBJECT_ID.fullmatch(oid) for oid in (revision, tree)):
         raise ValueError("receipt has no recorded baseline commit and candidate tree")
-    return revision, tree, replays
+    return snapshot, replays
+
+
+def _rejection_signature(run: dict) -> tuple | None:
+    """Match the observed result, or the exit and final diagnostic of a crash."""
+    code, outcome = run.get("exit_code"), run.get("outcome") or {}
+    if type(code) is int and code == 0 and outcome.get("passed") is False and outcome.get("observed"):
+        return "unmet", json.dumps(outcome["observed"], sort_keys=True)
+    if type(code) is int and code != 0:
+        return "crashed", code, run.get("stderr_tail", "").rstrip().rpartition("\n")[2]
+    return None
+
+
+def _verify_behavior_repair(repo: Path, snapshot: dict, repair: str, timeout: float) -> dict:
+    from blackhole_agent.behavior_acceptance import _input_paths, _relative_input, historical_snapshot, observe_revisions
+
+    baseline, rejected = snapshot["baseline_commit"], snapshot["candidate_tree"]
+    original = _rejection_signature(snapshot.get("candidate", {}))
+    before = _rejection_signature(snapshot.get("baseline", {}))
+    if snapshot.get("ok") is not False or not before or before[0] != "unmet" or not original:
+        raise ValueError("verification requires an unmet baseline and an unmet or crashed candidate in the receipt")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, stderr=subprocess.PIPE, timeout=30)
+
+    for oid, kind in ((baseline, "commit"), (rejected, "tree"), (repair, "commit")):
+        if not _OBJECT_ID.fullmatch(oid) or git("cat-file", "-t", oid).strip() != kind.encode():
+            raise ValueError(f"expected a full Git {kind} ID: {oid}")
+    if "probe_blob" in snapshot:
+        blob = snapshot["probe_blob"]
+        if not _OBJECT_ID.fullmatch(blob) or git("cat-file", "-t", blob).strip() != b"blob":
+            raise ValueError("invalid archived acceptance probe blob")
+        source = git("cat-file", "blob", blob)
+    else:
+        # Earlier controllers recorded a digest. Recover the probe only if its checked-out bytes agree.
+        name = _relative_input(snapshot["probe"].replace("\\", "/"))
+        if not name.startswith("tests/acceptance/") or not name.endswith(".py"):
+            raise ValueError("invalid archived acceptance probe path")
+        with tempfile.TemporaryDirectory(prefix="blackhole-archived-probe-") as directory:
+            tree = Path(directory).resolve() / "checkout"
+            historical_snapshot(repo, rejected, [name], tree)
+            source = (tree / name).read_bytes()
+    if hashlib.sha256(source).hexdigest() != snapshot.get("probe_sha256"):
+        raise ValueError("archived acceptance probe does not match the recorded SHA-256")
+    required, shared = _input_paths(source), snapshot["shared_inputs"]
+    if required != snapshot.get("required_inputs"):
+        raise ValueError("recorded replay inputs disagree with the archived acceptance probe")
+    if not isinstance(shared, list) or not all(isinstance(name, str) for name in shared):
+        raise ValueError("invalid shared replay inputs in receipt")
+    revisions = {"baseline": baseline, "rejected": rejected, "repair": repair}
+    rows = observe_revisions(repo, revisions, source, required, shared, timeout, test_revisions={"repair": rejected})
+    report = {"revisions": revisions, "probe_sha256": snapshot["probe_sha256"], **rows}
+    if rows["baseline"]["status"] != "unmet":
+        return {**report, "ok": False, "error": "baseline no longer reports an unmet outcome"}
+    if _rejection_signature(rows["rejected"]) != original:
+        return {**report, "ok": False, "error": "archived candidate failure did not reproduce"}
+    if rows["repair"]["status"] != "met":
+        return {**report, "ok": False, "error": "repair did not meet the archived acceptance probe"}
+    return {**report, "ok": True}
 
 
 def _deferred_selection(row: dict) -> _CheckSelection | None:
@@ -644,19 +719,22 @@ def _isolate_context(node: str, selection: _CheckSelection, rows: list[tuple[str
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "",
                      repair_commit: str = "", order_node: str = "", run_deferred: bool = False,
-                     change_node: str = "") -> dict[str, Any]:
+                     change_node: str = "", behavior_repair: str = "") -> dict[str, Any]:
     """Recover recorded checks in private checkouts of their historical snapshots."""
     repo = repo.resolve()
     verify = bool(repair_commit)
     try:
         if verify and (not _OBJECT_ID.fullmatch(repair_commit) or isolate_node or order_node):
             raise ValueError("repair verification requires a full Git commit ID and the original test selection")
-        if sum(map(bool, (order_node, isolate_node, repair_commit, run_deferred, change_node))) > 1:
+        if sum(map(bool, (order_node, isolate_node, repair_commit, behavior_repair, run_deferred, change_node))) > 1:
             raise ValueError("select one replay mode")
         record = json.loads(receipt.read_text(encoding="utf-8-sig"))
         context = candidate_tree = None
-        if run_deferred or "milestone_gate" in record:
-            target_id, candidate_tree, replays = _unbound_snapshot(record)
+        if run_deferred or behavior_repair or "milestone_gate" in record:
+            snapshot, replays = _unbound_snapshot(record)
+            if behavior_repair:
+                return _verify_behavior_repair(repo, snapshot, behavior_repair, timeout)
+            target_id, candidate_tree = snapshot["baseline_commit"], snapshot["candidate_tree"]
             if run_deferred:
                 return _run_deferred_checks(repo, target_id, candidate_tree, replays, timeout)
             context, checks = _unbound_context(replays, change_node)

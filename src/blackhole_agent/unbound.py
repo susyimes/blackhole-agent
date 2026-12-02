@@ -1643,6 +1643,7 @@ def evaluate_milestone(
         elif workspace is not None and not reasons:
             acceptance = replay_behavior_acceptance(
                 workspace, baseline_ref, decision.acceptance_probe, candidate_tree=candidate_tree,
+                retain_failure=turn_dir is not None,
             )
             validation_replays.append({"command": BEHAVIOR_ACCEPTANCE_COMMAND, **acceptance})
             if not acceptance["ok"]:
@@ -1651,8 +1652,7 @@ def evaluate_milestone(
             reasons.append("autonomous acceptance requires an actual workspace and baseline commit")
     if workspace is not None and successful_validation(decision.validation) and not waive:
         command_replays = reproduce_validation(
-            workspace,
-            decision.validation,
+            workspace, decision.validation,
             timeout=replay_timeout if replay_timeout is not None else VALIDATION_REPLAY_TIMEOUT_SECONDS,
             command_runner=command_runner or subprocess.run,
             turn_dir=turn_dir,

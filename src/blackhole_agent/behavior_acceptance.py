@@ -179,6 +179,38 @@ def read_probe(root: Path, probe_path: str | Path) -> tuple[bytes, list[str], li
     return source, _input_paths(source), _shared_inputs(directory)
 
 
+def observe_revisions(
+    root: Path, revisions: dict[str, str], source: bytes, required: list[str], shared: list[str],
+    timeout: float, *, test_revisions: dict[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Run identical probe bytes with each revision's declared inputs and private durable state."""
+    paths = list(dict.fromkeys([*required, *(_relative_input(name) for name in shared)]))
+    test_paths = {path for path in paths if path.partition("/")[0].casefold() == "tests"}
+    with tempfile.TemporaryDirectory(prefix="blackhole-acceptance-") as directory:
+        scratch = Path(directory).resolve()
+        for label, tree in revisions.items():
+            destination = scratch / label
+            if test_paths and test_revisions and label in test_revisions:
+                # A proposed repair must still satisfy the rejected revision's test helpers and fixtures.
+                historical_snapshot(root, tree, [path for path in paths if path not in test_paths], destination)
+                historical_snapshot(root, test_revisions[label], sorted(test_paths), destination)
+            else:
+                historical_snapshot(root, tree, paths, destination)
+            if missing := next((path for path in required if not (destination / path).exists()), None):
+                raise ValueError(f"{label} missing replay input: {missing}")
+        observations = {}
+        for label in revisions:
+            run_dir = scratch / f"run-{label}"
+            run_dir.mkdir()
+            script = run_dir / "outcome_probe.py"
+            script.write_bytes(source)
+            observations[label] = observe_outcome_probe(
+                scratch / label / "src", script, timeout=timeout,
+                env={**os.environ, "BLACKHOLE_DURABLE_ROOT": str(run_dir / "durable")},
+            )
+    return observations
+
+
 def replay_behavior_acceptance(
     workspace: Path,
     baseline_ref: str,
@@ -186,6 +218,7 @@ def replay_behavior_acceptance(
     *,
     timeout: int = 120,
     candidate_tree: str | None = None,
+    retain_failure: bool = False,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"ok": False, "baseline_ref": baseline_ref, "probe": probe_path}
     try:
@@ -199,29 +232,18 @@ def replay_behavior_acceptance(
             cwd=root, stderr=subprocess.PIPE, timeout=30,
         ).decode("ascii").strip()
         candidate_tree = candidate_tree or preview_milestone_tree(root, subprocess.run)[1]
-        paths = list(dict.fromkeys([*required, *shared]))
         result.update(baseline_commit=revision, candidate_tree=candidate_tree, required_inputs=required, shared_inputs=shared)
-        with tempfile.TemporaryDirectory(prefix="blackhole-acceptance-") as directory:
-            scratch = Path(directory).resolve()
-            trees = {"baseline": revision, "candidate": candidate_tree}
-            for label, tree in trees.items():
-                destination = scratch / label
-                historical_snapshot(root, tree, paths, destination)
-                if missing := next((path for path in required if not (destination / path).exists()), None):
-                    raise ValueError(f"{label} missing replay input: {missing}")
-            for label in trees:
-                run_dir = scratch / f"run-{label}"
-                run_dir.mkdir()
-                script = run_dir / "outcome_probe.py"
-                script.write_bytes(source)
-                result[label] = observe_outcome_probe(
-                    scratch / label / "src", script, timeout=timeout,
-                    env={**os.environ, "BLACKHOLE_DURABLE_ROOT": str(run_dir / "durable")},
-                )
-            result["ok"] = (result["baseline"]["status"], result["candidate"]["status"]) == ("unmet", "met")
-            if not result["ok"]:
-                errors = [f"{label} {result[label]['error']}" for label in trees if "error" in result[label]]
-                result["error"] = " | ".join(errors) or "the same probe must show baseline passed=false and candidate passed=true"
+        trees = {"baseline": revision, "candidate": candidate_tree}
+        result.update(observe_revisions(root, trees, source, required, shared, timeout))
+        result["ok"] = (result["baseline"]["status"], result["candidate"]["status"]) == ("unmet", "met")
+        if not result["ok"]:
+            errors = [f"{label} {result[label]['error']}" for label in trees if "error" in result[label]]
+            result["error"] = " | ".join(errors) or "the same probe must show baseline passed=false and candidate passed=true"
+            if (retain_failure and result["baseline"]["status"] == "unmet"
+                    and result["candidate"]["status"] in {"unmet", "crashed"}):
+                from blackhole_agent.promotion_replay import retain_rejected_snapshot
+
+                retain_rejected_snapshot(root, result, [], probe_source=source)
     except subprocess.CalledProcessError as exc:
         result["error"] = (exc.stderr or b"").decode("utf-8", "replace").strip()[-2000:] or str(exc)
     except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError) as exc:

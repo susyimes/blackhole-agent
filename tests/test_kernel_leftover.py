@@ -421,930 +421,174 @@ def test_python_sextuple_nested_namespace_class_instance_leftover_marks_growth_p
         "package.subpackage.subpackage.subpackage.subpackage.submodule.Class().method "
         "rather than a four-level nested Class.method static can be foraged the same way."
     ) == ("capability.application-python-quint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seven submodule levels down so sdists whose covering API is a seven-level nested "
-        "Class().method instance rather than a six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sept-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eight submodule levels down so sdists whose covering API is an eight-level nested "
-        "Class().method instance rather than a seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-oct-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "nine submodule levels down so sdists whose covering API is a nine-level nested "
-        "Class().method instance rather than an eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-nona-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ten submodule levels down so sdists whose covering API is a ten-level nested "
-        "Class().method instance rather than a nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-deca-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eleven submodule levels down so sdists whose covering API is an eleven-level nested "
-        "Class().method instance rather than a ten-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-undec-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twelve submodule levels down so sdists whose covering API is a twelve-level nested "
-        "Class().method instance rather than an eleven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-dodec-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirteen submodule levels down so sdists whose covering API is a thirteen-level nested "
-        "Class().method instance rather than a twelve-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-trede-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fourteen submodule levels down so sdists whose covering API is a fourteen-level nested "
-        "Class().method instance rather than a thirteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quatt-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifteen submodule levels down so sdists whose covering API is a fifteen-level nested "
-        "Class().method instance rather than a fourteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quind-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixteen submodule levels down so sdists whose covering API is a sixteen-level nested "
-        "Class().method instance rather than a fifteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexde-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventeen submodule levels down so sdists whose covering API is a seventeen-level nested "
-        "Class().method instance rather than a sixteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septd-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighteen submodule levels down so sdists whose covering API is an eighteen-level nested "
-        "Class().method instance rather than a seventeen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octod-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "nineteen submodule levels down so sdists whose covering API is a nineteen-level nested "
-        "Class().method instance rather than an eighteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novem-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty submodule levels down so sdists whose covering API is a twenty-level nested "
-        "Class().method instance rather than a nineteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-vigi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty-one submodule levels down so sdists whose covering API is a twenty-one-level nested "
-        "Class().method instance rather than a twenty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unvig-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty-two submodule levels down so sdists whose covering API is a twenty-two-level nested "
-        "Class().method instance rather than a twenty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duovi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty-three submodule levels down so sdists whose covering API is a twenty-three-level nested "
-        "Class().method instance rather than a twenty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-trevi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty-four submodule levels down so sdists whose covering API is a twenty-four-level nested "
-        "Class().method instance rather than a twenty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quatv-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty-five submodule levels down so sdists whose covering API is a twenty-five-level nested "
-        "Class().method instance rather than a twenty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinv-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty-six submodule levels down so sdists whose covering API is a twenty-six-level nested "
-        "Class().method instance rather than a twenty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexvi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty-seven submodule levels down so sdists whose covering API is a twenty-seven-level nested "
-        "Class().method instance rather than a twenty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septv-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty-eight submodule levels down so sdists whose covering API is a twenty-eight-level nested "
-        "Class().method instance rather than a twenty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octov-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "twenty-nine submodule levels down so sdists whose covering API is a twenty-nine-level nested "
-        "Class().method instance rather than a twenty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novvi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty submodule levels down so sdists whose covering API is a thirty-level nested "
-        "Class().method instance rather than a twenty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-trigi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty-one submodule levels down so sdists whose covering API is a thirty-one-level nested "
-        "Class().method instance rather than a thirty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-untri-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty-two submodule levels down so sdists whose covering API is a thirty-two-level nested "
-        "Class().method instance rather than a thirty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duotr-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty-three submodule levels down so sdists whose covering API is a thirty-three-level nested "
-        "Class().method instance rather than a thirty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-tretr-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty-four submodule levels down so sdists whose covering API is a thirty-four-level nested "
-        "Class().method instance rather than a thirty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quattr-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty-five submodule levels down so sdists whose covering API is a thirty-five-level nested "
-        "Class().method instance rather than a thirty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quintr-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty-six submodule levels down so sdists whose covering API is a thirty-six-level nested "
-        "Class().method instance rather than a thirty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sextr-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty-seven submodule levels down so sdists whose covering API is a thirty-seven-level nested "
-        "Class().method instance rather than a thirty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septr-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty-eight submodule levels down so sdists whose covering API is a thirty-eight-level nested "
-        "Class().method instance rather than a thirty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octtr-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "thirty-nine submodule levels down so sdists whose covering API is a thirty-nine-level nested "
-        "Class().method instance rather than a thirty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novtr-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty submodule levels down so sdists whose covering API is a forty-level nested "
-        "Class().method instance rather than a thirty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quadra-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty-one submodule levels down so sdists whose covering API is a forty-one-level nested "
-        "Class().method instance rather than a forty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unqua-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty-two submodule levels down so sdists whose covering API is a forty-two-level nested "
-        "Class().method instance rather than a forty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duoqua-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty-three submodule levels down so sdists whose covering API is a forty-three-level nested "
-        "Class().method instance rather than a forty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-trequa-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty-four submodule levels down so sdists whose covering API is a forty-four-level nested "
-        "Class().method instance rather than a forty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quatqua-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty-five submodule levels down so sdists whose covering API is a forty-five-level nested "
-        "Class().method instance rather than a forty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinqua-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty-six submodule levels down so sdists whose covering API is a forty-six-level nested "
-        "Class().method instance rather than a forty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexqua-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty-seven submodule levels down so sdists whose covering API is a forty-seven-level nested "
-        "Class().method instance rather than a forty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septqua-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty-eight submodule levels down so sdists whose covering API is a forty-eight-level nested "
-        "Class().method instance rather than a forty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octqua-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "forty-nine submodule levels down so sdists whose covering API is a forty-nine-level nested "
-        "Class().method instance rather than a forty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novqua-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty submodule levels down so sdists whose covering API is a fifty-level nested "
-        "Class().method instance rather than a forty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty-one submodule levels down so sdists whose covering API is a fifty-one-level nested "
-        "Class().method instance rather than a fifty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty-two submodule levels down so sdists whose covering API is a fifty-two-level nested "
-        "Class().method instance rather than a fifty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duoqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty-three submodule levels down so sdists whose covering API is a fifty-three-level nested "
-        "Class().method instance rather than a fifty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-treqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty-four submodule levels down so sdists whose covering API is a fifty-four-level nested "
-        "Class().method instance rather than a fifty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quatqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty-five submodule levels down so sdists whose covering API is a fifty-five-level nested "
-        "Class().method instance rather than a fifty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-qiqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty-six submodule levels down so sdists whose covering API is a fifty-six-level nested "
-        "Class().method instance rather than a fifty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty-seven submodule levels down so sdists whose covering API is a fifty-seven-level nested "
-        "Class().method instance rather than a fifty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty-eight submodule levels down so sdists whose covering API is a fifty-eight-level nested "
-        "Class().method instance rather than a fifty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "fifty-nine submodule levels down so sdists whose covering API is a fifty-nine-level nested "
-        "Class().method instance rather than a fifty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novqi-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty submodule levels down so sdists whose covering API is a sixty-level nested "
-        "Class().method instance rather than a fifty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty-one submodule levels down so sdists whose covering API is a sixty-one-level nested "
-        "Class().method instance rather than a sixty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unsex-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty-two submodule levels down so sdists whose covering API is a sixty-two-level nested "
-        "Class().method instance rather than a sixty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duosex-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty-three submodule levels down so sdists whose covering API is a sixty-three-level nested "
-        "Class().method instance rather than a sixty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-tresex-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty-four submodule levels down so sdists whose covering API is a sixty-four-level nested "
-        "Class().method instance rather than a sixty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quatsex-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty-five submodule levels down so sdists whose covering API is a sixty-five-level nested "
-        "Class().method instance rather than a sixty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinsex-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty-six submodule levels down so sdists whose covering API is a sixty-six-level nested "
-        "Class().method instance rather than a sixty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexsex-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty-seven submodule levels down so sdists whose covering API is a sixty-seven-level nested "
-        "Class().method instance rather than a sixty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septsex-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty-eight submodule levels down so sdists whose covering API is a sixty-eight-level nested "
-        "Class().method instance rather than a sixty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octsex-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "sixty-nine submodule levels down so sdists whose covering API is a sixty-nine-level nested "
-        "Class().method instance rather than a sixty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novsex-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy submodule levels down so sdists whose covering API is a seventy-level nested "
-        "Class().method instance rather than a sixty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy-one submodule levels down so sdists whose covering API is a seventy-one-level nested "
-        "Class().method instance rather than a seventy-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unseptuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy-two submodule levels down so sdists whose covering API is a seventy-two-level nested "
-        "Class().method instance rather than a seventy-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duoseptuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy-three submodule levels down so sdists whose covering API is a seventy-three-level nested "
-        "Class().method instance rather than a seventy-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-treseptuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy-four submodule levels down so sdists whose covering API is a seventy-four-level nested "
-        "Class().method instance rather than a seventy-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quatseptuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy-five submodule levels down so sdists whose covering API is a seventy-five-level nested "
-        "Class().method instance rather than a seventy-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinseptuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy-six submodule levels down so sdists whose covering API is a seventy-six-level nested "
-        "Class().method instance rather than a seventy-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexseptuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy-seven submodule levels down so sdists whose covering API is a seventy-seven-level nested "
-        "Class().method instance rather than a seventy-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septseptuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy-eight submodule levels down so sdists whose covering API is a seventy-eight-level nested "
-        "Class().method instance rather than a seventy-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octseptuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "seventy-nine submodule levels down so sdists whose covering API is a seventy-nine-level nested "
-        "Class().method instance rather than a seventy-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novseptuag-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty submodule levels down so sdists whose covering API is an eighty-level nested "
-        "Class().method instance rather than a seventy-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty-one submodule levels down so sdists whose covering API is an eighty-one-level nested "
-        "Class().method instance rather than an eighty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unoctog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty-two submodule levels down so sdists whose covering API is an eighty-two-level nested "
-        "Class().method instance rather than an eighty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duoctog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty-three submodule levels down so sdists whose covering API is an eighty-three-level nested "
-        "Class().method instance rather than an eighty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-treoctog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty-four submodule levels down so sdists whose covering API is an eighty-four-level nested "
-        "Class().method instance rather than an eighty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quatoctog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty-five submodule levels down so sdists whose covering API is an eighty-five-level nested "
-        "Class().method instance rather than an eighty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinoctog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty-six submodule levels down so sdists whose covering API is an eighty-six-level nested "
-        "Class().method instance rather than an eighty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexoctog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty-seven submodule levels down so sdists whose covering API is an eighty-seven-level nested "
-        "Class().method instance rather than an eighty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septoctog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty-eight submodule levels down so sdists whose covering API is an eighty-eight-level nested "
-        "Class().method instance rather than an eighty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octoctog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "eighty-nine submodule levels down so sdists whose covering API is an eighty-nine-level nested "
-        "Class().method instance rather than an eighty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novoctog-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety submodule levels down so sdists whose covering API is a ninety-level nested "
-        "Class().method instance rather than an eighty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-nonagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety-one submodule levels down so sdists whose covering API is a ninety-one-level nested "
-        "Class().method instance rather than a ninety-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unnonagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety-two submodule levels down so sdists whose covering API is a ninety-two-level nested "
-        "Class().method instance rather than a ninety-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duononagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety-three submodule levels down so sdists whose covering API is a ninety-three-level nested "
-        "Class().method instance rather than a ninety-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-trenonagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety-four submodule levels down so sdists whose covering API is a ninety-four-level nested "
-        "Class().method instance rather than a ninety-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quattuornonagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety-five submodule levels down so sdists whose covering API is a ninety-five-level nested "
-        "Class().method instance rather than a ninety-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinnonagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety-six submodule levels down so sdists whose covering API is a ninety-six-level nested "
-        "Class().method instance rather than a ninety-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexnonagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety-seven submodule levels down so sdists whose covering API is a ninety-seven-level nested "
-        "Class().method instance rather than a ninety-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septnonagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety-eight submodule levels down so sdists whose covering API is a ninety-eight-level nested "
-        "Class().method instance rather than a ninety-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octnonagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "ninety-nine submodule levels down so sdists whose covering API is a ninety-nine-level nested "
-        "Class().method instance rather than a ninety-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novnonagint-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred submodule levels down so sdists whose covering API is a one-hundred-level nested "
-        "Class().method instance rather than a ninety-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-cent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred one submodule levels down so sdists whose covering API is a one-hundred-one-level nested "
-        "Class().method instance rather than a one-hundred-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-uncent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred two submodule levels down so sdists whose covering API is a one-hundred-two-level nested "
-        "Class().method instance rather than a one-hundred-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duocent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred three submodule levels down so sdists whose covering API is a one-hundred-three-level nested "
-        "Class().method instance rather than a one-hundred-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-trecent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred four submodule levels down so sdists whose covering API is a one-hundred-four-level nested "
-        "Class().method instance rather than a one-hundred-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quattuorcent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred five submodule levels down so sdists whose covering API is a one-hundred-five-level nested "
-        "Class().method instance rather than a one-hundred-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quincent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred six submodule levels down so sdists whose covering API is a one-hundred-six-level nested "
-        "Class().method instance rather than a one-hundred-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexcent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred seven submodule levels down so sdists whose covering API is a one-hundred-seven-level nested "
-        "Class().method instance rather than a one-hundred-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septencent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred eight submodule levels down so sdists whose covering API is a one-hundred-eight-level nested "
-        "Class().method instance rather than a one-hundred-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octocent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred nine submodule levels down so sdists whose covering API is a one-hundred-nine-level nested "
-        "Class().method instance rather than a one-hundred-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novemcent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred ten submodule levels down so sdists whose covering API is a one-hundred-ten-level nested "
-        "Class().method instance rather than a one-hundred-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-decicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred eleven submodule levels down so sdists whose covering API is a one-hundred-eleven-level nested "
-        "Class().method instance rather than a one-hundred-ten-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-undecicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twelve submodule levels down so sdists whose covering API is a one-hundred-twelve-level nested "
-        "Class().method instance rather than a one-hundred-eleven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duodecicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirteen submodule levels down so sdists whose covering API is a one-hundred-thirteen-level nested "
-        "Class().method instance rather than a one-hundred-twelve-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-tredecicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fourteen submodule levels down so sdists whose covering API is a one-hundred-fourteen-level nested "
-        "Class().method instance rather than a one-hundred-thirteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quattuordecicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifteen submodule levels down so sdists whose covering API is a one-hundred-fifteen-level nested "
-        "Class().method instance rather than a one-hundred-fourteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quindecicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred sixteen submodule levels down so sdists whose covering API is a one-hundred-sixteen-level nested "
-        "Class().method instance rather than a one-hundred-fifteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexdecicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred seventeen submodule levels down so sdists whose covering API is a one-hundred-seventeen-level nested "
-        "Class().method instance rather than a one-hundred-sixteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septendecicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred eighteen submodule levels down so sdists whose covering API is a one-hundred-eighteen-level nested "
-        "Class().method instance rather than a one-hundred-seventeen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octodecicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred nineteen submodule levels down so sdists whose covering API is a one-hundred-nineteen-level nested "
-        "Class().method instance rather than a one-hundred-eighteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novemdecicent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty submodule levels down so sdists whose covering API is a one-hundred-twenty-level nested "
-        "Class().method instance rather than a one-hundred-nineteen-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-viginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty-one submodule levels down so sdists whose covering API is a one-hundred-twenty-one-level nested "
-        "Class().method instance rather than a one-hundred-twenty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unviginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty-two submodule levels down so sdists whose covering API is a one-hundred-twenty-two-level nested "
-        "Class().method instance rather than a one-hundred-twenty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duoviginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty-three submodule levels down so sdists whose covering API is a one-hundred-twenty-three-level nested "
-        "Class().method instance rather than a one-hundred-twenty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-treviginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty-four submodule levels down so sdists whose covering API is a one-hundred-twenty-four-level nested "
-        "Class().method instance rather than a one-hundred-twenty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quattuorviginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty-five submodule levels down so sdists whose covering API is a one-hundred-twenty-five-level nested "
-        "Class().method instance rather than a one-hundred-twenty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinviginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty-six submodule levels down so sdists whose covering API is a one-hundred-twenty-six-level nested "
-        "Class().method instance rather than a one-hundred-twenty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexviginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty-seven submodule levels down so sdists whose covering API is a one-hundred-twenty-seven-level nested "
-        "Class().method instance rather than a one-hundred-twenty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septemviginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty-eight submodule levels down so sdists whose covering API is a one-hundred-twenty-eight-level nested "
-        "Class().method instance rather than a one-hundred-twenty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octoviginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred twenty-nine submodule levels down so sdists whose covering API is a one-hundred-twenty-nine-level nested "
-        "Class().method instance rather than a one-hundred-twenty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novemviginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty submodule levels down so sdists whose covering API is a one-hundred-thirty-level nested "
-        "Class().method instance rather than a one-hundred-twenty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-triginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty-one submodule levels down so sdists whose covering API is a one-hundred-thirty-one-level nested "
-        "Class().method instance rather than a one-hundred-thirty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-untriginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty-two submodule levels down so sdists whose covering API is a one-hundred-thirty-two-level nested "
-        "Class().method instance rather than a one-hundred-thirty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duotriginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty-three submodule levels down so sdists whose covering API is a one-hundred-thirty-three-level nested "
-        "Class().method instance rather than a one-hundred-thirty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-tretriginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty-four submodule levels down so sdists whose covering API is a one-hundred-thirty-four-level nested "
-        "Class().method instance rather than a one-hundred-thirty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quattuortriginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty-five submodule levels down so sdists whose covering API is a one-hundred-thirty-five-level nested "
-        "Class().method instance rather than a one-hundred-thirty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quintriginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty-six submodule levels down so sdists whose covering API is a one-hundred-thirty-six-level nested "
-        "Class().method instance rather than a one-hundred-thirty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sextriginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty-seven submodule levels down so sdists whose covering API is a one-hundred-thirty-seven-level nested "
-        "Class().method instance rather than a one-hundred-thirty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septemtriginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty-eight submodule levels down so sdists whose covering API is a one-hundred-thirty-eight-level nested "
-        "Class().method instance rather than a one-hundred-thirty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octotriginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred thirty-nine submodule levels down so sdists whose covering API is a one-hundred-thirty-nine-level nested "
-        "Class().method instance rather than a one-hundred-thirty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novemtriginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty submodule levels down so sdists whose covering API is a one-hundred-forty-level nested "
-        "Class().method instance rather than a one-hundred-thirty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty-one submodule levels down so sdists whose covering API is a one-hundred-forty-one-level nested "
-        "Class().method instance rather than a one-hundred-forty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unquadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty-two submodule levels down so sdists whose covering API is a one-hundred-forty-two-level nested "
-        "Class().method instance rather than a one-hundred-forty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duoquadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty-three submodule levels down so sdists whose covering API is a one-hundred-forty-three-level nested "
-        "Class().method instance rather than a one-hundred-forty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-trequadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty-four submodule levels down so sdists whose covering API is a one-hundred-forty-four-level nested "
-        "Class().method instance rather than a one-hundred-forty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quattuorquadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty-five submodule levels down so sdists whose covering API is a one-hundred-forty-five-level nested "
-        "Class().method instance rather than a one-hundred-forty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinquadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty-six submodule levels down so sdists whose covering API is a one-hundred-forty-six-level nested "
-        "Class().method instance rather than a one-hundred-forty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexquadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty-seven submodule levels down so sdists whose covering API is a one-hundred-forty-seven-level nested "
-        "Class().method instance rather than a one-hundred-forty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septemquadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty-eight submodule levels down so sdists whose covering API is a one-hundred-forty-eight-level nested "
-        "Class().method instance rather than a one-hundred-forty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octoquadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred forty-nine submodule levels down so sdists whose covering API is a one-hundred-forty-nine-level nested "
-        "Class().method instance rather than a one-hundred-forty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novemquadraginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty submodule levels down so sdists whose covering API is a one-hundred-fifty-level nested "
-        "Class().method instance rather than a one-hundred-forty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty-one submodule levels down so sdists whose covering API is a one-hundred-fifty-one-level nested "
-        "Class().method instance rather than a one-hundred-fifty-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-unquinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty-two submodule levels down so sdists whose covering API is a one-hundred-fifty-two-level nested "
-        "Class().method instance rather than a one-hundred-fifty-one-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-duoquinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty-three submodule levels down so sdists whose covering API is a one-hundred-fifty-three-level nested "
-        "Class().method instance rather than a one-hundred-fifty-two-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-trequinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty-four submodule levels down so sdists whose covering API is a one-hundred-fifty-four-level nested "
-        "Class().method instance rather than a one-hundred-fifty-three-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quattuorquinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty-five submodule levels down so sdists whose covering API is a one-hundred-fifty-five-level nested "
-        "Class().method instance rather than a one-hundred-fifty-four-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-quinquinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty-six submodule levels down so sdists whose covering API is a one-hundred-fifty-six-level nested "
-        "Class().method instance rather than a one-hundred-fifty-five-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexquinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty-seven submodule levels down so sdists whose covering API is a one-hundred-fifty-seven-level nested "
-        "Class().method instance rather than a one-hundred-fifty-six-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-septemquinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty-eight submodule levels down so sdists whose covering API is a one-hundred-fifty-eight-level nested "
-        "Class().method instance rather than a one-hundred-fifty-seven-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-octoquinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred fifty-nine submodule levels down so sdists whose covering API is a one-hundred-fifty-nine-level nested "
-        "Class().method instance rather than a one-hundred-fifty-eight-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-novemquinquaginticent-nested-instance-growth-plane",)
-    assert leftover_marker_ids(
-        "Optional later work is reflecting Python nested-namespace class instance methods "
-        "one hundred sixty submodule levels down so sdists whose covering API is a one-hundred-sixty-level nested "
-        "Class().method instance rather than a one-hundred-fifty-nine-level nested Class().method instance "
-        "can be foraged the same way."
-    ) == ("capability.application-python-sexaginticent-nested-instance-growth-plane",)
+    previous = "a six"
+    for level, marker in (
+        ("seven", "sept"),
+        ("eight", "oct"),
+        ("nine", "nona"),
+        ("ten", "deca"),
+        ("eleven", "undec"),
+        ("twelve", "dodec"),
+        ("thirteen", "trede"),
+        ("fourteen", "quatt"),
+        ("fifteen", "quind"),
+        ("sixteen", "sexde"),
+        ("seventeen", "septd"),
+        ("eighteen", "octod"),
+        ("nineteen", "novem"),
+        ("twenty", "vigi"),
+        ("twenty-one", "unvig"),
+        ("twenty-two", "duovi"),
+        ("twenty-three", "trevi"),
+        ("twenty-four", "quatv"),
+        ("twenty-five", "quinv"),
+        ("twenty-six", "sexvi"),
+        ("twenty-seven", "septv"),
+        ("twenty-eight", "octov"),
+        ("twenty-nine", "novvi"),
+        ("thirty", "trigi"),
+        ("thirty-one", "untri"),
+        ("thirty-two", "duotr"),
+        ("thirty-three", "tretr"),
+        ("thirty-four", "quattr"),
+        ("thirty-five", "quintr"),
+        ("thirty-six", "sextr"),
+        ("thirty-seven", "septr"),
+        ("thirty-eight", "octtr"),
+        ("thirty-nine", "novtr"),
+        ("forty", "quadra"),
+        ("forty-one", "unqua"),
+        ("forty-two", "duoqua"),
+        ("forty-three", "trequa"),
+        ("forty-four", "quatqua"),
+        ("forty-five", "quinqua"),
+        ("forty-six", "sexqua"),
+        ("forty-seven", "septqua"),
+        ("forty-eight", "octqua"),
+        ("forty-nine", "novqua"),
+        ("fifty", "quinqi"),
+        ("fifty-one", "unqi"),
+        ("fifty-two", "duoqi"),
+        ("fifty-three", "treqi"),
+        ("fifty-four", "quatqi"),
+        ("fifty-five", "qiqi"),
+        ("fifty-six", "sexqi"),
+        ("fifty-seven", "septqi"),
+        ("fifty-eight", "octqi"),
+        ("fifty-nine", "novqi"),
+        ("sixty", "sexag"),
+        ("sixty-one", "unsex"),
+        ("sixty-two", "duosex"),
+        ("sixty-three", "tresex"),
+        ("sixty-four", "quatsex"),
+        ("sixty-five", "quinsex"),
+        ("sixty-six", "sexsex"),
+        ("sixty-seven", "septsex"),
+        ("sixty-eight", "octsex"),
+        ("sixty-nine", "novsex"),
+        ("seventy", "septuag"),
+        ("seventy-one", "unseptuag"),
+        ("seventy-two", "duoseptuag"),
+        ("seventy-three", "treseptuag"),
+        ("seventy-four", "quatseptuag"),
+        ("seventy-five", "quinseptuag"),
+        ("seventy-six", "sexseptuag"),
+        ("seventy-seven", "septseptuag"),
+        ("seventy-eight", "octseptuag"),
+        ("seventy-nine", "novseptuag"),
+        ("eighty", "octog"),
+        ("eighty-one", "unoctog"),
+        ("eighty-two", "duoctog"),
+        ("eighty-three", "treoctog"),
+        ("eighty-four", "quatoctog"),
+        ("eighty-five", "quinoctog"),
+        ("eighty-six", "sexoctog"),
+        ("eighty-seven", "septoctog"),
+        ("eighty-eight", "octoctog"),
+        ("eighty-nine", "novoctog"),
+        ("ninety", "nonagint"),
+        ("ninety-one", "unnonagint"),
+        ("ninety-two", "duononagint"),
+        ("ninety-three", "trenonagint"),
+        ("ninety-four", "quattuornonagint"),
+        ("ninety-five", "quinnonagint"),
+        ("ninety-six", "sexnonagint"),
+        ("ninety-seven", "septnonagint"),
+        ("ninety-eight", "octnonagint"),
+        ("ninety-nine", "novnonagint"),
+        ("one hundred", "cent"),
+        ("one hundred one", "uncent"),
+        ("one hundred two", "duocent"),
+        ("one hundred three", "trecent"),
+        ("one hundred four", "quattuorcent"),
+        ("one hundred five", "quincent"),
+        ("one hundred six", "sexcent"),
+        ("one hundred seven", "septencent"),
+        ("one hundred eight", "octocent"),
+        ("one hundred nine", "novemcent"),
+        ("one hundred ten", "decicent"),
+        ("one hundred eleven", "undecicent"),
+        ("one hundred twelve", "duodecicent"),
+        ("one hundred thirteen", "tredecicent"),
+        ("one hundred fourteen", "quattuordecicent"),
+        ("one hundred fifteen", "quindecicent"),
+        ("one hundred sixteen", "sexdecicent"),
+        ("one hundred seventeen", "septendecicent"),
+        ("one hundred eighteen", "octodecicent"),
+        ("one hundred nineteen", "novemdecicent"),
+        ("one hundred twenty", "viginticent"),
+        ("one hundred twenty-one", "unviginticent"),
+        ("one hundred twenty-two", "duoviginticent"),
+        ("one hundred twenty-three", "treviginticent"),
+        ("one hundred twenty-four", "quattuorviginticent"),
+        ("one hundred twenty-five", "quinviginticent"),
+        ("one hundred twenty-six", "sexviginticent"),
+        ("one hundred twenty-seven", "septemviginticent"),
+        ("one hundred twenty-eight", "octoviginticent"),
+        ("one hundred twenty-nine", "novemviginticent"),
+        ("one hundred thirty", "triginticent"),
+        ("one hundred thirty-one", "untriginticent"),
+        ("one hundred thirty-two", "duotriginticent"),
+        ("one hundred thirty-three", "tretriginticent"),
+        ("one hundred thirty-four", "quattuortriginticent"),
+        ("one hundred thirty-five", "quintriginticent"),
+        ("one hundred thirty-six", "sextriginticent"),
+        ("one hundred thirty-seven", "septemtriginticent"),
+        ("one hundred thirty-eight", "octotriginticent"),
+        ("one hundred thirty-nine", "novemtriginticent"),
+        ("one hundred forty", "quadraginticent"),
+        ("one hundred forty-one", "unquadraginticent"),
+        ("one hundred forty-two", "duoquadraginticent"),
+        ("one hundred forty-three", "trequadraginticent"),
+        ("one hundred forty-four", "quattuorquadraginticent"),
+        ("one hundred forty-five", "quinquadraginticent"),
+        ("one hundred forty-six", "sexquadraginticent"),
+        ("one hundred forty-seven", "septemquadraginticent"),
+        ("one hundred forty-eight", "octoquadraginticent"),
+        ("one hundred forty-nine", "novemquadraginticent"),
+        ("one hundred fifty", "quinquaginticent"),
+        ("one hundred fifty-one", "unquinquaginticent"),
+        ("one hundred fifty-two", "duoquinquaginticent"),
+        ("one hundred fifty-three", "trequinquaginticent"),
+        ("one hundred fifty-four", "quattuorquinquaginticent"),
+        ("one hundred fifty-five", "quinquinquaginticent"),
+        ("one hundred fifty-six", "sexquinquaginticent"),
+        ("one hundred fifty-seven", "septemquinquaginticent"),
+        ("one hundred fifty-eight", "octoquinquaginticent"),
+        ("one hundred fifty-nine", "novemquinquaginticent"),
+        ("one hundred sixty", "sexaginticent"),
+    ):
+        article = "an" if level.startswith("e") else "a"
+        current = f"{article} {level.replace(' ', '-')}"
+        prompt = (
+            "Optional later work is reflecting Python nested-namespace class instance methods "
+            f"{level} submodule levels down so sdists whose covering API is {current}-level nested "
+            f"Class().method instance rather than {previous}-level nested Class().method instance "
+            "can be foraged the same way."
+        )
+        expected = f"capability.application-python-{marker}-nested-instance-growth-plane"
+        assert leftover_marker_ids(prompt) == (expected,), level
+        previous = current
     reason = leftover_satisfied_by(leftover, root)
     assert reason.startswith("ledger:capability.application-python-sext-nested-instance-growth-plane")
     assert leftover_is_open(leftover, root) is False
