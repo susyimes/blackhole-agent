@@ -342,28 +342,20 @@ def build_route_hint_lane_map(evidence_package: dict[str, Any]) -> dict[str, Any
         for hint, lanes in configured_lanes.items()
         if isinstance(lanes, list)
     }
-    selected_route_hints = sorted(
-        {
-            str(route_hint)
-            for item in evidence_package.get("items", [])
-            if isinstance(item, dict)
-            for route_hint in item.get("route_hints", [])
-            if str(route_hint).strip()
-        }
-    )
-    route_class_counts: dict[str, int] = {}
+    selected_hints: set[str] = set()
+    route_class_counts: Counter[str] = Counter()
     route_classifier_rows: list[dict[str, Any]] = []
-    diagnostics: list[str] = []
     package_items = evidence_package.get("items", [])
     package_items = package_items if isinstance(package_items, list) else []
     for item in package_items:
         if not isinstance(item, dict):
             continue
+        selected_hints.update(str(hint) for hint in item.get("route_hints", []) if str(hint).strip())
         classification = item.get("route_classification")
         if not isinstance(classification, dict):
-            classification = route_metadata_for_digest_item(item)["route_classification"]
+            classification = classify_digest_item_route(item)
         route_class = str(classification.get("route_class") or "unclassified")
-        route_class_counts[route_class] = route_class_counts.get(route_class, 0) + 1
+        route_class_counts[route_class] += 1
         route_classifier_rows.append(
             {
                 "item_id": str(item.get("item_id") or ""),
@@ -376,36 +368,18 @@ def build_route_hint_lane_map(evidence_package: dict[str, Any]) -> dict[str, Any
             }
         )
 
-    expected_policy_lanes = {
-        hint: lanes
-        for hint, lanes in ROUTE_HINT_VALIDATION_LANES.items()
-        if hint in selected_route_hints
-    }
-    for route_hint, expected_lanes in expected_policy_lanes.items():
-        configured = configured_hints.get(route_hint)
-        if configured == expected_lanes:
-            continue
-        diagnostics.append(
-            f"{route_hint} route hint must resolve only to: "
-            + ", ".join(expected_lanes)
-        )
-
-    unsupported_lanes_by_hint = {
-        route_hint: sorted(set(configured_hints.get(route_hint, [])) - set(expected_lanes))
-        for route_hint, expected_lanes in expected_policy_lanes.items()
-    }
-    for route_hint, unsupported_lanes in unsupported_lanes_by_hint.items():
-        if unsupported_lanes:
-            diagnostics.append(f"{route_hint} has unsupported lanes: " + ", ".join(unsupported_lanes))
-
-    unconfigured_hints = sorted(set(selected_route_hints) - set(configured_hints))
-    if unconfigured_hints:
-        diagnostics.append("selected route hints lack validation lanes: " + ", ".join(unconfigured_hints))
-
+    diagnostics: list[str] = []
+    unsupported_diagnostics: list[str] = []
     route_hint_entries: list[dict[str, Any]] = []
-    for route_hint in sorted(expected_policy_lanes):
+    for route_hint, expected_lanes in ROUTE_HINT_VALIDATION_LANES.items():
+        if route_hint not in selected_hints:
+            continue
         configured = configured_hints.get(route_hint, [])
-        expected_lanes = expected_policy_lanes[route_hint]
+        unsupported = sorted(set(configured) - set(expected_lanes))
+        if configured != expected_lanes:
+            diagnostics.append(f"{route_hint} route hint must resolve only to: " + ", ".join(expected_lanes))
+        if unsupported:
+            unsupported_diagnostics.append(f"{route_hint} has unsupported lanes: " + ", ".join(unsupported))
         route_hint_entries.append(
             {
                 "route_hint": route_hint,
@@ -421,22 +395,26 @@ def build_route_hint_lane_map(evidence_package: dict[str, Any]) -> dict[str, Any
                     for lane in configured
                     if lane in expected_lanes and lane in ROUTE_HINT_PROPOSAL_LANES
                 ],
-                "unsupported_lanes": unsupported_lanes_by_hint.get(route_hint, []),
+                "unsupported_lanes": unsupported,
                 "status": "valid" if configured == expected_lanes else "invalid",
             }
         )
 
+    diagnostics.extend(unsupported_diagnostics)
+    unconfigured = sorted(selected_hints.difference(configured_hints))
+    if unconfigured:
+        diagnostics.append("selected route hints lack validation lanes: " + ", ".join(unconfigured))
     return {
         "schema_version": PROPOSAL_SYNTHESIS_SCHEMA_VERSION,
         "ok": not diagnostics,
-        "route_hint_count": len(selected_route_hints),
-        "selected_route_hints": selected_route_hints,
+        "route_hint_count": len(selected_hints),
+        "selected_route_hints": sorted(selected_hints),
         "configured_route_hints": sorted(configured_hints),
         "route_class_counts": dict(sorted(route_class_counts.items())),
         "route_classifier": route_classifier_rows,
         "allowed_proposal_lanes": list(ROUTE_HINT_PROPOSAL_LANES),
         "validation_lanes": {hint: list(lanes) for hint, lanes in configured_hints.items()},
-        "route_hint_entries": route_hint_entries,
+        "route_hint_entries": sorted(route_hint_entries, key=lambda entry: entry["route_hint"]),
         "permission_effect": "none",
         "evidence_url_effect": "none",
         "runtime_action": "none",
@@ -454,41 +432,15 @@ def route_metadata_for_digest_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-
 def classify_digest_item_route(item: dict[str, Any]) -> dict[str, Any]:
-    """Classify public digest evidence before proposal lanes are chosen.
+    """Classify public digest evidence before choosing local proposal lanes."""
 
-    The legacy skill_route_discovery / agent_harness_eval lane classes are gone:
-    classification now only records which bounded route hints (provider config,
-    governance policy) the item text suggests. Everything else is unclassified
-    trend evidence with no inherited lane.
-    """
-
-    text = " ".join(
-        str(item.get(key) or "")
-        for key in ("event_kind", "summary", "relevance_reason", "recommended_action")
-    ).lower()
-    route_hints = _route_hints_from_text(text)
-    if route_hints:
-        return {
-            "route_class": "route_hint",
-            "route_hints": route_hints,
-            "allowed_lanes": sorted(
-                {
-                    lane
-                    for hint in route_hints
-                    for lane in ROUTE_HINT_VALIDATION_LANES.get(hint, [])
-                }
-            ),
-            "reasons": ["route_hint_signal"],
-            "runtime_action": "none",
-            "local_validation_required": True,
-        }
+    route_hints = route_hints_for_digest_item(item)
     return {
-        "route_class": "unclassified",
+        "route_class": "route_hint" if route_hints else "unclassified",
         "route_hints": route_hints,
-        "allowed_lanes": [],
-        "reasons": [],
+        "allowed_lanes": sorted({lane for hint in route_hints for lane in ROUTE_HINT_VALIDATION_LANES.get(hint, [])}),
+        "reasons": ["route_hint_signal"] if route_hints else [],
         "runtime_action": "none",
         "local_validation_required": True,
     }
@@ -501,18 +453,12 @@ def route_hints_for_digest_item(item: dict[str, Any]) -> list[str]:
         str(item.get(key) or "")
         for key in ("event_kind", "summary", "relevance_reason", "recommended_action")
     ).lower()
-    return _route_hints_from_text(text)
-
-
-def _route_hints_from_text(text: str) -> list[str]:
     hints: list[str] = []
     if any(term in text for term in PROVIDER_CONFIG_ROUTE_TERMS):
         hints.append("provider_config_preflight")
     if any(term in text for term in GOVERNANCE_POLICY_ROUTE_TERMS):
         hints.append("governance_policy")
     return hints
-
-
 
 
 def rank_digest_items_for_context_budget(items: Any) -> list[dict[str, Any]]:

@@ -91,6 +91,7 @@
       "additionalProperties": { "type": "string" }
     },
     "event_fetch_errors": { "$ref": "#/$defs/eventFetchErrors" },
+    "pending_push_comparisons": { "type": "integer", "minimum": 1 },
     "upstream_movement_triage": { "type": "object" },
     "upstream_evidence_capability_step": { "type": "object" },
     "capability_theme_window": { "type": "object" },

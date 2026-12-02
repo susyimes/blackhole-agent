@@ -14,6 +14,7 @@ from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache, partial
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterator, NamedTuple
 from urllib.parse import parse_qsl, urlsplit
@@ -216,6 +217,7 @@ class GitHubEvent:
     title: str
     url: str
     summary: str
+    comparison: str = ""
 
 
 @dataclass(frozen=True)
@@ -251,6 +253,7 @@ class GrowthState:
     last_poll_at_by_repo: dict[str, str] = field(default_factory=dict)
     trend_watchlist: dict[str, Any] = field(default_factory=dict)
     trend_details_by_repo: dict[str, dict[str, Any]] = field(default_factory=dict)
+    pending_pushes: list[tuple[str, GitHubEvent]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrowthState":
@@ -258,6 +261,7 @@ class GrowthState:
             seen_event_ids=set(data.get("seen_event_ids", [])),
             last_seen_at_by_repo=dict(data.get("last_seen_at_by_repo", {})),
             last_poll_at_by_repo=dict(data.get("last_poll_at_by_repo", {})),
+            pending_pushes=[(scope, GitHubEvent(**row)) for scope, row in data.get("pending_pushes", [])],
             trend_watchlist=data["trend_watchlist"] if isinstance(data.get("trend_watchlist"), dict) else {},
             trend_details_by_repo=dict(data.get("trend_details_by_repo", {})),
             trend_seen_repositories=set(data.get("trend_seen_repositories", [])),
@@ -275,6 +279,7 @@ class GrowthState:
             "trend_last_stars_by_repo": dict(sorted(self.trend_last_stars_by_repo.items())),
             "trend_watchlist": self.trend_watchlist,
             "trend_details_by_repo": self.trend_details_by_repo,
+            "pending_pushes": [(scope, asdict(event)) for scope, event in self.pending_pushes],
         }
 
 
@@ -533,7 +538,8 @@ class RollbackPoint:
     recovery_workspace: str = ""
 
 
-_TRANSPORT_ERRORS = (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError)
+_TRANSPORT_ERRORS = (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError,
+                     requests.exceptions.ContentDecodingError)
 
 
 class GitHubUnavailable(RuntimeError):
@@ -542,6 +548,10 @@ class GitHubUnavailable(RuntimeError):
     def __init__(self, message: str, request: requests.PreparedRequest | None) -> None:
         super().__init__(message)
         self.request = request
+
+
+class GitHubRequestRejected(RuntimeError):
+    """GitHub returned a permanent HTTP error for this request."""
 
 
 class GitHubRateLimited(GitHubUnavailable):
@@ -612,6 +622,7 @@ class GitHubEventsClient:
 
     def _get_json(
         self, url: str, params: dict[str, Any] | None, failure: str, *, resource: str,
+        comparison: bool = False,
     ) -> tuple[requests.Response, Any]:
         retry_at = self._quota.retry_at(resource)
         if retry_at > datetime.now(timezone.utc).timestamp():
@@ -621,7 +632,7 @@ class GitHubEventsClient:
                 request = prepare(requests.Request("GET", url, headers=self._headers, params=params))
             raise GitHubRateLimited(f"{failure}: deferred", request, retry_at)
         page = None
-        if resource == "core" and self._page_directory is not None:
+        if resource == "core" and not comparison and self._page_directory is not None:
             response, page = get_event_page(self._session, url, params, self._headers, self._timeout, self._page_directory)
         else:
             response = self._session.get(url, headers=self._headers, params=params, timeout=self._timeout, stream=True)
@@ -637,7 +648,18 @@ class GitHubEventsClient:
                     raise GitHubRateLimited(message, request, max(self._quota.retry_at(resource), now.timestamp()))
                 if status == 408 or 500 <= status < 600:
                     raise GitHubUnavailable(message, request)
-                raise RuntimeError(message)
+                raise GitHubRequestRejected(message)
+            if comparison:
+                # Compare responses may include large patches. Only commit subjects enter the digest.
+                body = bytearray()
+                for chunk in response.iter_content(64 * 1024):
+                    body.extend(chunk)
+                    if len(body) > 4 * 1024 * 1024:
+                        return response, None
+                try:
+                    return response, json.loads(body)
+                except (ValueError, RecursionError):
+                    return response, None
             return response, page.decode(response) if page is not None else response.json()
         except _TRANSPORT_ERRORS as error:
             # Requests can lose the associated request when the body is interrupted after headers.
@@ -647,6 +669,38 @@ class GitHubEventsClient:
         finally:
             if close := getattr(response, "close", None):
                 close()
+
+    def push_scope(self, event: GitHubEvent) -> str:
+        """Bind deferred work to the same endpoint and authenticated request."""
+        prepare = getattr(self._session, "prepare_request", None)
+        if not prepare or getattr(self._session, "cert", None):
+            return ""
+        url = f"{self._api_base_url}/repos/{event.repo}/compare/{event.comparison}"
+        request = prepare(requests.Request("GET", url, headers=self._headers))
+        return stable_hash({"url": request.url, "headers": {k.lower(): str(v) for k, v in request.headers.items()}})
+
+    def compare_push(self, event: GitHubEvent) -> GitHubEvent:
+        base, head = event.comparison.split("...")
+        url = f"{self._api_base_url}/repos/{event.repo}/compare/{event.comparison}"
+        try:
+            _, data = self._get_json(url, None, f"GitHub compare failed for {event.repo}", resource="core", comparison=True)
+        except GitHubRequestRejected:
+            return event
+        if not isinstance(data, dict) or data.get("status") not in ("ahead", "diverged"):
+            return event
+        commits = data.get("commits")
+        base_commit = data.get("base_commit")
+        if (not isinstance(base_commit, dict) or base_commit.get("sha") != base or not isinstance(commits, list)
+                or not commits or not isinstance(commits[-1], dict) or commits[-1].get("sha") != head):
+            return event
+        subjects = []
+        for row in commits[-20:]:
+            commit = row.get("commit") if isinstance(row, dict) else None
+            message = commit.get("message") if isinstance(commit, dict) else None
+            if not isinstance(message, str) or not (subject := _compact(message.partition("\n")[0])):
+                return event
+            subjects.append(subject[:240])
+        return replace(event, title=f"{event.title}: {subjects[-1]}", summary="; ".join(subjects))
 
     def list_repository_events(self, repo: str, *, per_page: int = 100) -> list[dict[str, Any]]:
         if per_page < 1 or per_page > 100:
@@ -814,79 +868,37 @@ def build_capability_theme_window(
 
     if not proposals:
         return dict(previous_window or {})
-    proposal_ids = bounded_unique_strings(proposal.get("proposal_id") for proposal in proposals)
-    evidence_urls = bounded_unique_strings(
-        url for proposal in proposals for url in proposal.get("evidence_urls", []) if str(url).strip()
-    )
     now = generated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     previous = previous_window or {}
-    previous_status = str(previous.get("status") or "")
     previous_theme_id = str(previous.get("theme_id") or "")
     previous_target = int(previous.get("target_passes") or target_passes)
     previous_passes = int(previous.get("planned_passes") or 0)
-
-    if previous_theme_id and previous_status == "active" and previous_passes < previous_target:
-        catalog_entry = CAPABILITY_THEME_CATALOG.get(previous_theme_id, DEFAULT_CAPABILITY_THEME)
-        title = str(previous.get("title") or catalog_entry["title"])
-        capability_slice = str(previous.get("capability_slice") or catalog_entry["capability_slice"])
-        merged_proposal_ids = bounded_unique_strings([*previous.get("proposal_ids", []), *proposal_ids])
-        merged_evidence_urls = bounded_unique_strings([*previous.get("evidence_urls", []), *evidence_urls])
-        return asdict(
-            CapabilityThemeWindow(
-                schema_version=1,
-                theme_id=previous_theme_id,
-                title=title,
-                capability_slice=capability_slice,
-                started_at=str(previous.get("started_at") or now),
-                updated_at=now,
-                target_passes=previous_target,
-                planned_passes=previous_passes + 1,
-                status="active" if previous_passes + 1 < previous_target else "complete",
-                proposal_ids=merged_proposal_ids,
-                evidence_urls=merged_evidence_urls,
-                previous_theme_id=str(previous.get("previous_theme_id") or ""),
-            )
-        )
-
-    theme_id = classify_capability_theme(proposals)
-    catalog_entry = CAPABILITY_THEME_CATALOG.get(theme_id, DEFAULT_CAPABILITY_THEME)
-    return asdict(
-        CapabilityThemeWindow(
-            schema_version=1,
-            theme_id=theme_id,
-            title=str(catalog_entry["title"]),
-            capability_slice=str(catalog_entry["capability_slice"]),
-            started_at=now,
-            updated_at=now,
-            target_passes=target_passes,
-            planned_passes=1,
-            status="active" if target_passes > 1 else "complete",
-            proposal_ids=proposal_ids,
-            evidence_urls=evidence_urls,
-            previous_theme_id=previous_theme_id,
-        )
-    )
+    if previous_theme_id and previous.get("status") == "active" and previous_passes < previous_target:
+        theme_id, target_passes, passes = previous_theme_id, previous_target, previous_passes + 1
+        previous_theme_id = str(previous.get("previous_theme_id") or "")
+    else:
+        theme_id, passes = classify_capability_theme(proposals), 1
+        previous = {}
+    entry = CAPABILITY_THEME_CATALOG.get(theme_id, DEFAULT_CAPABILITY_THEME)
+    ids = (proposal.get("proposal_id") for proposal in proposals)
+    urls = (url for proposal in proposals for url in proposal.get("evidence_urls", []))
+    return asdict(CapabilityThemeWindow(
+        schema_version=1, theme_id=theme_id, previous_theme_id=previous_theme_id,
+        title=str(previous.get("title") or entry["title"]),
+        capability_slice=str(previous.get("capability_slice") or entry["capability_slice"]),
+        started_at=str(previous.get("started_at") or now), updated_at=now,
+        target_passes=target_passes, planned_passes=passes, status="active" if passes < target_passes else "complete",
+        proposal_ids=bounded_unique_strings(chain(previous.get("proposal_ids", []), ids)),
+        evidence_urls=bounded_unique_strings(chain(previous.get("evidence_urls", []), urls)),
+    ))
 
 
 def classify_capability_theme(proposals: list[dict[str, Any]]) -> str:
     """Classify proposals into a durable capability theme without calling an LLM."""
 
-    text = " ".join(
-        " ".join(
-            [
-                str(proposal.get("proposal_id") or ""),
-                str(proposal.get("kind") or ""),
-                str(proposal.get("summary") or ""),
-                str(proposal.get("implementation_scope") or ""),
-                str(proposal.get("validation_gate") or ""),
-                str(proposal.get("validation_task") or ""),
-            ]
-        ).lower()
-        for proposal in proposals
-    )
-    scores: dict[str, int] = {}
-    for theme_id, config in CAPABILITY_THEME_CATALOG.items():
-        scores[theme_id] = sum(1 for keyword in config["keywords"] if keyword in text)
+    fields = ("proposal_id", "kind", "summary", "implementation_scope", "validation_gate", "validation_task")
+    text = " ".join(str(proposal.get(key) or "") for proposal in proposals for key in fields).lower()
+    scores = {theme: sum(word in text for word in config["keywords"]) for theme, config in CAPABILITY_THEME_CATALOG.items()}
     best_theme_id, best_score = max(scores.items(), key=lambda item: item[1])
     if best_score <= 0:
         return "controller-capability-slice"
@@ -949,10 +961,18 @@ def parse_github_timestamp(value: str) -> datetime:
 def normalize_event(repo: str, raw: dict[str, Any]) -> GitHubEvent:
     kind = str(raw.get("type") or "UnknownEvent")
     event_id = str(raw.get("id") or f"{repo}:{kind}:{raw.get('created_at', '')}")
-    title, url, summary = _event_text(repo, kind, raw.get("payload") or {})
+    payload = raw.get("payload") or {}
+    title, url, summary = _event_text(repo, kind, payload)
+    comparison = ""
+    if kind == "PushEvent" and not summary and raw.get("public") is True:
+        base, head = payload.get("before"), payload.get("head")
+        if (all(isinstance(sha, str) and re.fullmatch("[0-9a-fA-F]{40}", sha) and int(sha, 16)
+                for sha in (base, head)) and base.lower() != head.lower()):
+            comparison = f"{base.lower()}...{head.lower()}"
+            url = f"{_repo_url(repo)}/compare/{comparison}"
     return GitHubEvent(
         id=event_id, repo=repo, kind=kind, created_at=str(raw.get("created_at") or ""),
-        actor=(raw.get("actor") or {}).get("login") or "", title=title, url=url, summary=summary,
+        actor=(raw.get("actor") or {}).get("login") or "", title=title, url=url, summary=summary, comparison=comparison,
     )
 
 
@@ -963,6 +983,7 @@ class InvalidEventArchive(ValueError):
 def read_event_archives(paths: list[Path], repos: list[str], state: GrowthState) -> list[GitHubEvent]:
     """Select unseen archived IDs without moving a live feed's scan or event timestamp."""
     wanted = {name.casefold(): name for name in repos}
+    reserved = {event.id for _, event in state.pending_pushes}
     selected: dict[str, tuple[datetime, GitHubEvent]] = {}
     for path in paths:
         line_number = 0
@@ -983,7 +1004,7 @@ def read_event_archives(paths: list[Path], repos: list[str], state: GrowthState)
                         raise ValueError("missing event type or timestamp")
                     event = normalize_event(repo, row)
                     when = parse_github_timestamp(event.created_at)
-                    if event.id not in state.seen_event_ids:
+                    if event.id not in state.seen_event_ids and event.id not in reserved:
                         selected.setdefault(event.id, (when, event))
         except (OSError, EOFError, zlib.error, ValueError, TypeError, KeyError, AttributeError) as error:
             raise InvalidEventArchive(f"Cannot read {path} near line {line_number}: {error}") from error
@@ -1465,33 +1486,17 @@ def clamp_llm_candidates_to_proposals(
 
 def push_pattern_evidence_for_signals(signals: list[GrowthSignal]) -> dict[str, Any] | None:
     """Merge push-pattern evidence from cited signals for interpreted proposals."""
-
-    evidences = [
-        evidence
-        for signal in signals
-        if (evidence := push_pattern_evidence_for_signal(signal)) is not None
-    ]
-    if not evidences:
+    rows = [row for signal in signals if (row := push_pattern_evidence_for_signal(signal)) is not None]
+    if not rows:
         return None
-    clusters = sorted(
-        {
-            str(cluster)
-            for evidence in evidences
-            for cluster in evidence.get("clusters", [])
-            if str(cluster).strip()
-        }
-    )
-    has_clear_test_evidence = all(bool(evidence.get("has_clear_test_evidence")) for evidence in evidences)
-    matched_text_hash = stable_push_message_hash(
-        json.dumps([evidence.get("matched_text_hash", "") for evidence in evidences], sort_keys=True)
-    )
+    clusters = sorted({cluster for row in rows for cluster in row["clusters"]})
+    tested = all(row["has_clear_test_evidence"] for row in rows)
     return {
-        "status": "ready" if clusters and has_clear_test_evidence else "evidence_gap",
+        **rows[0],
+        "status": "ready" if clusters and tested else "evidence_gap",
         "clusters": clusters,
-        "has_clear_test_evidence": has_clear_test_evidence,
-        "source": "push_commit_message_cluster",
-        "policy": "keep_push_patterns_only_when_commit_messages_include_clear_test_or_ci_evidence",
-        "matched_text_hash": matched_text_hash,
+        "has_clear_test_evidence": tested,
+        "matched_text_hash": stable_push_message_hash(json.dumps([row["matched_text_hash"] for row in rows])),
     }
 
 
@@ -2174,54 +2179,29 @@ def upstream_movement_evidence_for_signal(signal: GrowthSignal) -> dict[str, Any
 
 def build_upstream_movement_triage(items: list[dict[str, Any]]) -> dict[str, Any]:
     """Group low-detail PR/review/push movement before it can justify local code."""
-
     clusters: dict[str, dict[str, Any]] = {}
     low_detail_count = 0
-    specific_count = 0
+    item_count = 0
     for item in items:
-        if str(item.get("event_kind") or "") not in {"PullRequestEvent", *REVIEW_ACTIVITY_EVENT_KINDS, "PushEvent"}:
+        kind = str(item.get("event_kind") or "")
+        if kind not in PR_ACTIVITY_EVENT_KINDS and kind != "PushEvent":
             continue
-        classification = classify_upstream_movement_item(item)
-        key = classification["triage_key"]
-        cluster = clusters.setdefault(
-            key,
-            {
-                "key": key,
-                "branch": classification["branch"],
-                "merge_timing": classification["merge_timing"],
-                "subsystem": classification["subsystem"],
-                "event_kinds": [],
-                "item_ids": [],
-                "confirmation_level": classification["confirmation_level"],
-                "missing_details": [],
-            },
-        )
-        cluster["event_kinds"].append(str(item.get("event_kind") or ""))
+        details = classify_upstream_movement_item(item)
+        key = details["triage_key"]
+        if key not in clusters:
+            clusters[key] = {field: details[field] for field in ("branch", "merge_timing", "subsystem")}
+            clusters[key].update(key=key, event_kinds=set(), missing_details=set(), item_ids=[])
+        cluster = clusters[key]
+        cluster["event_kinds"].add(kind)
         cluster["item_ids"].append(str(item.get("item_id") or ""))
-        cluster["missing_details"].extend(classification["missing_details"])
-        if classification["confirmation_level"] == "low_detail":
-            low_detail_count += 1
-        else:
-            specific_count += 1
-
-    rendered_clusters = []
+        cluster["missing_details"].update(details["missing_details"])
+        low_detail_count += bool(details["missing_details"])
+        item_count += 1
     for cluster in clusters.values():
-        event_kinds = sorted(set(cluster["event_kinds"]))
-        missing_details = sorted(set(cluster["missing_details"]))
-        rendered_clusters.append(
-            {
-                "key": cluster["key"],
-                "branch": cluster["branch"],
-                "merge_timing": cluster["merge_timing"],
-                "subsystem": cluster["subsystem"],
-                "event_kinds": event_kinds,
-                "item_ids": cluster["item_ids"],
-                "item_count": len(cluster["item_ids"]),
-                "confirmation_level": "low_detail" if missing_details else "specific",
-                "missing_details": missing_details,
-            }
-        )
-    rendered_clusters.sort(key=lambda cluster: (-int(cluster["item_count"]), str(cluster["key"])))
+        cluster["event_kinds"] = sorted(cluster["event_kinds"])
+        cluster["missing_details"] = sorted(cluster["missing_details"])
+        cluster["confirmation_level"] = "low_detail" if cluster["missing_details"] else "specific"
+        cluster["item_count"] = len(cluster["item_ids"])
     return {
         "schema_version": 1,
         "policy": "group_pr_review_push_items_by_branch_timing_and_subsystem_before_promotion",
@@ -2230,8 +2210,8 @@ def build_upstream_movement_triage(items: list[dict[str, Any]]) -> dict[str, Any
             "or local failing test; low-detail clusters remain follow-up evidence."
         ),
         "low_detail_item_count": low_detail_count,
-        "specific_item_count": specific_count,
-        "clusters": rendered_clusters,
+        "specific_item_count": item_count - low_detail_count,
+        "clusters": sorted(clusters.values(), key=lambda cluster: (-cluster["item_count"], cluster["key"])),
     }
 
 
@@ -2241,26 +2221,19 @@ def classify_upstream_movement_item(item: dict[str, Any]) -> dict[str, Any]:
         for key in ("event_kind", "summary", "relevance_reason", "source_url")
     )
     lowered = text.lower()
-    branch = branch_from_upstream_movement_text(text)
-    merge_timing = merge_timing_from_upstream_movement_text(lowered)
-    subsystem = subsystem_from_upstream_movement_text(lowered)
-    missing_details: list[str] = []
-    if branch == "unknown":
-        missing_details.append("branch")
-    if merge_timing == "unknown":
-        missing_details.append("merge_timing")
-    if subsystem == "unknown":
-        missing_details.append("subsystem")
+    fields = {
+        "branch": branch_from_upstream_movement_text(text),
+        "merge_timing": merge_timing_from_upstream_movement_text(lowered),
+        "subsystem": subsystem_from_upstream_movement_text(lowered),
+    }
+    missing_details = [key for key, value in fields.items() if value == "unknown"]
     if upstream_movement_text_is_generic(lowered):
         missing_details.append("specific_title_or_body")
-    confirmation_level = "low_detail" if missing_details else "specific"
     return {
-        "branch": branch,
-        "merge_timing": merge_timing,
-        "subsystem": subsystem,
+        **fields,
         "missing_details": missing_details,
-        "confirmation_level": confirmation_level,
-        "triage_key": f"branch={branch}|timing={merge_timing}|subsystem={subsystem}",
+        "confirmation_level": "low_detail" if missing_details else "specific",
+        "triage_key": "branch={branch}|timing={merge_timing}|subsystem={subsystem}".format(**fields),
     }
 
 
@@ -2340,14 +2313,8 @@ _UPSTREAM_PR_COMPARE_MARKERS = (
 def attach_upstream_evidence_capability_step(digest: dict[str, Any]) -> dict[str, Any]:
     """Attach the operator-visible one-step capability translation for this digest."""
 
-    step = build_upstream_evidence_capability_step(
-        list(digest.get("proposals") or []),
-        theme_window=digest.get("capability_theme_window")
-        if isinstance(digest.get("capability_theme_window"), dict)
-        else {},
-        items=list(digest.get("items") or []),
-    )
-    digest["upstream_evidence_capability_step"] = step
+    digest["upstream_evidence_capability_step"] = build_upstream_evidence_capability_step(
+        list(digest.get("proposals") or []), theme_window=digest.get("capability_theme_window"))
     return digest
 
 
@@ -2377,14 +2344,10 @@ def build_upstream_evidence_capability_step(
             "reason": row["selection_reason"],
         }
         for row in candidate_rows
-        if row["route_class"]
-        in {
-            "privacy_boundary_review_only",
-            "offensive_boundary_review_only",
-        }
+        if row["route_class"] in {"privacy_boundary_review_only", "offensive_boundary_review_only"}
     ]
     if selected is None:
-        status = "no_proposals" if not candidate_rows else "no_selectable_local_step"
+        status = "no_proposals"
         selected_step = {
             "proposal_id": "",
             "route_class": "none",
@@ -2397,21 +2360,13 @@ def build_upstream_evidence_capability_step(
         }
     else:
         status = str(selected["status"])
-        selected_step = {
-            "proposal_id": selected["proposal_id"],
-            "route_class": selected["route_class"],
-            "capability_action": selected["capability_action"],
-            "local_lane": selected["local_lane"],
-            "validation_gate": selected["validation_gate"],
-            "requires_local_compare_before_draft": selected["requires_local_compare_before_draft"],
-            "autonomous_local_apply": selected["autonomous_local_apply_allowed"],
-            "selection_reason": selected["selection_reason"],
-        }
-        selected = {**selected, "selected": True}
+        selected_step = {key: selected[key] for key in (
+            "proposal_id", "route_class", "capability_action", "local_lane", "validation_gate",
+            "requires_local_compare_before_draft", "selection_reason",
+        )}
+        selected_step["autonomous_local_apply"] = selected["autonomous_local_apply_allowed"]
         for row in candidate_rows:
-            row["selected"] = row["proposal_id"] == selected_step["proposal_id"] and bool(
-                selected_step["proposal_id"]
-            )
+            row["selected"] = bool(selected["proposal_id"]) and row["proposal_id"] == selected["proposal_id"]
 
     return {
         "schema_version": 1,
@@ -2447,13 +2402,8 @@ def classify_upstream_evidence_capability_route(proposal: dict[str, Any]) -> dic
     implementation_scope = str(proposal.get("implementation_scope") or "").strip()
     validation_gate = str(proposal.get("validation_gate") or "").strip()
     risk_flags = sorted({str(flag) for flag in proposal.get("risk_flags", []) if str(flag).strip()})
-    evidence_url_hashes = sorted(
-        {
-            hashlib.sha256(str(url).strip().encode("utf-8")).hexdigest()[:16]
-            for url in proposal.get("evidence_urls", [])
-            if str(url).strip()
-        }
-    )
+    urls = (str(url).strip() for url in proposal.get("evidence_urls", []))
+    evidence_url_hashes = sorted({hashlib.sha256(url.encode("utf-8")).hexdigest()[:16] for url in urls if url})
     summary_text = " ".join(
         str(proposal.get(key) or "")
         for key in ("summary", "kind", "validation_task", "rationale", "recommended_action")
@@ -2467,32 +2417,26 @@ def classify_upstream_evidence_capability_route(proposal: dict[str, Any]) -> dic
 
     preflight = proposal_validation_preflight(proposal)
     autonomous_text = autonomous_local_apply_text(proposal)
-    autonomous_allowed = autonomous_text == "True" and preflight.get("status") == "ready"
+    local_lane = _local_lane_from_proposal_kind(kind)
 
     if "offensive-behavior" in risk_flags or validation_gate == "offensive-behavior-human-review":
         route_class = "offensive_boundary_review_only"
         capability_action = "retain_offensive_behavior_review_boundary"
         local_lane = "none"
-        requires_compare = False
         selection_reason = "offensive_behavior_remains_review_only"
         status = "blocked_by_safety_boundary"
-        autonomous_allowed = False
     elif "privacy-leakage" in risk_flags or validation_gate == "privacy-leakage-human-review":
         route_class = "privacy_boundary_review_only"
         capability_action = "retain_privacy_leakage_review_boundary"
         local_lane = "none"
-        requires_compare = False
         selection_reason = "privacy_leakage_remains_review_only"
         status = "blocked_by_safety_boundary"
-        autonomous_allowed = False
     elif risk_flags or implementation_scope == "risk_review_before_local_change":
         route_class = "risk_review"
         capability_action = "summarize_risk_pattern_as_reviewable_local_note"
         local_lane = "documentation" if kind in {"documentation", "docs"} else "test"
-        requires_compare = False
         selection_reason = "non_hard_risk_flags_require_reviewable_local_summary"
         status = "risk_review"
-        autonomous_allowed = False
     elif (
         any(marker in summary_text for marker in _UPSTREAM_PR_COMPARE_MARKERS)
         or upstream_status == "needs_triage"
@@ -2500,43 +2444,26 @@ def classify_upstream_evidence_capability_route(proposal: dict[str, Any]) -> dic
     ):
         route_class = "local_pr_compare_before_draft"
         capability_action = "compare_pull_request_approach_with_local_agent_behavior_before_draft"
-        local_lane = _local_lane_from_proposal_kind(kind)
-        requires_compare = True
         selection_reason = "weak_or_untitled_pull_request_evidence_requires_local_compare_before_draft"
         status = "compare_before_draft"
-        # Compare-before-draft is an operator-visible capability step, not an apply grant.
-        autonomous_allowed = False
     elif implementation_scope == "local_validation_candidate" and preflight.get("status") == "ready":
         route_class = "local_validation_ready"
         capability_action = "apply_one_local_validation_candidate"
-        local_lane = _local_lane_from_proposal_kind(kind)
-        requires_compare = False
         selection_reason = "confirmed_local_validation_candidate_ready"
         status = "ready"
     elif implementation_scope == "local_validation_candidate":
         route_class = "local_validation_gap"
         capability_action = "close_local_validation_gap_before_capability_apply"
-        local_lane = _local_lane_from_proposal_kind(kind)
-        requires_compare = upstream_status == "needs_triage"
         selection_reason = "local_validation_candidate_has_preflight_gaps"
         status = "validation_gap"
-        autonomous_allowed = False
-    elif implementation_scope == "reviewable_proposal_only" or kind in {"follow_up_issue", "no_action"}:
-        route_class = "follow_up_only"
-        capability_action = "preserve_follow_up_without_local_capability_apply"
-        local_lane = "none"
-        requires_compare = False
-        selection_reason = "proposal_is_follow_up_or_reviewable_only"
-        status = "follow_up_only"
-        autonomous_allowed = False
     else:
         route_class = "follow_up_only"
         capability_action = "preserve_follow_up_without_local_capability_apply"
-        local_lane = _local_lane_from_proposal_kind(kind)
-        requires_compare = False
         selection_reason = "no_mapped_local_capability_route"
         status = "follow_up_only"
-        autonomous_allowed = False
+        if implementation_scope == "reviewable_proposal_only" or kind in {"follow_up_issue", "no_action"}:
+            local_lane = "none"
+            selection_reason = "proposal_is_follow_up_or_reviewable_only"
 
     return {
         "proposal_id": proposal_id,
@@ -2550,8 +2477,8 @@ def classify_upstream_evidence_capability_route(proposal: dict[str, Any]) -> dic
         "evidence_url_hashes": evidence_url_hashes,
         "upstream_confirmation": upstream_confirmation,
         "upstream_movement_status": upstream_status,
-        "requires_local_compare_before_draft": requires_compare,
-        "autonomous_local_apply_allowed": autonomous_allowed,
+        "requires_local_compare_before_draft": route_class == "local_pr_compare_before_draft",
+        "autonomous_local_apply_allowed": route_class == "local_validation_ready" and autonomous_text == "True",
         "autonomous_local_apply_text": autonomous_text,
         "validation_preflight_status": str(preflight.get("status") or ""),
         "validation_gaps": list(preflight.get("validation_gaps") or []),
@@ -2566,9 +2493,6 @@ def select_upstream_evidence_capability_step(
 ) -> dict[str, Any] | None:
     """Pick one next local capability step from classified proposal rows."""
 
-    if not candidate_rows:
-        return None
-
     priority = {
         "local_validation_ready": 0,
         "local_pr_compare_before_draft": 1,
@@ -2578,25 +2502,14 @@ def select_upstream_evidence_capability_step(
         "privacy_boundary_review_only": 5,
         "offensive_boundary_review_only": 6,
     }
-    ranked = sorted(
-        candidate_rows,
-        key=lambda row: (
-            priority.get(str(row.get("route_class") or ""), 99),
-            str(row.get("proposal_id") or ""),
-        ),
-    )
-    selected = ranked[0]
-    # If the only rows are hard safety boundaries, still surface one retained boundary
-    # as the selected step so operators see an explicit non-apply outcome.
-    return selected
+    return min(candidate_rows, default=None,
+               key=lambda row: (priority.get(str(row.get("route_class") or ""), 99), str(row.get("proposal_id") or "")))
 
 
 def _local_lane_from_proposal_kind(kind: str) -> str:
     normalized = kind.strip().lower()
     if normalized in {"code_patch", "code", "patch"}:
         return "code_patch"
-    if normalized in {"test", "tests"}:
-        return "test"
     if normalized in {"documentation", "docs", "doc"}:
         return "documentation"
     if normalized in {"config", "configuration"}:
@@ -2606,15 +2519,12 @@ def _local_lane_from_proposal_kind(kind: str) -> str:
     return "test"
 
 
-def attach_evolution_route_surface(digest: dict[str, Any]) -> dict[str, Any]:
-    """Attach the operator-visible evolution route surface for this digest.
+def _metadata_map(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
-    The legacy skill_route_discovery lane pipeline is gone. The only surface a
-    digest can emit now is the compact Capability Compounder redirect: it
-    reports ledger readiness and points the supervisor next action at
-    capability prove/compose. When the ledger is not ready the same compact
-    surface reports ``not_ready`` instead of building skill-route lanes.
-    """
+
+def attach_evolution_route_surface(digest: dict[str, Any]) -> dict[str, Any]:
+    """Attach ledger readiness and the supervisor's next action to the digest."""
 
     from blackhole_agent.evolution_route import (
         build_skill_route_compounder_redirect_pipeline,
@@ -2625,9 +2535,7 @@ def attach_evolution_route_surface(digest: dict[str, Any]) -> dict[str, Any]:
     repo_path = Path(str(repo_hint)).resolve() if repo_hint else Path.cwd()
     surface = build_skill_route_compounder_redirect_pipeline(
         proposals=list(digest.get("proposals") or []),
-        theme_window=digest.get("capability_theme_window")
-        if isinstance(digest.get("capability_theme_window"), dict)
-        else {},
+        theme_window=_metadata_map(digest.get("capability_theme_window")),
         source_digest=str(digest.get("digest_id") or ""),
         repo_path=repo_path,
     )
@@ -2655,6 +2563,17 @@ def _search_notice(source: dict[str, Any]) -> str:
     if source.get("kind") == "github_deferred_search":
         return f"{source['search_error']} Polling the explicitly configured repositories."
     return ""
+
+
+def proposal_validation_lines(proposal: dict[str, Any], *, markdown: bool) -> Iterator[str]:
+    prefix = "  - " if markdown else "   "
+    for key in ("implementation_scope", "validation_gate", "validation_task"):
+        value = str(proposal.get(key) or "").strip()
+        if value:
+            label = key.replace("_", " ").capitalize()
+            if markdown and key != "validation_task":
+                value = f"`{value}`"
+            yield f"{prefix}{label}: {value}"
 
 
 def render_markdown_digest(digest: dict[str, Any]) -> str:
@@ -2702,6 +2621,8 @@ def render_markdown_digest(digest: dict[str, Any]) -> str:
         lines.extend(["### Event Fetch Warnings", ""])
         lines.extend(f"- `{error.get('repo', 'unknown')}`: {error.get('error', '')}" for error in warnings)
         lines.append("")
+    if waiting := digest.get("pending_push_comparisons"):
+        lines.extend([f"Waiting for commit comparisons on {waiting} push event(s).", ""])
     lines.extend(["## Sources", ""])
     for repo in digest["repositories"]:
         lines.append(f"- `{repo}`")
@@ -2743,19 +2664,11 @@ def render_markdown_digest(digest: dict[str, Any]) -> str:
                 f"  - Autonomous local apply: {autonomous_local_apply_text(proposal)}",
             ]
         )
-        implementation_scope = str(proposal.get("implementation_scope") or "").strip()
-        if implementation_scope:
-            lines.append(f"  - Implementation scope: `{implementation_scope}`")
-        validation_gate = str(proposal.get("validation_gate") or "").strip()
-        if validation_gate:
-            lines.append(f"  - Validation gate: `{validation_gate}`")
-        validation_task = str(proposal.get("validation_task") or "").strip()
-        if validation_task:
-            lines.append(f"  - Validation task: {validation_task}")
+        lines.extend(proposal_validation_lines(proposal, markdown=True))
     capability_step = digest.get("upstream_evidence_capability_step")
     if isinstance(capability_step, dict):
         lines.extend(["", "## Upstream Evidence Capability Step", ""])
-        selected = capability_step.get("selected_step") if isinstance(capability_step.get("selected_step"), dict) else {}
+        selected = _metadata_map(capability_step.get("selected_step"))
         lines.extend(
             [
                 f"- Status: `{capability_step.get('status', '')}`",
@@ -2787,16 +2700,8 @@ def render_markdown_digest(digest: dict[str, Any]) -> str:
     evolution_route = digest.get("evolution_route")
     if isinstance(evolution_route, dict) and evolution_route:
         lines.extend(["", "## Evolution Route", ""])
-        selected = (
-            evolution_route.get("selected_step")
-            if isinstance(evolution_route.get("selected_step"), dict)
-            else {}
-        )
-        compounder = (
-            evolution_route.get("capability_compounder")
-            if isinstance(evolution_route.get("capability_compounder"), dict)
-            else {}
-        )
+        selected = _metadata_map(evolution_route.get("selected_step"))
+        compounder = _metadata_map(evolution_route.get("capability_compounder"))
         lines.extend(
             [
                 f"- Status: `{evolution_route.get('status', '')}`",
@@ -2934,7 +2839,7 @@ def render_upstream_evidence_capability_step_lines(capability_step: dict[str, An
 
     if not capability_step:
         return []
-    selected = capability_step.get("selected_step") if isinstance(capability_step.get("selected_step"), dict) else {}
+    selected = _metadata_map(capability_step.get("selected_step"))
     lines = [
         "Upstream evidence capability step:",
         f"- Status: `{capability_step.get('status', '')}`",
@@ -2985,15 +2890,7 @@ def render_self_evolution_task(
                 f"   Autonomous local apply: {autonomous_local_apply_text(proposal)}",
             ]
         )
-        implementation_scope = str(proposal.get("implementation_scope") or "").strip()
-        if implementation_scope:
-            proposal_lines.append(f"   Implementation scope: {implementation_scope}")
-        validation_gate = str(proposal.get("validation_gate") or "").strip()
-        if validation_gate:
-            proposal_lines.append(f"   Validation gate: {validation_gate}")
-        validation_task = str(proposal.get("validation_task") or "").strip()
-        if validation_task:
-            proposal_lines.append(f"   Validation task: {validation_task}")
+        proposal_lines.extend(proposal_validation_lines(proposal, markdown=False))
     theme_lines = render_capability_theme_window_lines(capability_theme_window or {})
     capability_step_lines = render_upstream_evidence_capability_step_lines(
         upstream_evidence_capability_step or {}
@@ -3531,6 +3428,8 @@ def run_intake_once(
             batch.repos, signals, state=state, generated_at=generated_at, source=batch.source, memory=memory,
             digest_id_suffix=suffix,
         )
+        if state.pending_pushes:
+            digest["pending_push_comparisons"] = len(state.pending_pushes)
         if batch.failures and batch.source is None:
             digest["event_fetch_errors"] = batch.failures
         if validate_proposal_mode(proposal_mode) != "heuristic":
@@ -3610,7 +3509,6 @@ def _poll_events(
             continue
         selected = select_new_events(repo, raw, state, lookback_hours=lookback, poll_started_at=started,
                                      first_due_at=first_due)
-        update_state(state, selected)
         state.last_poll_at_by_repo[repo] = generated_at
         events.extend(selected)
         pending.pop(repo, None)
@@ -3623,8 +3521,47 @@ def _poll_events(
         batch.source["event_fetch_errors"] = batch.failures
     elif isinstance(retry, GitHubRateLimited):
         batch.retry_at = retry.retry_at
+    readable = set(batch.repos).difference(row["repo"] for row in batch.failures)
+    events = _resolve_pushes(github, state, events, readable, batch)
+    update_state(state, events)
     batch.events.extend(sorted(events, key=lambda event: parse_github_timestamp(event.created_at), reverse=True))
     return batch
+
+
+def _resolve_pushes(
+    github: GitHubEventsClient, state: GrowthState, events: list[GitHubEvent], readable: set[str], batch: EventBatch,
+) -> list[GitHubEvent]:
+    """Read feeds first, then spend a bounded number of core requests on outstanding pushes."""
+    waiting = {event.id: (scope, event) for scope, event in state.pending_pushes if event.id not in state.seen_event_ids}
+    ready: dict[str, GitHubEvent] = {}
+    can_compare = getattr(type(github), "compare_push", None) is not None
+    for event in events:
+        if event.comparison and event.id in waiting:
+            continue
+        if event.comparison and can_compare and (scope := github.push_scope(event)):
+            waiting[event.id] = (scope, event)
+        else:
+            ready.setdefault(event.id, event)
+    state.pending_pushes = []
+    retry_later = []
+    budget = 8
+    for scope, event in waiting.values():
+        if event.id in ready:
+            continue
+        if not budget or event.repo not in readable or not can_compare or github.push_scope(event) != scope:
+            state.pending_pushes.append((scope, event))
+            continue
+        budget -= 1
+        try:
+            ready[event.id] = github.compare_push(event)
+        except _RETRYABLE_GITHUB_ERRORS as error:
+            retry_later.append((scope, event))
+            if isinstance(error, GitHubRateLimited):
+                budget = 0
+                if batch.source is None:
+                    batch.retry_at = max(batch.retry_at, error.retry_at)
+    state.pending_pushes.extend(retry_later)
+    return list(ready.values())
 
 
 def _event_text(repo: str, kind: str, payload: dict[str, Any]) -> tuple[str, str, str]:
@@ -3659,7 +3596,7 @@ def _event_text(repo: str, kind: str, payload: dict[str, Any]) -> tuple[str, str
         messages = [_compact(commit.get("message") or "") for commit in commits if isinstance(commit, dict)]
         summary = "; ".join(message for message in messages if message)
         title = f"push to {ref or 'repository'}"
-        if messages:
+        if messages and messages[0]:
             title = f"{title}: {messages[0]}"
         url = _repo_url(repo)
         if len(commits) == 1 and isinstance(commits[0], dict) and commits[0].get("sha"):

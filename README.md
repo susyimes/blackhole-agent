@@ -120,6 +120,14 @@ uv run blackhole \
   --output-dir .blackhole-agent/github-growth
 ```
 
+When a public PushEvent omits commit messages, live polling compares its recorded
+before and head SHAs. The digest links to that exact range and displays the
+head commit's subject when both revisions match. Each poll reads feeds first,
+then requests up to eight comparisons. The cursor retains pending pushes across
+temporary API failures. Resume polling the same repository with the same API
+endpoint and credentials to finish them. Archive imports run offline and can
+still link directly to the recorded comparison. [GitHub Compare API](https://docs.github.com/en/rest/commits/commits#compare-two-commits)
+
 To recover missed public events, pass a local hourly file and the same output directory used for live polling. If live polling uses custom `--state` or `--memory` paths, pass those too. Hourly files are available from [GH Archive](https://www.gharchive.org/).
 
 ```bash
