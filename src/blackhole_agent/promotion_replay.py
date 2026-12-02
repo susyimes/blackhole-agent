@@ -20,6 +20,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
+from blackhole_agent.file_guard import replace_file
 from blackhole_agent.process_capture import run_captured_process
 from blackhole_agent.suite_inputs import file_digest
 from blackhole_agent.suite_shards import stalled_pytest_case
@@ -33,6 +34,7 @@ _PYTEST_LAUNCH = re.compile(
     r"""^\s*(?:uv\s+run\s+(?:(?:--locked|--frozen|--offline|--(?:extra|group)\s+\S+)\s+)*)?"""
     r"""(?:(?:"[^"]+"|'[^']+'|\S+)\s+-m\s+)?["']?(?:[^"'\s]+[/\\])?pytest(?:\.exe)?["']?(?=\s|$)""", re.I)
 _CHECKOUT_TIMEOUT = 15 * 60
+_BUNDLE_REF = "refs/blackhole-agent/replay/v1"
 
 
 def _project_path(name: str) -> bool:
@@ -73,9 +75,9 @@ def _replay_clone(repo: Path, deadline: float):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PYTHON"))
                and k not in {"VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST"}}
 
-        def git(*args, cwd=tree, timeout=120):
+        def git(*args, cwd=tree, timeout=120, input=None):
             result = run_captured_process(["git", "-c", "core.longpaths=true", *args], cwd=cwd, env=env,
-                                          timeout=min(timeout, deadline - time.monotonic()))
+                                          timeout=min(timeout, deadline - time.monotonic()), input=input)
             result.check_returncode()
             return result.stdout.strip()
 
@@ -438,6 +440,63 @@ def _unbound_snapshot(record: dict) -> tuple[dict, list[dict]]:
     return snapshot, replays
 
 
+def _bundle_tree(git, snapshot: dict, receipt_blob: str) -> str:
+    entries = [f"100644 blob {receipt_blob}\tturn.json"]
+    if "probe_blob" in snapshot:
+        blob = snapshot["probe_blob"]
+        if not isinstance(blob, str) or not _OBJECT_ID.fullmatch(blob):
+            raise ValueError("invalid archived probe object ID")
+        entries.append(f"100644 blob {blob}\tprobe")
+    return git("mktree", "-z", input=("\0".join(entries) + "\0").encode("ascii"))
+
+
+def _export_replay_bundle(repo: Path, record: dict, destination: Path) -> dict:
+    snapshot, replays = _unbound_snapshot(record)
+    baseline = snapshot["baseline_commit"]
+    # Give the candidate its original paths so Git can delta-compress it against
+    # the baseline. Its child holds the receipt and any separately retained probe.
+    receipt = {"milestone_gate": {"requested": True, "accepted": False, "validation_replay": replays}}
+    with _replay_clone(repo, float("inf")) as (_, _, git):
+        blob = git("hash-object", "-w", "--stdin", "--no-filters", input=json.dumps(receipt))
+        candidate = _replay_commit(git, snapshot["candidate_tree"], baseline)
+        tip = _replay_commit(git, _bundle_tree(git, snapshot, blob), candidate)
+        git("update-ref", _BUNDLE_REF, tip)
+        with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+            draft = Path(directory).resolve() / "replay.bundle"
+            git("bundle", "create", str(draft), _BUNDLE_REF, "^" + baseline, timeout=_CHECKOUT_TIMEOUT)
+            replace_file(draft, destination)
+    return {"ok": True, "bundle": str(destination), "baseline_commit": baseline,
+            "candidate_tree": snapshot["candidate_tree"]}
+
+
+@contextmanager
+def _replay_input(repo: Path, receipt: Path):
+    with receipt.open("rb") as stream:
+        bundled = stream.readline(32) in (b"# v2 git bundle\n", b"# v3 git bundle\n")
+        if not bundled:
+            stream.seek(0)
+            record = json.load(stream)
+    if not bundled:
+        yield repo, record
+        return
+    # Unbundle into a disposable object store that borrows the reviewer's baseline
+    # and repair commits. Its refs and fetched objects disappear after this replay.
+    with _replay_clone(repo, float("inf")) as (private, _, git):
+        heads = git("bundle", "unbundle", str(receipt.resolve()), timeout=_CHECKOUT_TIMEOUT).split()
+        if len(heads) != 2 or heads[1] != _BUNDLE_REF or not _OBJECT_ID.fullmatch(heads[0]):
+            raise ValueError("expected a Blackhole rejection replay bundle")
+        tip = heads[0]
+        blob = git("rev-parse", "--verify", tip + ":turn.json")
+        record = json.loads(git("cat-file", "blob", blob))
+        snapshot, _ = _unbound_snapshot(record)
+        parent = git("rev-parse", "--verify", tip + "^")
+        history = git("log", "-2", "--first-parent", "--format=%T %P", "--no-notes", "--no-show-signature", tip).split()
+        expected = [_bundle_tree(git, snapshot, blob), parent, snapshot["candidate_tree"], snapshot["baseline_commit"]]
+        if history != expected:
+            raise ValueError("bundle contents disagree with the rejection receipt")
+        yield private, record
+
+
 def _rejection_signature(run: dict) -> tuple | None:
     """Match the observed result, or the exit and final diagnostic of a crash."""
     code, outcome = run.get("exit_code"), run.get("outcome") or {}
@@ -783,81 +842,92 @@ def _isolate_context(node: str, selection: _CheckSelection, rows: list[tuple[str
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "",
                      repair_commit: str = "", order_node: str = "", run_deferred: bool = False,
-                     change_node: str = "", behavior_repair: str = "") -> dict[str, Any]:
-    """Recover recorded checks in private checkouts of their historical snapshots."""
-    repo = repo.resolve()
+                     change_node: str = "", behavior_repair: str = "", export_bundle: Path | None = None) -> dict[str, Any]:
+    """Recover recorded checks from a local receipt or a portable rejection bundle."""
     try:
         if repair_commit and not _OBJECT_ID.fullmatch(repair_commit):
             raise ValueError("repair verification requires a full Git commit ID and the original test selection")
-        if sum(map(bool, (order_node, isolate_node, repair_commit, behavior_repair, run_deferred, change_node))) > 1:
+        modes = (isolate_node, order_node, repair_commit, behavior_repair, run_deferred, change_node, export_bundle)
+        if sum(map(bool, modes)) > 1:
             raise ValueError("select one replay mode")
-        record = json.loads(receipt.read_text(encoding="utf-8-sig"))
-        context = candidate_tree = None
-        if run_deferred or behavior_repair or "milestone_gate" in record:
-            snapshot, replays = _unbound_snapshot(record)
-            if behavior_repair:
-                return _verify_behavior_repair(repo, snapshot, behavior_repair, timeout)
-            target_id, candidate_tree = snapshot["baseline_commit"], snapshot["candidate_tree"]
-            if run_deferred:
-                return _run_deferred_checks(repo, target_id, candidate_tree, replays, timeout)
-            if repair_commit:
-                return _verify_pytest_batch(repo, target_id, candidate_tree, repair_commit, replays, timeout)
-            context, checks = _unbound_context(replays, change_node)
-            candidate_id = target_id
-        else:
-            if isolate_node or order_node or repair_commit:
-                raise ValueError("isolation and repair verification require a rejected Unbound pytest receipt")
-            promotion = record["promotion_result"]
-            if change_node and promotion.get("promoted") is True:
-                raise ValueError("file isolation requires a rejected promotion")
-            checks = promotion["health_checks"]
-            target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
-        files = context.files if context else []
-        identity = {"files": files} if context else {"pass_id": record.get("pass_id")}
-        if change_node:
-            if "::" not in change_node or not (incident := _archived_call(checks, change_node)):
-                raise ValueError("expected the exact node ID of an archived pytest call failure")
-            row, report = incident
-            return {**identity, **_isolate_changes(repo, target_id, candidate_id, candidate_tree, change_node, row,
-                                                   context, timeout, report)}
-        failed = next((check for check in checks if check.get("returncode") or check.get("timed_out")), {})
-        if failed.get("command") in (["ruff", "check", "."], ["uv", "run", "ruff", "check", "."]):
-            with _checkout(repo, target_id, timeout) as old, _checkout(repo, candidate_id, timeout) as new:
-                before, after = (_observe_lint(*snapshot, timeout) for snapshot in (old, new))
-                return {"ok": True, **identity, "target": {"commit": target_id},
-                        "candidate": {"commit": candidate_id}, "cases": [],
-                        "lint": {"findings": _compare_lint(before, after, old[0], new[0])}}
-        archived_timeout = bool(context and failed.get("timed_out"))
-        if archived_timeout and (isolate_node or order_node):
-            raise ValueError("timeout replay requires the full module selection")
-        rows, original = _recorded_cases(checks, failed, files)
-        observe = partial(_observe, repo, candidate_id, timeout=timeout, candidate_tree=candidate_tree,
-                          watch_timeout=archived_timeout)
-        if isolate_node or order_node:
-            field = "test_order_isolation" if order_node else "module_isolation"
-            bounded = partial(observe, deadline=time.monotonic() + timeout)
-            isolation = _isolate_context(isolate_node or order_node, context, rows, bounded,
-                                         by_node=bool(order_node), original=original)
-            return {**identity, "candidate": {"tree": candidate_tree}, "cases": [], field: isolation,
-                    "ok": isolation["status"] not in {"inconclusive", "not_reproduced"}}
-        candidate = None
-        if not rows:
-            if context is None:
-                raise ValueError("no named pytest failures or supported Ruff check in the recorded summary")
-            # A quiet or truncated receipt may never have named the original failures.
-            # Run the candidate shard once and use its structured phase reports as selectors.
-            candidate = observe([], context=context)
-            rows = [(phase, node) for node, (_, phases) in candidate["cases"].items()
-                    for phase, observation in phases.items() if observation["status"] == "failed"]
-            if not rows:
-                return {"ok": False, **identity, "cases": [], "candidate": candidate,
-                        "error": candidate.get("error") or "no named pytest failures reproduced in the recorded shard"}
-        selections = list(dict.fromkeys(row for _, row in rows))
-        target = _observe(repo, target_id, selections, timeout, context=context, watch_timeout=archived_timeout)
-        candidate = candidate or observe(selections, context=context)
-        cases = _compare_cases(rows, target, candidate, original, archived_timeout=archived_timeout)
-        del target["cases"], candidate["cases"]
-        return {"ok": all(case["outcome"] != "inconclusive" for case in cases), **identity,
-                "target": target, "candidate": candidate, "cases": cases}
+        with _replay_input(repo.resolve(), receipt) as (source, record):
+            if export_bundle is not None:
+                if export_bundle.resolve() == receipt.resolve():
+                    raise ValueError("choose a bundle destination different from the input receipt")
+                return _export_replay_bundle(source, record, export_bundle)
+            return _diagnose(source, record, timeout, isolate_node=isolate_node, repair_commit=repair_commit,
+                             order_node=order_node, run_deferred=run_deferred, change_node=change_node,
+                             behavior_repair=behavior_repair)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": _error_detail(exc), "cases": []}
+
+
+def _diagnose(repo: Path, record: dict, timeout: float, *, isolate_node: str, repair_commit: str,
+              order_node: str, run_deferred: bool, change_node: str, behavior_repair: str) -> dict[str, Any]:
+    context = candidate_tree = None
+    if run_deferred or behavior_repair or "milestone_gate" in record:
+        snapshot, replays = _unbound_snapshot(record)
+        if behavior_repair:
+            return _verify_behavior_repair(repo, snapshot, behavior_repair, timeout)
+        target_id, candidate_tree = snapshot["baseline_commit"], snapshot["candidate_tree"]
+        if run_deferred:
+            return _run_deferred_checks(repo, target_id, candidate_tree, replays, timeout)
+        if repair_commit:
+            return _verify_pytest_batch(repo, target_id, candidate_tree, repair_commit, replays, timeout)
+        context, checks = _unbound_context(replays, change_node)
+        candidate_id = target_id
+    else:
+        if isolate_node or order_node or repair_commit:
+            raise ValueError("isolation and repair verification require a rejected Unbound pytest receipt")
+        promotion = record["promotion_result"]
+        if change_node and promotion.get("promoted") is True:
+            raise ValueError("file isolation requires a rejected promotion")
+        checks = promotion["health_checks"]
+        target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
+    files = context.files if context else []
+    identity = {"files": files} if context else {"pass_id": record.get("pass_id")}
+    if change_node:
+        if "::" not in change_node or not (incident := _archived_call(checks, change_node)):
+            raise ValueError("expected the exact node ID of an archived pytest call failure")
+        row, report = incident
+        return {**identity, **_isolate_changes(repo, target_id, candidate_id, candidate_tree, change_node, row,
+                                               context, timeout, report)}
+    failed = next((check for check in checks if check.get("returncode") or check.get("timed_out")), {})
+    if failed.get("command") in (["ruff", "check", "."], ["uv", "run", "ruff", "check", "."]):
+        with _checkout(repo, target_id, timeout) as old, _checkout(repo, candidate_id, timeout) as new:
+            before, after = (_observe_lint(*snapshot, timeout) for snapshot in (old, new))
+            return {"ok": True, **identity, "target": {"commit": target_id},
+                    "candidate": {"commit": candidate_id}, "cases": [],
+                    "lint": {"findings": _compare_lint(before, after, old[0], new[0])}}
+    archived_timeout = bool(context and failed.get("timed_out"))
+    if archived_timeout and (isolate_node or order_node):
+        raise ValueError("timeout replay requires the full module selection")
+    rows, original = _recorded_cases(checks, failed, files)
+    observe = partial(_observe, repo, candidate_id, timeout=timeout, candidate_tree=candidate_tree,
+                      watch_timeout=archived_timeout)
+    if isolate_node or order_node:
+        field = "test_order_isolation" if order_node else "module_isolation"
+        bounded = partial(observe, deadline=time.monotonic() + timeout)
+        isolation = _isolate_context(isolate_node or order_node, context, rows, bounded,
+                                     by_node=bool(order_node), original=original)
+        return {**identity, "candidate": {"tree": candidate_tree}, "cases": [], field: isolation,
+                "ok": isolation["status"] not in {"inconclusive", "not_reproduced"}}
+    candidate = None
+    if not rows:
+        if context is None:
+            raise ValueError("no named pytest failures or supported Ruff check in the recorded summary")
+        # A quiet or truncated receipt may never have named the original failures.
+        # Run the candidate shard once and use its structured phase reports as selectors.
+        candidate = observe([], context=context)
+        rows = [(phase, node) for node, (_, phases) in candidate["cases"].items()
+                for phase, observation in phases.items() if observation["status"] == "failed"]
+        if not rows:
+            return {"ok": False, **identity, "cases": [], "candidate": candidate,
+                    "error": candidate.get("error") or "no named pytest failures reproduced in the recorded shard"}
+    selections = list(dict.fromkeys(row for _, row in rows))
+    target = _observe(repo, target_id, selections, timeout, context=context, watch_timeout=archived_timeout)
+    candidate = candidate or observe(selections, context=context)
+    cases = _compare_cases(rows, target, candidate, original, archived_timeout=archived_timeout)
+    del target["cases"], candidate["cases"]
+    return {"ok": all(case["outcome"] != "inconclusive" for case in cases), **identity,
+            "target": target, "candidate": candidate, "cases": cases}

@@ -501,9 +501,11 @@ def run_suite_shards(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the unit suite in bounded, resumable shards.")
     parser.add_argument("--repo", default=".", help="repository root containing tests/")
-    parser.add_argument("--replay-promotion", type=Path, metavar="RECEIPT.json",
-                        help="replay failed promotion checks or an Unbound pytest shard at the recorded snapshots")
+    parser.add_argument("--replay-promotion", type=Path, metavar="RECEIPT_OR_BUNDLE",
+                        help="replay a promotion receipt or a portable Unbound rejection bundle")
     replay_mode = parser.add_mutually_exclusive_group()
+    replay_mode.add_argument("--export-replay-bundle", type=Path, metavar="FILE",
+                             help="write an incremental Git bundle for a reviewer with the recorded baseline")
     replay_mode.add_argument("--run-deferred", action="store_true",
                              help="run unstarted pytest and Ruff checks from a rejected turn on its candidate tree")
     replay_mode.add_argument("--isolate-pytest-modules", metavar="NODEID", default="",
@@ -528,7 +530,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     replay_options = dict(isolate_node=args.isolate_pytest_modules, order_node=args.isolate_pytest_order,
                           repair_commit=args.verify_pytest_repair, behavior_repair=args.verify_behavior_repair,
-                          change_node=args.isolate_changes, run_deferred=args.run_deferred)
+                          change_node=args.isolate_changes, run_deferred=args.run_deferred,
+                          export_bundle=args.export_replay_bundle)
     if args.replay_promotion is not None:
         from blackhole_agent.promotion_replay import replay_promotion
 

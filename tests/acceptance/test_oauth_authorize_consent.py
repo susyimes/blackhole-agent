@@ -1,3 +1,4 @@
+# replay-input: tests/acceptance/test_oauth_protected_resource.py
 """Acceptance probe: browser consent finishes GET /oauth/authorize without a header.
 
 GET /oauth/authorize currently auto-approves only when the operator sends
@@ -29,202 +30,18 @@ passed=false. Both outcomes exit 0 with JSON passed and nonempty observed.
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import secrets
-import subprocess
 import sys
 import tempfile
-import threading
-from base64 import urlsafe_b64encode
 from pathlib import Path
-from urllib import request as urlrequest
-from urllib.error import HTTPError, URLError
+from runpy import run_path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 PROBE_TEXT = "oauth-consent-5931c0a5"
 EXPECTED_REVERSE = PROBE_TEXT[::-1]
 REVERSE_ID = "capability.absorbed-text-reverser"
 OPERATOR = "operator-token-5931c0a5"
-
-_REVERSE_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
-
-
-def _pkce_s256(verifier: str) -> str:
-    digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    return urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-
-
-class _NoRedirect(urlrequest.HTTPRedirectHandler):
-    def http_error_302(self, req, fp, code, msg, headers):  # noqa: ANN001
-        raise urlrequest.HTTPError(req.full_url, code, msg, headers, fp)
-
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-
-def _request(
-    method: str,
-    url: str,
-    payload: dict | None = None,
-    *,
-    token: str | None = None,
-    form: dict[str, str] | None = None,
-    headers: dict[str, str] | None = None,
-    follow: bool = True,
-    timeout: int = 45,
-) -> tuple[int, object, dict[str, str]]:
-    data = None
-    extra = dict(headers or {})
-    if form is not None:
-        data = urlencode(form).encode("utf-8")
-        extra.setdefault("Content-Type", "application/x-www-form-urlencoded")
-    elif payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-        extra.setdefault("Content-Type", "application/json")
-        extra.setdefault("Accept", "application/json")
-    req = urlrequest.Request(url, data=data, method=method)
-    for key, value in extra.items():
-        req.add_header(key, value)
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    opener = urlrequest.build_opener() if follow else urlrequest.build_opener(_NoRedirect())
-    try:
-        with opener.open(req, timeout=timeout) as response:
-            captured = {key.lower(): value for key, value in response.headers.items()}
-            raw = response.read().decode("utf-8")
-            try:
-                parsed: object = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = raw
-            return response.status, parsed, captured
-    except HTTPError as exc:
-        captured = {key.lower(): value for key, value in (exc.headers.items() if exc.headers else [])}
-        try:
-            body = exc.read().decode("utf-8")
-        except Exception:
-            body = ""
-        try:
-            parsed = json.loads(body) if body else None
-        except json.JSONDecodeError:
-            parsed = body
-        return exc.code, parsed, captured
-    except (URLError, TimeoutError, OSError) as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}, {}
-
-
-def _ledger_entry(capability_id: str, name: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": name,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
-
-
-def _write_workspace(root: Path) -> None:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "pyproject.toml").write_text(
-        '[project]\nname = "probe-workspace"\nversion = "0.1.0"\n',
-        encoding="utf-8",
-    )
-    tool_dir = root / "capabilities" / "absorbed" / "text-reverser"
-    tool_dir.mkdir(parents=True, exist_ok=True)
-    (tool_dir / "tool.py").write_text(_REVERSE_TOOL, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "text-reverser",
-                "name": "probe text reverser",
-                "command": ["python", "tool.py"],
-                "requires": ["raw_text"],
-                "provides": ["reversed_text"],
-                "cases": [
-                    {"input": {"raw_text": "x"}, "expect": {"reversed_text": "x"}},
-                    {"input": {"raw_text": "y"}, "expect": {"reversed_text": "y"}},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "updated_at": "",
-                "capabilities": {REVERSE_ID: _ledger_entry(REVERSE_ID, "probe text reverser")},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def _read_ready_line(process: subprocess.Popen, sink: dict) -> None:
-    line = process.stdout.readline() if process.stdout is not None else ""
-    try:
-        sink["ready"] = json.loads(line)
-    except Exception:
-        sink["ready"] = None
-
-
-def _start_plane(
-    src_root: Path,
-    root: Path,
-    extra_args: list[str] | None = None,
-) -> tuple[subprocess.Popen, dict[str, object]]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(src_root)
-    env["PYTHONIOENCODING"] = "utf-8"
-    env.pop("BLACKHOLE_BUNDLE_IMPORT", None)
-    env.pop("BLACKHOLE_INVOCATION_TOKEN", None)
-    env.pop("BLACKHOLE_TOKEN_SCOPE", None)
-    command = [
-        sys.executable,
-        "-m",
-        "blackhole_agent.capability_service",
-        "serve",
-        "--port",
-        "0",
-        "--root",
-        str(root),
-    ]
-    if extra_args:
-        command.extend(extra_args)
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    sink: dict[str, object] = {}
-    reader = threading.Thread(target=_read_ready_line, args=(process, sink), daemon=True)
-    reader.start()
-    reader.join(timeout=60)
-    return process, sink
-
-
-def _stop_plane(process: subprocess.Popen) -> str:
-    process.kill()
-    try:
-        _out, err = process.communicate(timeout=10)
-    except Exception:
-        err = ""
-    return err if isinstance(err, str) else ""
 
 
 def main() -> dict[str, object]:
@@ -241,6 +58,12 @@ def main() -> dict[str, object]:
         return {"passed": False, "observed": observed}
 
     src_root = Path(service.__file__).resolve().parents[1]
+    fixture = run_path(str(src_root.parent / "tests/acceptance/test_oauth_protected_resource.py"))
+    _request = fixture["_request"]
+    _write_workspace = fixture["_write_workspace"]
+    _pkce_s256 = fixture["_pkce_s256"]
+    _start_plane = fixture["_start_plane"]
+    _stop_plane = fixture["_stop_plane"]
     with tempfile.TemporaryDirectory(prefix="oauth-consent-probe-") as directory:
         base = Path(directory)
         root = base / "repo"

@@ -832,6 +832,20 @@ keep both snapshots reachable across Git garbage collection using local
 `refs/blackhole-agent/rejected/` refs. The receipt lists the retained refs or records a retention
 error. Older receipts can be replayed while their Git objects are still available.
 
+To investigate a rejected Unbound turn on another machine, export a Git bundle while the
+author's repository still has the recorded objects. Copy the bundle to a clone containing
+the baseline commit and run the same replay command there.
+
+```bash
+uv run --extra dev python -m blackhole_agent.suite_shards --replay-promotion path/to/turn.json --export-replay-bundle invoice.bundle
+uv run --extra dev python -m blackhole_agent.suite_shards --replay-promotion invoice.bundle
+```
+
+The bundle carries the validation receipts, changes needed to reconstruct the rejected
+tree, and any separately retained acceptance probe. Replay uses a temporary object store.
+For repair verification, supply the repair commit in the receiving clone with the same
+`--verify-pytest-repair` or `--verify-behavior-repair` option used for a JSON receipt.
+
 If a validation batch ended before a check started, recover its result with
 
 ```bash
