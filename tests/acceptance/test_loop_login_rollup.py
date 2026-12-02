@@ -1,3 +1,4 @@
+# replay-input: tests/loop_login_fixtures.py
 """Acceptance probe: compaction leaves a durable merged rollup.
 
 A durable login-scrub audit trail whose long-gone tombstones are compacted
@@ -18,13 +19,15 @@ import json
 import os
 import sys
 import tempfile
-from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
+from runpy import run_path
 
 observed: dict[str, object] = {"family": "loop-login-rollup"}
 passed = False
 
 try:
+    from blackhole_agent import unbound
     from blackhole_agent.loop_login_audit import (
         login_audit_log_path,
         read_login_scrub_audit,
@@ -32,9 +35,6 @@ try:
     from blackhole_agent.loop_login_compact import (
         DEFAULT_COMPACT_RETENTION_DAYS,
         compact_login_audit_tombstones,
-    )
-    from blackhole_agent.loop_login_prune import (
-        DEFAULT_PRUNE_RETENTION_DAYS,
     )
     from blackhole_agent.loop_login_rollup import (
         LOGIN_AUDIT_ROLLUP_EVENT,
@@ -48,17 +48,18 @@ try:
         login_startup_launcher_path,
         login_startup_registration_path,
         login_startup_task_xml_path,
-        register_loop_restore_at_login,
-    )
-    from blackhole_agent.loop_login_tombstone import (
-        LOGIN_AUDIT_TOMBSTONE_EVENT,
     )
     from blackhole_agent.unbound import (
-        continuous_loop_lock_path,
         continuous_loop_state_path,
         pid_is_running,
         save_continuous_loop_state,
     )
+
+    fixture_path = Path(unbound.__file__).resolve().parents[2] / "tests/loop_login_fixtures.py"
+    fixtures = run_path(str(fixture_path))
+    seed = partial(fixtures["seed_orphaned_loop"], loop_id="acceptance-login-rollup",
+                   current_mission_id="unfinished-mission", last_error="retained diagnostic")
+    tombstone = fixtures["tombstone"]
 except Exception as error:  # pragma: no cover - baseline missing login rollup
     observed["error"] = type(error).__name__
     observed["detail"] = str(error)
@@ -66,70 +67,8 @@ except Exception as error:  # pragma: no cover - baseline missing login rollup
     raise SystemExit(0)
 
 
-class _Scheduler:
-    def __init__(self) -> None:
-        self.tasks: dict[str, dict] = {}
-
-    @staticmethod
-    def _key(payload: dict) -> str:
-        return f"{payload.get('name') or ''}|{payload.get('repo_path') or ''}"
-
-    def __call__(self, payload: dict) -> dict:
-        action = payload.get("action")
-        if action == "list":
-            return {
-                "backend": "acceptance",
-                "listed": True,
-                "tasks": [dict(task) for task in self.tasks.values()],
-            }
-        key = self._key(payload)
-        if action == "unschedule":
-            self.tasks.pop(key, None)
-            return {"backend": "acceptance", "unscheduled": True}
-        self.tasks[key] = dict(payload)
-        return {"backend": "acceptance", "applied": True}
-
-
-def _seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
-    path = continuous_loop_state_path(repo)
-    save_continuous_loop_state(
-        path,
-        {
-            "loop_id": "acceptance-login-rollup",
-            "status": status,
-            "pid": pid,
-            "orphaned_from_status": "running_mission" if status == "orphaned" else "",
-            "current_mission_id": "unfinished-mission",
-            "current_state_path": str(repo / "mission.json"),
-            "last_error": "retained diagnostic",
-            "stop_reason": "controller_process_missing" if status == "orphaned" else "operator_stop",
-        },
-    )
-    return path
-
-
-def _aged_iso(days: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
-
-
-def _tombstone(task_name: str, repo_path: str, *, pruned_days: int) -> dict:
-    return {
-        "schema_version": 1,
-        "event": LOGIN_AUDIT_TOMBSTONE_EVENT,
-        "tombstone": True,
-        "task_name": task_name,
-        "repo_path": repo_path,
-        "reason": "registration_gone",
-        "aged_out_scrubbed_at": _aged_iso(pruned_days + DEFAULT_PRUNE_RETENTION_DAYS),
-        "pruned_at": _aged_iso(pruned_days),
-        "retention_days": DEFAULT_PRUNE_RETENTION_DAYS,
-    }
-
-
 try:
-    dead_pid = 1_000_281
-    while pid_is_running(dead_pid):
-        dead_pid += 2
+    dead_pid = fixtures["fresh_dead_pid"](1_000_281)
     live_pid = os.getpid()
     starts: list[int] = []
 
@@ -147,19 +86,9 @@ try:
     live_ok = False
 
     with tempfile.TemporaryDirectory(prefix="accept-login-rollup-", ignore_cleanup_errors=True) as tmp:
-        parent = Path(tmp)
-        orphan = parent / "orphan-repo"
-        orphan.mkdir()
-        (orphan / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        _seed_orphaned(orphan, pid=dead_pid)
-        surviving = parent / "surviving-repo"
-        surviving.mkdir()
-        (surviving / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        state_path = _seed_orphaned(surviving, pid=live_pid, status="running_mission")
-        continuous_loop_lock_path(surviving).write_text(f"{live_pid}\n", encoding="utf-8")
-        scheduler = _Scheduler()
-        register_loop_restore_at_login(orphan, scheduler=scheduler)
-        register_loop_restore_at_login(surviving, scheduler=scheduler)
+        pair = fixtures["ScheduledLoginPair"](Path(tmp), seed, dead_pid)
+        orphan, surviving = pair.orphan, pair.survivor
+        scheduler, state_path = pair.scheduler, pair.state_path
         surviving_launcher = login_startup_launcher_path(surviving)
         surviving_xml = login_startup_task_xml_path(surviving)
         surviving_registration = load_login_startup_registration(surviving)
@@ -168,11 +97,11 @@ try:
 
         audit_path = login_audit_log_path(orphan_audit_root)
         audit_path.write_text(
-            json.dumps(_tombstone("ancient-a", str(orphan), pruned_days=DEFAULT_COMPACT_RETENTION_DAYS + 40), sort_keys=True)
+            json.dumps(tombstone("ancient-a", repo_path=str(orphan), pruned_days=DEFAULT_COMPACT_RETENTION_DAYS + 40), sort_keys=True)
             + "\n"
-            + json.dumps(_tombstone("ancient-b", str(orphan), pruned_days=DEFAULT_COMPACT_RETENTION_DAYS + 10), sort_keys=True)
+            + json.dumps(tombstone("ancient-b", repo_path=str(orphan), pruned_days=DEFAULT_COMPACT_RETENTION_DAYS + 10), sort_keys=True)
             + "\n"
-            + json.dumps(_tombstone("recent-task", str(orphan), pruned_days=90), sort_keys=True)
+            + json.dumps(tombstone("recent-task", repo_path=str(orphan), pruned_days=90), sort_keys=True)
             + "\n",
             encoding="utf-8",
         )
@@ -190,7 +119,7 @@ try:
         with audit_path.open("a", encoding="utf-8") as handle:
             handle.write(
                 json.dumps(
-                    _tombstone("ancient-c", str(orphan), pruned_days=DEFAULT_COMPACT_RETENTION_DAYS + 5),
+                    tombstone("ancient-c", repo_path=str(orphan), pruned_days=DEFAULT_COMPACT_RETENTION_DAYS + 5),
                     sort_keys=True,
                 )
                 + "\n"

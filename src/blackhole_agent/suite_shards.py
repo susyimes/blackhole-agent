@@ -1,8 +1,8 @@
 """Run bounded pytest shards and resume passes against the same working inputs.
 
-Shared inputs include tracked and nonignored files in Git, or project files in
-a standalone suite. Top-level tests are checked by name and by the bytes each
-shard used. Workers without import evidence depend on all top-level tests.
+Shared inputs include the pytest interpreter's installed distribution records
+and tracked, nonignored, or standalone project files. Workers without import
+evidence depend on all top-level tests.
 On a collection interruption, a serial worker can re-import surviving modules.
 Previously entered test cases keep their original positions across retries.
 Use --no-resume for external state.
@@ -173,6 +173,40 @@ def resolve_pytest_command() -> tuple[list[str], str]:
     version = f"{sys.version_info.major}.{sys.version_info.minor}"
     launcher = [uv, "run", "--python", version, "--with", _locked_pytest_spec(), "--no-project"]
     return [*launcher, "--", "python", "-m", "pytest"], "uv-ephemeral"
+
+
+_PYTEST_RUNTIME = """
+import hashlib
+import json
+import sys
+from importlib.metadata import distributions
+from pathlib import PurePath
+
+prefix = PurePath(sys.prefix)
+
+def location(path):
+    # uv may create a new empty launcher prefix for each invocation.
+    value = PurePath(path)
+    return ("prefix", str(value.relative_to(prefix))) if value.is_relative_to(prefix) else ("external", path)
+
+fields = ("METADATA", "PKG-INFO", "RECORD", "entry_points.txt", "direct_url.json")
+installed = sorted(
+    (location(str(dist.locate_file(""))), *(dist.read_text(field) or "" for field in fields))
+    for dist in distributions()
+)
+identity = (location(sys.executable), sys.base_prefix, sys.version, sys.flags, list(map(location, sys.path)), installed)
+print(hashlib.sha256(json.dumps(identity).encode("ascii")).hexdigest())
+"""
+
+
+def _pytest_runtime(pytest_command: Sequence[str], root: Path, env: dict[str, str]) -> str:
+    # Use the actual launcher so an ephemeral uv environment is observed as well.
+    result = run_captured_process([*pytest_command[:-2], "-c", _PYTEST_RUNTIME], cwd=root, env=env,
+                                  timeout=PYTEST_PREFLIGHT_TIMEOUT)
+    fingerprint = result.stdout.strip().rpartition("\n")[2]
+    if result.returncode or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        raise ValueError("could not observe the selected pytest environment")
+    return fingerprint
 
 
 class _CaseWatch:
@@ -382,8 +416,9 @@ def run_suite_shards(
 
     def snapshot():
         try:
-            return suite_inputs(root, ledger_file)
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            shared, tests = suite_inputs(root, ledger_file)
+            return (shared, _pytest_runtime(pytest_command, root, env)), tests
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             errors.append(str(exc))
             return None
 
@@ -393,7 +428,7 @@ def run_suite_shards(
     shards = shard_files(files, shard_count, weights=weights)
     settings = {k: v for k, v in env.items() if k.startswith("PYTEST_") or k == "PYTHONPATH"}
     # Adding a module can satisfy an optional import that previously found nothing.
-    identity = [initial[0] if initial else None, sorted(test_hashes), str(root), sys.platform, sys.version,
+    identity = [initial[0] if initial else None, sorted(test_hashes), str(root), sys.platform,
                 pytest_runner, pytest_command, settings]
     if case_timeout is not None:
         identity.append(case_timeout)
@@ -434,7 +469,7 @@ def run_suite_shards(
                 continue
             if snapshot() != initial:
                 entry["status"] = "inputs_changed"
-                errors.append("checkout inputs changed during the suite run")
+                errors.append("checkout or pytest environment changed during the suite run")
                 break
             if result is not None:
                 saved = dict(result, context=context)
