@@ -63,25 +63,8 @@ def hygiene_registration_path(repo_path: Path, output_dir: Path | None = None) -
     return hygiene_root(repo_path, output_dir) / REGISTRATION_NAME
 
 
-def hygiene_task_xml_path(repo_path: Path, output_dir: Path | None = None) -> Path:
-    return hygiene_root(repo_path, output_dir) / TASK_XML_NAME
-
-
-def hygiene_launcher_path(repo_path: Path, output_dir: Path | None = None) -> Path:
-    return hygiene_root(repo_path, output_dir) / LAUNCHER_NAME
-
-
-def hygiene_state_path(repo_path: Path, output_dir: Path | None = None) -> Path:
-    return hygiene_root(repo_path, output_dir) / STATE_NAME
-
-
 def hygiene_report_path(repo_path: Path, output_dir: Path | None = None) -> Path:
     return hygiene_root(repo_path, output_dir) / REPORT_NAME
-
-
-def build_hygiene_command(repo_path: Path, output_dir: Path | None = None) -> list[str]:
-    launcher = hygiene_launcher_path(repo_path, output_dir)
-    return [sys.executable, "-I", str(launcher)]
 
 
 def render_hygiene_launcher(repo_path: Path, output_dir: Path) -> str:
@@ -120,7 +103,7 @@ def build_hygiene_registration(repo_path: Path, output_dir: Path | None = None) 
         "trigger": HYGIENE_TRIGGER,
         "enabled": True,
         "helper": HYGIENE_HELPER,
-        "command": build_hygiene_command(repo, output_dir),
+        "command": [sys.executable, "-I", str(resolved_output / LAUNCHER_NAME)],
         "repo_path": str(repo),
         "hygiene_dir": str(resolved_output),
         "multiple_instances": "ignore_new",
@@ -141,10 +124,9 @@ def schedule_acceptance_hygiene(
 
     repo = Path(repo_path)
     spec = build_hygiene_registration(repo, output_dir)
-    registration_path = hygiene_registration_path(repo, output_dir)
-    xml_path = hygiene_task_xml_path(repo, output_dir)
-    launcher_path = hygiene_launcher_path(repo, output_dir)
-    atomic_write_text(durable_write_path(launcher_path), render_hygiene_launcher(repo, registration_path.parent.parent))
+    directory = Path(spec["hygiene_dir"])
+    registration_path, xml_path, launcher_path = (directory / name for name in (REGISTRATION_NAME, TASK_XML_NAME, LAUNCHER_NAME))
+    atomic_write_text(durable_write_path(launcher_path), render_hygiene_launcher(repo, directory.parent))
     atomic_write_text(durable_write_path(xml_path), render_hygiene_task_xml(spec))
     recorded = {
         **spec,
@@ -170,11 +152,20 @@ def run_acceptance_hygiene(
     """Compare the live sweep with prior green observations and reproduce regressions in Git."""
 
     repo = Path(repo_path).resolve()
-    state_path = hygiene_state_path(repo, output_dir)
+    directory = hygiene_root(repo, output_dir)
+    state_path, report_path = directory / STATE_NAME, directory / REPORT_NAME
+    progress = durable_write_path(directory / "sweep-progress.jsonl")
     target = durable_write_path(state_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with file_guard(target):
-        return _run_sweep(repo, state_path, hygiene_report_path(repo, output_dir), timeout)
+        for _ in range(3):
+            try:
+                return _run_sweep(repo, state_path, report_path, progress, timeout)
+            except _SweepCheckoutChanged:
+                progress.unlink(missing_ok=True)
+    return {"ok": False, "ran": True, "action": "acceptance_hygiene", "retryable": True,
+            "error": "checkout changed during successive acceptance sweeps",
+            "report_path": str(report_path), "state_path": str(state_path)}
 
 
 def _sweep_progress(stream: BinaryIO, scope: str, completed: str) -> tuple[str, dict[str, Any]]:
@@ -201,7 +192,7 @@ def _sweep_progress(stream: BinaryIO, scope: str, completed: str) -> tuple[str, 
 
 
 class _SweepCheckoutChanged(Exception):
-    """Saved observations cannot be combined with the live checkout."""
+    """The sweep can no longer describe the checkout that it started from."""
 
 
 def _resume_sweep(repo: Path, output: Path, progress: Path, head: str, timeout: int, completed: str) -> dict[str, Any]:
@@ -227,29 +218,22 @@ def _resume_sweep(repo: Path, output: Path, progress: Path, head: str, timeout: 
             return row
 
         sweep = acceptance_sweep.sweep_acceptance_probes(repo, timeout=timeout, observe=observe)
-        if checkout_state(repo, output) != (head, True):
-            raise _SweepCheckoutChanged
     return {**sweep, "sweep_id": sweep_id, "resumed": resumed}
 
 
-def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) -> dict[str, Any]:
-    state = _read_json(state_path) or {"schema_version": SCHEMA_VERSION, "green": {}}
+def _run_sweep(repo: Path, state_path: Path, report_path: Path, progress: Path, timeout: int) -> dict[str, Any]:
+    state = _read_json(state_path) or {}
     baseline = state.get("green") if isinstance(state.get("green"), dict) else {}
-
-    progress = durable_write_path(state_path.with_name("sweep-progress.jsonl"))
-    start_head, start_clean = checkout_state(repo, state_path.parent)
-    sweep = None
-    if start_clean:
-        try:
-            sweep = _resume_sweep(repo, state_path.parent, progress, start_head, timeout, state.get("completed_sweep", ""))
-        except _SweepCheckoutChanged:
-            start_head, start_clean = checkout_state(repo, state_path.parent)
-    head, clean = start_head, start_clean
-    if sweep is None:
+    output = state_path.parent
+    head, clean = checkout_state(repo, output)
+    if clean:
+        sweep = _resume_sweep(repo, output, progress, head, timeout, state.get("completed_sweep", ""))
+    else:
         progress.unlink(missing_ok=True)
         sweep = acceptance_sweep.sweep_acceptance_probes(repo, timeout=timeout)
-        head, clean = checkout_state(repo, state_path.parent)
-    stable = bool(head) and head == start_head
+    if checkout_state(repo, output) != (head, clean):
+        raise _SweepCheckoutChanged
+
     deadline = time.monotonic() + timeout
     regressions: list[dict[str, Any]] = []
     green_now: dict[str, Any] = dict(baseline)
@@ -265,12 +249,12 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) ->
         verdict = record["status"]
         if verdict == "met":
             green_now[name] = {"last_green_at": utc_now_iso(), "observed": record["observed"],
-                               "commit": head if stable and clean and start_clean else anchor}
+                               "commit": head if clean else anchor}
             continue
         regression = {"name": name, "verdict": verdict, "exit_code": record["exit_code"],
                       "previously_green": name in baseline, "error": record["error"]}
         crash = crash_signature(record)
-        if anchor and stable and (verdict == "unmet" or crash is not None):
+        if anchor and head and (verdict == "unmet" or crash is not None):
             regression["history"] = bisect_regression(
                 repo, record["path"], anchor, head, timeout=timeout, deadline=deadline, crash=crash,
             )
@@ -282,7 +266,9 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) ->
         "action": "acceptance_hygiene",
         "ran": True,
         "ran_at": utc_now_iso(),
-        "repo_path": str(repo.resolve()),
+        "repo_path": str(repo),
+        "checkout_commit": head or None,
+        "checkout_clean": clean,
         "ok": ok,
         "regressions": regressions,
         "regression_count": len(regressions),
@@ -293,6 +279,8 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) ->
         "resumed_probes": sweep.get("resumed", 0),
         "probes": sweep.get("probes") or [],
     }
+    if checkout_state(repo, output) != (head, clean):
+        raise _SweepCheckoutChanged
     atomic_write_json(durable_write_path(report_path), report, ensure_ascii=True)
     atomic_write_json(durable_write_path(state_path), {
         "schema_version": SCHEMA_VERSION, "updated_at": utc_now_iso(), "green": green_now, "last_ok": ok,
@@ -407,19 +395,15 @@ def builtin_acceptance_hygiene_proof() -> dict[str, Any]:
         _write_probe(flaky, green=True)
         unregistered = dispatch_acceptance_hygiene(repo)
         checks["unregistered_dispatch_skips"] = matches(unregistered, ran=False, scheduled=False, skip_reason="not_registered")
-        applied: list[str] = []
-
-        def scheduler(registration: dict[str, Any]) -> dict[str, Any]:
-            applied.append(str(registration.get("name") or ""))
-            return {"backend": "proof", "applied": True}
-
-        scheduled = schedule_acceptance_hygiene(repo, scheduler=scheduler)
+        scheduled = schedule_acceptance_hygiene(
+            repo, scheduler=lambda spec: {"backend": "proof", "applied": spec["name"] == HYGIENE_TASK_NAME},
+        )
         xml_text = durable_read_path(Path(scheduled["task_xml_path"])).read_text(encoding="utf-8")
         launcher = durable_read_path(Path(scheduled["launcher_path"])).read_text(encoding="utf-8")
         checks["registration_schedules_daily_sweep"] = (
             matches(scheduled, scheduled=True, ran=False, enabled=True, trigger=HYGIENE_TRIGGER, helper=HYGIENE_HELPER)
             and all(marker in xml_text for marker in ("<CalendarTrigger>", "ScheduleByDay", "IgnoreNew"))
-            and HYGIENE_HELPER.split(":")[-1] in launcher and applied == [HYGIENE_TASK_NAME]
+            and HYGIENE_HELPER.split(":")[-1] in launcher and scheduled["applied"]
         )
 
         first = dispatch_acceptance_hygiene(repo)
@@ -462,17 +446,17 @@ def builtin_acceptance_hygiene_proof() -> dict[str, Any]:
     )
     checks["no_skill_route"] = not legacy_pipeline_was_used()
 
-    ok = all(checks.values())
-    if ok:
+    failed = [name for name, passed in checks.items() if not passed]
+    if not failed:
         ensure_acceptance_hygiene_capability()
     return {
-        "ok": ok,
+        "ok": not failed,
         "action": "acceptance_hygiene",
         "checks": checks,
-        "passed_count": sum(1 for value in checks.values() if value),
+        "passed_count": len(checks) - len(failed),
         "check_count": len(checks),
         "used_skill_route_discovery": legacy_pipeline_was_used(),
         "mission_goal": ACCEPTANCE_HYGIENE_GOAL,
         "done_when": ACCEPTANCE_HYGIENE_DONE_WHEN,
-        "failed": [name for name, value in checks.items() if not value],
+        "failed": failed,
     }

@@ -1,3 +1,4 @@
+# replay-input: tests/acceptance/test_promotion_locked_dependencies.py
 """Find the release that changed an invoice using the scheduled report from a real Git repository."""
 
 import json
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from runpy import run_path
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree
 
@@ -41,28 +43,11 @@ def observe(scratch):
     from blackhole_agent.durable_state import durable_read_path
     from blackhole_agent.loop_acceptance_hygiene import HYGIENE_TASK_NAME, dispatch_acceptance_hygiene, schedule_acceptance_hygiene
 
-    repo, output = scratch / "shop checkout", scratch / "nightly jobs & reports"
-    repo.mkdir()
-    timestamp = "2000-01-01T00:00:00Z"
-
-    def git(*args):
-        return subprocess.check_output(
-            ["git", "-c", "user.name=Shop", "-c", "user.email=shop@example.invalid",
-             "-c", "commit.gpgSign=false", "-c", "core.hooksPath=.no-hooks", *args],
-            cwd=repo, stderr=subprocess.PIPE, timeout=15,
-            env={**os.environ, "GIT_AUTHOR_DATE": timestamp, "GIT_COMMITTER_DATE": timestamp},
-        )
-
-    def commit(label):
-        git("add", ".")
-        git("commit", "-qm", label)
-        return git("rev-parse", "HEAD").decode().strip()
-
-    def local_state():
-        return [git(*args) for args in (("rev-parse", "HEAD"), ("for-each-ref",), ("diff", "--cached"),
-                                        ("diff",), ("status", "--porcelain", "-z", "--untracked-files=all"))]
-
-    git("init", "-qb", "releases")
+    source = Path(hygiene.__file__).resolve().parents[1]
+    helpers = source.parent / "tests" / "acceptance" / "test_promotion_locked_dependencies.py"
+    fixture = run_path(str(helpers))["PromotionFixture"](scratch, checkout="shop checkout")
+    repo, output = fixture.repo, scratch / "nightly jobs & reports"
+    git, commit = fixture.git, fixture.commit
     probes = repo / "tests" / "acceptance"
     probes.mkdir(parents=True)
     (repo / "src").mkdir()
@@ -76,7 +61,6 @@ def observe(scratch):
     commit("open shop")
     scheduler = Mock(return_value={"backend": "fixture", "applied": True})
     scheduled = schedule_acceptance_hygiene(repo, output, scheduler=scheduler)
-    source = Path(hygiene.__file__).resolve().parents[1]
     interrupt = [sys.executable, "-I", "-c", INTERRUPT, str(source), scheduled["launcher_path"]]
     order_log = Path(os.environ["BLACKHOLE_TEST_ORDER_LOG"])
 
@@ -129,7 +113,7 @@ def observe(scratch):
             commit("change rate on topic branch")
             git("switch", "-q", "-")
             git("merge", "--no-ff", "-qm", "publish changed rate", "change-standard-rate")
-            releases.append(git("rev-parse", "HEAD").decode().strip())
+            releases.append(git("rev-parse", "HEAD"))
         else:
             releases.append(commit(f"publish catalog {edition}"))
     (rates / "local").write_text("12")
@@ -137,7 +121,7 @@ def observe(scratch):
     (rates / "local").write_text("24")
     (rates / "draft").write_text("draft feed error")
     (repo / "draft.txt").write_text("operator's next catalog")
-    before = local_state()
+    before = fixture.state()
     task = ElementTree.parse(scheduled["task_xml_path"])
     executable = task.findtext(".//{*}Exec/{*}Command")
     arguments = task.findtext(".//{*}Exec/{*}Arguments")
@@ -185,7 +169,7 @@ def observe(scratch):
         "other_crash_bounds_release": crash_gap.get("candidates") == releases[3:6] and crash_gap.get("first_bad") is None
         and "temporary feed error" in crash_gap.get("samples", {}).get(releases[3], {}).get("error", ""),
         "draft_crash_unattributed": crash_draft.get("status") == "bad_endpoint_passed" and crash_draft.get("first_bad") is None,
-        "operator_edits_preserved": local_state() == before and (repo / "draft.txt").read_text() == "operator's next catalog",
+        "operator_edits_preserved": fixture.state() == before and (repo / "draft.txt").read_text() == "operator's next catalog",
     }
     for path in rates.iterdir():
         path.write_text("8")
@@ -209,11 +193,53 @@ def observe(scratch):
     commit("restore local invoice check")
     restored = dispatch_acceptance_hygiene(repo, output)
     checks["restored_check_clears_finding"] = restored["ok"] and restored["sweep"]["met"] == len(regions) and not restored["regressions"]
+
+    def advance_during_sweep(count):
+        editions = iter(range(count))
+        published = []
+
+        def advance(probe, **options):
+            row = original(probe, **options)
+            if (edition := next(editions, None)) is not None:
+                for region in ("crashing", "standard"):
+                    (rates / region).write_text(str(12 + edition * 4))
+                published.append(commit(f"publish invoice rates {edition}"))
+            return row
+
+        with patch.object(acceptance_sweep, "run_probe", advance):
+            return dispatch_acceptance_hygiene(repo, output), published
+
+    def release_observations(sweep):
+        return {Path(row["path"]).stem: row["observed"]["cents"] for row in sweep.get("probes", [])}
+
+    caught_up, published = advance_during_sweep(2)
+    caught_up_totals = release_observations(caught_up)
+    culprits = {row["name"]: row.get("history", {}).get("first_bad") for row in caught_up.get("regressions", [])}
+    changed_regions = {"test_crashing", "test_standard"}
+    checks["release_advance_keeps_one_revision"] = (
+        len(published) == 2 and caught_up.get("checkout_commit") == published[-1]
+        and {name: caught_up_totals.get(name) for name in changed_regions} == dict.fromkeys(changed_regions, 1450)
+        and culprits == dict.fromkeys(changed_regions, published[0])
+    )
+    state_file = durable_read_path(Path(restored["state_path"]))
+    last_records = report_file.read_bytes(), state_file.read_bytes()
+    churn, _ = advance_during_sweep(7)
+    preserved = last_records == (report_file.read_bytes(), state_file.read_bytes())
+    current = dispatch_acceptance_hygiene(repo, output)
+    current_totals = release_observations(current)
+    expected = 1250 + 1250 * int((rates / "standard").read_text()) // 100
+    checks["churn_preserves_report_until_stable"] = (
+        churn.get("retryable") is True and not churn["ok"] and preserved
+        and current.get("checkout_commit") == git("rev-parse", "HEAD")
+        and {current_totals.get(name) for name in changed_regions} == {expected}
+    )
     observed = {"totals": totals, "checks": checks, "possible_commits": gap.get("candidates", []),
                 "expected_relapse": releases[6], "reported_relapse": relapse.get("first_bad"),
                 "relapse_orders": relapse_orders, "missing_check": finding,
                 "after_interrupt": same_release_orders, "fresh_interrupted_sweep": fresh_orders,
-                "on_new_release": new_release_orders, "live_edit": live_edit}
+                "on_new_release": new_release_orders, "live_edit": live_edit,
+                "release_advance": {"totals": caught_up_totals, "culprits": culprits, "published": published},
+                "continuous_churn": {"retryable": churn.get("retryable"), "preserved": preserved, "settled": current_totals}}
     return {"passed": all(checks.values()), "observed": observed}
 
 
