@@ -208,8 +208,13 @@
   and answered `502` with `violation: scratch_limited`; the oversized
   file is deleted with the scratch directory and never echoed. Child-created
   files at or under the cap are harvested before TEMP is deleted.
-  `POST /invoke` returns `invocation_id` and `artifacts`; `GET
-  /artifacts/{id}` lists them. File GETs support byte ranges and a strong
+  `POST /invoke` returns `invocation_id` and up to 256 entries in `artifacts`.
+  Follow `artifacts_next`, when present, to retrieve the next page. You can
+  also start at `GET /artifacts/{id}`. Each listing returns `files` and a
+  `next` URL when more files remain. Page links work after a service restart.
+  If a file name or listed size changes, a continuation returns HTTP 409.
+  Start again at the invocation's listing to read the current inventory.
+  File GETs support byte ranges and a strong
   ETag for resuming with `If-Range`. `GET
   /health` reports `max_scratch_bytes` and `invocation_artifacts`. A
   small scratch write still succeeds. Kernel and git subprocesses omit the cap.

@@ -1,3 +1,4 @@
+# replay-input: tests/acceptance/test_scratch_disk_limit.py
 """Observe TEMP output harvesting and HTTP retrieval through an independent service."""
 
 from __future__ import annotations
@@ -9,6 +10,9 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from runpy import run_path
+
+import blackhole_agent
 
 PROBE_TEXT = "artifact-harvest-d97dc002"
 EXPECTED_REVERSE = PROBE_TEXT[::-1]
@@ -29,84 +33,20 @@ nested.mkdir(exist_ok=True)
 print(json.dumps({"saved": state["marker"]}))
 """
 
-_REVERSE_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
-
-
-def _ledger_entry(capability_id: str, name: str) -> dict:
-    return {
-        "id": capability_id,
-        "name": name,
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        "last_proved_at": "2026-01-01T00:00:00Z",
-        "last_proof_exit_code": 0,
-    }
-
-
-def _write_tool(root: Path, slug: str, source: str, requires: list[str], provides: list[str]) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / slug
-    tool_dir.mkdir(parents=True)
-    (tool_dir / "tool.py").write_text(source, encoding="utf-8")
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": slug,
-                "name": f"probe {slug}",
-                "command": ["python", "tool.py"],
-                "requires": requires,
-                "provides": provides,
-                "cases": [
-                    {
-                        "input": {key: "x" for key in requires},
-                        "expect": {provides[0]: "x"},
-                    }
-                    for _ in ("a", "b")
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def _build_fixture_root(base: Path) -> Path:
+def _build_fixture_root(base: Path, fixture: dict) -> Path:
     root = base / "repo"
-    _write_tool(
-        root,
-        "artifact-writer",
-        _WRITER_TOOL,
-        ["marker", "nested"],
-        ["saved"],
-    )
-    _write_tool(root, "text-reverser", _REVERSE_TOOL, ["raw_text"], ["reversed_text"])
+    write_tool, entry = fixture["_write_tool"], fixture["_ledger_entry"]
+    write_tool(root, "artifact-writer", _WRITER_TOOL, ["marker", "nested"], ["saved"])
+    write_tool(root, "text-reverser", fixture["_FAST_TOOL"], ["raw_text"], ["reversed_text"])
     capabilities = {
-        WRITER_ID: _ledger_entry(WRITER_ID, "probe artifact writer"),
-        REVERSE_ID: _ledger_entry(REVERSE_ID, "probe text reverser"),
+        WRITER_ID: entry(WRITER_ID, "probe artifact writer"),
+        REVERSE_ID: entry(REVERSE_ID, "probe text reverser"),
     }
     (root / "capabilities" / "ledger.json").write_text(
         json.dumps({"schema_version": 1, "updated_at": "", "capabilities": capabilities}),
         encoding="utf-8",
     )
     return root
-
-
-def _read_ready_line(process: subprocess.Popen, sink: dict) -> None:
-    try:
-        sink["ready"] = json.loads(process.stdout.readline())
-    except Exception as exc:
-        sink["ready"] = None
-        sink["ready_error"] = f"{type(exc).__name__}: {exc}"
 
 
 def request(port: int, path: str, payload: dict | None = None) -> tuple[int, bytes]:
@@ -172,12 +112,14 @@ def observe(port: int) -> dict[str, object]:
 
 def main() -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="invocation-artifacts-probe-", ignore_cleanup_errors=True) as scratch:
-        root = _build_fixture_root(Path(scratch))
+        helper = Path(blackhole_agent.__file__).resolve().parents[2] / "tests/acceptance/test_scratch_disk_limit.py"
+        fixture = run_path(str(helper))
+        root = _build_fixture_root(Path(scratch), fixture)
         command = [sys.executable, "-m", "blackhole_agent.capability_service", "serve",
                    "--port", "0", "--root", str(root)]
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
             sink = {}
-            reader = threading.Thread(target=_read_ready_line, args=(process, sink), daemon=True)
+            reader = threading.Thread(target=fixture["_read_ready_line"], args=(process, sink), daemon=True)
             reader.start()
             try:
                 reader.join(timeout=60)

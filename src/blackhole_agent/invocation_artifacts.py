@@ -12,7 +12,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, NamedTuple, Sequence
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 from blackhole_agent.http_preconditions import evaluate_http_preconditions
 
@@ -66,25 +66,54 @@ def _safe_relative(name: str) -> Path:
     return Path(*parts)
 
 
-def list_artifact_files(dest: Path) -> list[dict[str, Any]]:
-    """Return sorted ``{name, bytes}`` rows for regular files under dest."""
+def regular_files(folder: Path) -> Iterator[tuple[Path, os.stat_result]]:
+    """Walk in path-component order without descending into links or Windows junctions."""
+    pending = [folder]
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend(sorted(path.iterdir(), key=lambda p: (os.path.normcase(p.name), p.name), reverse=True))
+            elif stat.S_ISREG(info.st_mode):
+                yield path, info
+        except FileNotFoundError:
+            continue  # Live TEMP trees can change during a scan.
 
-    folder = Path(dest)
-    rows: list[dict[str, Any]] = []
-    try:
-        for path in sorted(folder.rglob("*")):
-            try:
-                info = path.lstat()
-            except OSError:
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                continue
-            rows.append({"name": path.relative_to(folder).as_posix(), "bytes": info.st_size})
-            if len(rows) >= MAX_ARTIFACT_FILES:
-                break
-    except OSError:
-        return rows
-    return rows
+
+def _artifact_page(folder: Path, cursor: str | None = None) -> dict[str, Any]:
+    offset = 0
+    if cursor is not None:
+        match = re.fullmatch(r"([1-9][0-9]{0,15})\.([0-9a-f]{64})", cursor)
+        if not match:
+            raise ArtifactError(400, "invalid artifact listing cursor")
+        offset = int(match[1])
+    digest = hashlib.sha256(os.fsencode(folder.name) + b"\0")
+    rows = []
+    count = 0
+    for path, info in regular_files(folder):
+        name = path.relative_to(folder).as_posix()
+        digest.update(os.fsencode(name) + b"\0" + str(info.st_size).encode("ascii") + b"\0")
+        if offset <= count < offset + MAX_ARTIFACT_FILES:
+            rows.append({"name": name, "bytes": info.st_size})
+        count += 1
+    version = digest.hexdigest()
+    if cursor is not None:
+        if cursor.partition(".")[2] != version:
+            raise ArtifactError(409, "artifact listing changed; restart at the first page")
+        if offset >= count or offset % MAX_ARTIFACT_FILES:
+            raise ArtifactError(400, "invalid artifact listing offset")
+    page = {"ok": True, "invocation_id": folder.name, "files": rows}
+    if offset + len(rows) < count:
+        page["next"] = f"/artifacts/{folder.name}?cursor={offset + len(rows)}.{version}"
+    return page
+
+
+def list_artifact_files(dest: Path) -> list[dict[str, Any]]:
+    """Return the first page of regular files for callers that only need a preview."""
+    return _artifact_page(Path(dest))["files"]
 
 
 def _artifact_folder(root: Path, invocation_id: str) -> Path:
@@ -95,9 +124,12 @@ def _artifact_folder(root: Path, invocation_id: str) -> Path:
     return folder
 
 
-def list_invocation_artifacts(root: Path, invocation_id: str) -> dict[str, Any]:
+def list_invocation_artifacts(root: Path, invocation_id: str, *, cursor: str | None = None) -> dict[str, Any]:
     folder = _artifact_folder(root, invocation_id)
-    return {"ok": True, "invocation_id": folder.name, "files": list_artifact_files(folder)}
+    try:
+        return _artifact_page(folder, cursor)
+    except OSError as exc:
+        raise ArtifactError(409, "artifact inventory unavailable") from exc
 
 
 def _artifact_path(root: Path, invocation_id: str, name: str) -> Path:
@@ -170,10 +202,14 @@ def _multipart_response(
 @contextmanager
 def open_artifact_response(
     root: Path, invocation_id: str, name: str = "", fields: Sequence[tuple[str, str]] = (),
+    *, query: str = "",
 ) -> Iterator[ArtifactResponse]:
     """Open a listing or file GET. The caller consumes chunks inside the context."""
     if not str(name or "").strip():
-        payload = list_invocation_artifacts(root, invocation_id)
+        cursors = parse_qs(query, keep_blank_values=True).get("cursor", [])
+        if len(cursors) > 1:
+            raise ArtifactError(400, "expected one artifact listing cursor")
+        payload = list_invocation_artifacts(root, invocation_id, cursor=cursors[0] if cursors else None)
         body = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
         yield ArtifactResponse(200, "application/json", len(body), {}, (body,))
         return

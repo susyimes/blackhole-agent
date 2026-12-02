@@ -103,7 +103,7 @@ from blackhole_agent.invocation_admission import (
 from blackhole_agent.invocation_artifacts import (
     ArtifactError,
     artifacts_root,
-    list_artifact_files,
+    list_invocation_artifacts,
     new_invocation_id,
     open_artifact_response,
     prepare_artifact_dir,
@@ -1320,6 +1320,11 @@ def invoke_capability(
         record_circuit(False)
         raise InvocationError(502, f"tool output missing provides keys: {missing_provides}")
     output = {key: fragment[key] for key in item["provides"]}
+    try:
+        page = list_invocation_artifacts(root, invocation_id)
+    except ArtifactError as exc:
+        record(False, exc.error)
+        raise InvocationError(exc.status, exc.error) from exc
     record(True)
     record_circuit(True)
     return deliver({
@@ -1327,7 +1332,8 @@ def invoke_capability(
         "capability_id": capability_id,
         "output": output,
         "invocation_id": invocation_id,
-        "artifacts": list_artifact_files(artifact_dir),
+        "artifacts": page["files"],
+        **({"artifacts_next": page["next"]} if "next" in page else {}),
         "response_digest": _digest(
             {"capability_id": capability_id, "input": provided_input, "output": output}
         ),
@@ -2664,7 +2670,8 @@ def build_server(
             artifact = self._artifact_request()
             if artifact is not None:
                 try:
-                    with open_artifact_response(service_root, *artifact, fields=self.headers.items()) as reply:
+                    with open_artifact_response(service_root, *artifact, fields=self.headers.items(),
+                                                query=urlparse(self.path).query) as reply:
                         _response_headers(self, reply.status, reply.content_type, reply.length, reply.headers)
                         for chunk in reply.chunks:
                             self.wfile.write(chunk)

@@ -179,7 +179,7 @@ function renderInvokeArtifacts(payload) {
   heading.textContent = "invocation artifacts";
   box.appendChild(heading);
   const list = document.createElement("ul");
-  files.forEach(file => {
+  function addFile(file) {
     const item = document.createElement("li");
     const button = document.createElement("button");
     const name = String(file.name || "");
@@ -187,8 +187,37 @@ function renderInvokeArtifacts(payload) {
     button.onclick = () => downloadArtifact(invocationId, name);
     item.appendChild(button);
     list.appendChild(item);
-  });
+  }
+  files.forEach(addFile);
   box.appendChild(list);
+  let next = result.artifacts_next;
+  if (!next) return;
+  const first = "/artifacts/" + encodeURIComponent(invocationId);
+  const more = document.createElement("button");
+  more.textContent = "Load more files";
+  more.onclick = async () => {
+    more.disabled = true;
+    try {
+      const response = await fetch(next, {headers: withAuth({})});
+      if (response.status === 409) {
+        next = first;
+        more.textContent = "Files changed. Reload list";
+        return;
+      }
+      if (!response.ok) throw new Error("Artifact listing unavailable");
+      const page = await response.json();
+      if (next === first) list.replaceChildren();
+      page.files.forEach(addFile);
+      next = page.next;
+      if (next) more.textContent = "Load more files";
+      else more.remove();
+    } catch {
+      more.textContent = "Retry loading files";
+    } finally {
+      more.disabled = false;
+    }
+  };
+  box.appendChild(more);
 }
 async function downloadArtifact(invocationId, name) {
   const encoded = String(name).split("/").map(encodeURIComponent).join("/");

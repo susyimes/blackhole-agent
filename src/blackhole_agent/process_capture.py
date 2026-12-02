@@ -5,15 +5,20 @@ from __future__ import annotations
 import codecs
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Mapping, Protocol, Sequence
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Protocol, Sequence
+
+from blackhole_agent.file_guard import replace_file
+from blackhole_agent.invocation_artifacts import regular_files
 
 
 class CancellationSignal(Protocol):
@@ -158,62 +163,21 @@ def current_max_scratch_bytes() -> int:
     return parse_max_scratch_bytes(os.environ.get(MAX_SCRATCH_BYTES_ENV))
 
 
-def _scratch_child_bytes(scratch: Path) -> int:
-    """Sum child-created files under TEMP; skip parent stdin/startup files."""
-
-    root = Path(scratch)
-    total = 0
-    try:
-        for dirpath, _dirnames, filenames in os.walk(root):
-            folder = Path(dirpath)
-            for name in filenames:
-                if folder == root and name in _PARENT_SCRATCH_NAMES:
-                    continue
-                try:
-                    total += (folder / name).stat().st_size
-                except OSError:
-                    continue
-    except OSError:
-        return total
-    return total
-
-
-def _path_key(path: Path | str) -> str:
-    return os.path.normcase(os.path.normpath(str(path)))
-
-
-def _stat_record(path: Path) -> tuple[int, int] | None:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
-    return (int(st.st_size), mtime_ns)
-
-
 def _file_records(root: Path) -> dict[str, tuple[int, int]]:
-    """Map normalized paths to (size, mtime_ns) under root."""
-
-    folder = Path(root)
-    if not folder.exists():
-        return {}
-    found: dict[str, tuple[int, int]] = {}
-    try:
-        for dirpath, _dirnames, filenames in os.walk(folder):
-            for name in filenames:
-                path = Path(dirpath) / name
-                record = _stat_record(path)
-                if record is None:
-                    continue
-                found[_path_key(path)] = record
-    except OSError:
-        return found
-    return found
+    return {os.path.normcase(path): (info.st_size, info.st_mtime_ns) for path, info in regular_files(root)}
 
 
-def _invocation_scratch_bytes(root: Path, before: dict[str, tuple[int, int]]) -> int:
-    """Count this worker's new or changed files in shared scratch."""
-    return sum(record[0] for key, record in _file_records(root).items() if record != before.get(key))
+def _scratch_files(
+    root: Path, before: Mapping[str, tuple[int, int]] | None,
+) -> Iterator[tuple[Path, os.stat_result]]:
+    """In private TEMP omit bootstrap files. In shared TEMP select only new or changed files."""
+    for path, info in regular_files(root):
+        if before is None:
+            if path.parent == root and path.name in _PARENT_SCRATCH_NAMES:
+                continue
+        elif before.get(os.path.normcase(path)) == (info.st_size, info.st_mtime_ns):
+            continue
+        yield path, info
 
 
 def _appcontainer_temp_path() -> Path | None:
@@ -255,23 +219,8 @@ def _same_scratch_path(left: Path, right: Path) -> bool:
         return os.path.normcase(str(left)) == os.path.normcase(str(right))
 
 
-def _scratch_usage_bytes(
-    roots: Sequence[Path],
-    scratch: Path,
-    extra_before: dict[str, dict[str, tuple[int, int]]],
-) -> int:
-    total = 0
-    for root in roots:
-        if _same_scratch_path(root, scratch):
-            total += _scratch_child_bytes(root)
-        else:
-            total += _invocation_scratch_bytes(root, extra_before.get(str(root), {}))
-    return total
-
-
 def _scratch_exceeded(
     roots: Sequence[Path],
-    scratch: Path,
     max_scratch_bytes: int | None,
     extra_before: dict[str, dict[str, tuple[int, int]]],
 ) -> int:
@@ -279,32 +228,18 @@ def _scratch_exceeded(
 
     if not max_scratch_bytes:
         return 0
-    observed = _scratch_usage_bytes(roots, scratch, extra_before)
-    return observed if observed > int(max_scratch_bytes) else 0
+    observed = 0
+    for root in roots:
+        observed += sum(info.st_size for _, info in _scratch_files(root, extra_before.get(str(root))))
+    return observed if observed > max_scratch_bytes else 0
 
 
 def _delete_invocation_files(root: Path, before: dict[str, tuple[int, int]]) -> None:
-    """Best-effort: remove files this invocation created or rewrote in extra TEMP."""
-
-    folder = Path(root)
-    if not folder.exists():
-        return
-    try:
-        for dirpath, _dirnames, filenames in os.walk(folder):
-            for name in filenames:
-                path = Path(dirpath) / name
-                record = _stat_record(path)
-                if record is None:
-                    continue
-                prior = before.get(_path_key(path))
-                if prior is not None and record == prior:
-                    continue
-                try:
-                    path.unlink()
-                except OSError:
-                    continue
-    except OSError:
-        return
+    """Best-effort cleanup of new or changed files in shared TEMP."""
+    with suppress(OSError):
+        for path, _ in _scratch_files(root, before):
+            with suppress(OSError):
+                path.unlink()
 
 
 def preserve_scratch_files(
@@ -313,89 +248,35 @@ def preserve_scratch_files(
     *,
     extra_roots: Sequence[Path] | None = None,
     extra_before: Mapping[str, dict[str, tuple[int, int]]] | None = None,
-    max_files: int = 256,
+    max_files: int | None = None,
 ) -> list[str]:
-    """Copy child-created TEMP files to ``dest`` before the scratch tree is deleted.
-
-    Primary scratch copies every regular file except parent stdin/startup
-    files. Extra roots (Windows AppContainer TEMP) copy only files this
-    invocation created or rewrote. Symlinks are skipped. Returns the
-    relative POSIX names that landed, in copy order.
-    """
-
+    """Publish regular scratch files before TEMP cleanup, returning their relative names."""
+    scratch = Path(scratch)
+    dest = Path(dest).absolute()
+    dest.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
-    _copy_scratch_tree(
-        Path(scratch),
-        Path(dest),
-        skip_root_names=_PARENT_SCRATCH_NAMES,
-        include_keys=None,
-        max_files=max_files,
-        copied=copied,
-    )
-    prior = extra_before or {}
-    for root in extra_roots or ():
-        if _same_scratch_path(root, scratch):
-            continue
-        before = prior.get(str(root), {})
-        changed = {key for key, record in _file_records(Path(root)).items() if record != before.get(key)}
-        if not changed:
-            continue
-        _copy_scratch_tree(
-            Path(root),
-            Path(dest),
-            skip_root_names=_PARENT_SCRATCH_NAMES,
-            include_keys=changed,
-            max_files=max_files,
-            copied=copied,
-        )
+    roots = [scratch, *(Path(root) for root in extra_roots or () if not _same_scratch_path(root, scratch))]
+    # Stage on the destination filesystem but outside the served invocation directory.
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix="artifact harvest ") as staging:
+        staged = Path(staging) / "file"
+        for root in roots:
+            before = None if root == scratch else (extra_before or {}).get(str(root), {})
+            for path, info in _scratch_files(root, before):
+                if max_files is not None and len(copied) >= max_files:
+                    return copied
+                relative = path.relative_to(root)
+                if relative.as_posix() in _PARENT_SCRATCH_NAMES:
+                    continue
+                target = dest / relative
+                if target.parent.resolve() != target.parent:
+                    raise OSError("artifact destination contains a linked directory")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, staged)
+                if staged.stat().st_size != info.st_size:
+                    raise OSError(f"artifact changed during harvest: {relative}")
+                replace_file(staged, target)
+                copied.append(relative.as_posix())
     return copied
-
-
-def _copy_scratch_tree(
-    source_root: Path,
-    dest: Path,
-    *,
-    skip_root_names: frozenset[str],
-    include_keys: set[str] | None,
-    max_files: int,
-    copied: list[str],
-) -> None:
-    folder = Path(source_root)
-    if not folder.exists() or len(copied) >= max_files:
-        return
-    try:
-        for dirpath, dirnames, filenames in os.walk(folder):
-            dirnames[:] = [
-                name
-                for name in dirnames
-                if not (Path(dirpath) / name).is_symlink()
-            ]
-            current = Path(dirpath)
-            for name in sorted(filenames):
-                if len(copied) >= max_files:
-                    return
-                path = current / name
-                if path.is_symlink() or not path.is_file():
-                    continue
-                if current == folder and name in skip_root_names:
-                    continue
-                if include_keys is not None and _path_key(path) not in include_keys:
-                    continue
-                try:
-                    rel = path.relative_to(folder).as_posix()
-                except ValueError:
-                    continue
-                if not rel or ".." in Path(rel).parts:
-                    continue
-                target = Path(dest) / rel
-                try:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(path.read_bytes())
-                except OSError:
-                    continue
-                copied.append(rel)
-    except OSError:
-        return
 
 
 def reclaim_shared_scratch() -> None:
@@ -782,7 +663,7 @@ def run_captured_process(
         cap_bytes = int(max_output_bytes) if max_output_bytes else 0
         scratch_cap = int(max_scratch_bytes) if max_scratch_bytes else 0
         scratch_roots = _scratch_watch_roots(Path(scratch), sandboxed=sandbox_roots is not None)
-        extra_scratch = [root for root in scratch_roots if not _same_scratch_path(root, Path(scratch))]
+        extra_scratch = scratch_roots[1:]
         extra_before = {str(root): _file_records(root) for root in extra_scratch}
         if sandbox_roots is not None:
             if not filesystem_sandbox_available():
@@ -887,18 +768,14 @@ def run_captured_process(
                         exceeded_stream = _output_exceeded(stdout, stderr, cap_bytes)
                         if exceeded_stream:
                             break
-                        exceeded_scratch = _scratch_exceeded(
-                            scratch_roots, Path(scratch), scratch_cap, extra_before
-                        )
+                        exceeded_scratch = _scratch_exceeded(scratch_roots, scratch_cap, extra_before)
                         if exceeded_scratch:
                             break
                         pump.drain()
                         try:
                             process.wait(timeout=min(poll, max(remaining, 0.0)))
                             exceeded_stream = _output_exceeded(stdout, stderr, cap_bytes)
-                            exceeded_scratch = _scratch_exceeded(
-                                scratch_roots, Path(scratch), scratch_cap, extra_before
-                            )
+                            exceeded_scratch = _scratch_exceeded(scratch_roots, scratch_cap, extra_before)
                             break
                         except subprocess.TimeoutExpired:
                             continue
@@ -918,24 +795,15 @@ def run_captured_process(
         if cap_bytes:
             exceeded_stream = exceeded_stream or _output_exceeded(stdout, stderr, cap_bytes)
         if scratch_cap:
-            exceeded_scratch = exceeded_scratch or _scratch_exceeded(
-                scratch_roots, Path(scratch), scratch_cap, extra_before
-            )
-        if (
-            preserve_scratch_to is not None
-            and not cancelled
-            and not exceeded_stream
-            and not exceeded_scratch
-        ):
-            preserve_scratch_files(
-                Path(scratch),
-                Path(preserve_scratch_to),
-                extra_roots=extra_scratch,
-                extra_before=extra_before,
-            )
-        if scratch_cap:
-            for root in extra_scratch:
-                _delete_invocation_files(root, extra_before.get(str(root), {}))
+            exceeded_scratch = exceeded_scratch or _scratch_exceeded(scratch_roots, scratch_cap, extra_before)
+        try:
+            if preserve_scratch_to is not None and not (cancelled or exceeded_stream or exceeded_scratch):
+                preserve_scratch_files(Path(scratch), preserve_scratch_to, extra_roots=extra_scratch,
+                                       extra_before=extra_before)
+        finally:
+            if scratch_cap:
+                for root in extra_scratch:
+                    _delete_invocation_files(root, extra_before.get(str(root), {}))
         if cancelled:
             raise ProcessCancelled(
                 f"command tree cancelled by caller (exit {process.returncode}): {command!r}"
