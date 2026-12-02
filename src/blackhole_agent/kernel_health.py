@@ -171,9 +171,16 @@ def _merge_breaker(
 ) -> KernelBreaker:
     if current is None or current == observed:
         return replace(proposed)
-    # A trip committed while this caller was working supersedes its entire observation.
-    if current.trip_count != (observed.trip_count if observed else 0):
-        return current
+    seen_trip = observed.trip_count if observed else 0
+    if current.trip_count != seen_trip:
+        # Competing failures can propose the same trip. An explicit sign-in refusal
+        # upgrades its still-open timed cooldown and gets a fresh approval number.
+        if (current.trip_count == proposed.trip_count == seen_trip + 1
+                and current.state == "open" and current.cooldown_until
+                and proposed.state == "open" and proposed.class_id == "auth_failed" and not proposed.cooldown_until):
+            proposed = replace(proposed, trip_count=current.trip_count + 1)
+        else:
+            return current
     if proposed.trip_count > current.trip_count:
         return replace(proposed, last_success_at=max(current.last_success_at, proposed.last_success_at))
     if proposed.state == "closed":

@@ -14,7 +14,6 @@ from blackhole_agent import unbound
 
 MODEL = "grok-4.7-xhigh"
 GOAL = "Total the invoice amounts left in the worktree."
-SIGN_IN = "Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY environment variable."
 START = datetime(2026, 11, 29, tzinfo=timezone.utc)
 
 
@@ -53,7 +52,7 @@ def tick(root, minute):
         short = task.startswith("The previous response was truncated")
         calls.append([provider, option("--model"), session, "decision" if short else "task"])
         if cursor and minute in (0, 61, 184):
-            return subprocess.CompletedProcess(argv, 1, "", SIGN_IN)
+            return subprocess.CompletedProcess(argv, 1, "", "401 Unauthorized")
         if cursor and minute == 183:
             reply = json.dumps(dict(type="error", message="response truncated by max_tokens", session_id="partial"))
             return subprocess.CompletedProcess(argv, 1, reply, "")

@@ -20,6 +20,7 @@ from blackhole_agent.unbound import KernelTurnResult, app, invoke_kernel_turn
 
 SIGN_IN = "Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY environment variable."
 START = datetime(2026, 11, 28, tzinfo=timezone.utc)
+AFTER_COOLDOWN = 7 * 24 * 60
 REFUSED_MODEL = "retired-model"
 REFUSALS = {
     "refuse": SIGN_IN,
@@ -31,6 +32,8 @@ REFUSALS = {
 
 
 def deliver(root, label, minute, *, requested="cursor", mode="serve", prepare=None):
+    paused = mode.startswith("hold-")
+    mode = mode.removeprefix("hold-")
     state = SimpleNamespace(kernel=requested, repo_path=str(root), workspace_path=str(root), goal=label,
                             session_id="", session_started=False, model=None, timeout_seconds=10,
                             return_kernel="", return_model=None)
@@ -43,15 +46,15 @@ def deliver(root, label, minute, *, requested="cursor", mode="serve", prepare=No
 
     def transport(argv, *, input, **kwargs):
         trace.append("cursor")
-        if mode in REFUSALS:
-            return subprocess.CompletedProcess(argv, 1, "", REFUSALS[mode])
-        if mode == "hold":
+        if paused:
             (root / (label + ".entered")).touch()
             deadline = time.monotonic() + 12
             while not (root / (label + ".release")).exists():
                 if time.monotonic() >= deadline:
                     return subprocess.CompletedProcess(argv, 1, "", "fixture hold expired")
                 time.sleep(0.02)
+        if mode in REFUSALS:
+            return subprocess.CompletedProcess(argv, 1, "", REFUSALS[mode])
         message = "incomplete reply" if mode == "malformed" else json.dumps({"status": "continue", "summary": input})
         result = {"type": "result", "subtype": "success", "session_id": "fixture", "result": message}
         return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
@@ -85,9 +88,9 @@ def fresh_delivery(root, label, minute, mode):
 
 
 @contextmanager
-def holding(root, label, minute):
+def holding(root, label, minute, mode="serve"):
     # The OS closes this dispatcher's handles on kill. The witness never deletes a lock.
-    command = [sys.executable, __file__, str(root), label, str(minute), "hold"]
+    command = [sys.executable, __file__, str(root), label, str(minute), f"hold-{mode}"]
     env = os.environ.copy()
     if os.name == "nt" and sys.prefix != sys.base_prefix:
         # Own the interpreter holding the trial. A killed venv launcher can leave it running.
@@ -110,6 +113,24 @@ def holding(root, label, minute):
             process.wait(timeout=5)
 
 
+def release(root, label, process):
+    (root / (label + ".release")).touch()
+    stdout, stderr = process.communicate(timeout=8)
+    if process.returncode:
+        raise RuntimeError(stderr)
+    return json.loads(stdout)
+
+
+def login_command(root, minute, trip=None):
+    args = ["retry-login", "cursor", "--repo-path", str(root)]
+    if trip is not None:
+        args += ["--trip", str(trip)]
+    with patch("blackhole_agent.kernel_health._utc_now", side_effect=lambda now=None: now or START + timedelta(minutes=minute)):
+        result = CliRunner().invoke(app, args)
+    data = json.loads(result.stdout) if result.exit_code == 0 else {}
+    return result.exit_code, data.get("state"), data.get("trip_count"), data.get("login_retry_required")
+
+
 def observe(root):
     rows = {}
 
@@ -129,14 +150,10 @@ def observe(root):
     run("after_transport_cooldown", 372, requested="codex")
     with holding(root, "successful_trial", 373) as owner:
         run("before_recovery", 374)
-        (root / "successful_trial.release").touch()
-        stdout, _ = owner.communicate(timeout=8)
-        rows["successful_trial"] = json.loads(stdout)
+        rows["successful_trial"] = release(root, "successful_trial", owner)
     with holding(root, "healthy_overlap", 375) as healthy:
         run("after_recovery", 376)
-        (root / "healthy_overlap.release").touch()
-        stdout, _ = healthy.communicate(timeout=8)
-        rows["healthy_overlap"] = json.loads(stdout)
+        rows["healthy_overlap"] = release(root, "healthy_overlap", healthy)
 
     expected = {
         "refused": ["cursor", "codex"], "fresh_wake": ["codex"], "background_ping": ["codex"],
@@ -155,27 +172,17 @@ def observe(root):
 def early_login(root):
     root.mkdir()
     observed, expected = {}, {}
-    after_cooldown = 7 * 24 * 60
 
     def cli(label, minute, trip=None, *, expect=(0, "open", 1, True)):
-        args = ["retry-login", "cursor", "--repo-path", str(root)]
-        if trip is not None:
-            args += ["--trip", str(trip)]
-        with patch(
-            "blackhole_agent.kernel_health._utc_now",
-            side_effect=lambda now=None: now or START + timedelta(minutes=after_cooldown + minute),
-        ):
-            result = CliRunner().invoke(app, args)
-        data = json.loads(result.stdout) if result.exit_code == 0 else {}
-        observed[label] = (result.exit_code, data.get("state"), data.get("trip_count"), data.get("login_retry_required"))
+        observed[label] = login_command(root, AFTER_COOLDOWN + minute, trip)
         expected[label] = expect
-        return result.exit_code == 0
+        return observed[label][0] == 0
 
     def task(label, minute, calls, *, run=deliver, mode="serve"):
-        observed[label] = run(root, label, after_cooldown + minute, mode=mode)
+        observed[label] = run(root, label, AFTER_COOLDOWN + minute, mode=mode)
         expected[label] = {"calls": calls, "delivered_by": calls[-1], "reply": label}
 
-    task("initial_refusal", -after_cooldown, ["cursor", "codex"], mode="refuse")
+    task("initial_refusal", -AFTER_COOLDOWN, ["cursor", "codex"], mode="refuse")
     task("late_wake", 3, ["codex"], run=fresh_delivery, mode="refuse")
     cli("inspect", 4)
     task("inspect_is_read_only", 5, ["codex"])
@@ -185,13 +192,12 @@ def early_login(root):
     cli("new_trip_requires_login", 8, expect=(0, "open", 2, True))
     task("still_cooling", 9, ["codex"])
     if cli("authorize_trip_2", 10, 2, expect=(0, "half_open", 2, False)):
-        with holding(root, "early_reply", after_cooldown + 11) as owner:
+        with holding(root, "early_reply", AFTER_COOLDOWN + 11) as owner:
             cli("duplicate_request", 12, 2, expect=(2, None, None, None))
             task("concurrent_wake", 12, ["codex"])
-            (root / "early_reply.release").touch()
-            observed["early_reply"] = json.loads(owner.communicate(timeout=8)[0])
+            observed["early_reply"] = release(root, "early_reply", owner)
     else:
-        observed["early_reply"] = deliver(root, "early_reply", after_cooldown + 11)
+        observed["early_reply"] = deliver(root, "early_reply", AFTER_COOLDOWN + 11)
     expected["early_reply"] = {"calls": ["cursor"], "delivered_by": "cursor", "reply": "early_reply"}
     task("served_after_login", 13, ["cursor"], run=fresh_delivery)
     task("quota_refusal", 14, ["cursor", "codex"], mode="quota")
@@ -229,6 +235,39 @@ def overlapping_refusals(root):
     return {"passed": passed, "observed": observed}
 
 
+def competing_provider_refusals(root):
+    observed, expected = {}, {}
+    for case, first, second, trip in (
+        ("transport_first", "disconnected", "refuse", 2),
+        ("sign_in_first", "refuse", "disconnected", 1),
+        ("serving_trial_already_succeeded", "disconnected", "refuse", None),
+    ):
+        directory = root / case
+        directory.mkdir(parents=True)
+        rows = observed[case] = {}
+        wanted = expected[case] = {"first": ["cursor", "codex"], "second": ["cursor", "codex"]}
+        with holding(directory, "second", 2, second) as pending:
+            rows["first"] = deliver(directory, "first", 1, mode=first)["calls"]
+            if trip is None:
+                rows["trial"] = deliver(directory, "timed_trial", AFTER_COOLDOWN)["calls"]
+                wanted["trial"] = ["cursor"]
+            rows["second"] = release(directory, "second", pending)["calls"]
+
+        rows["post_cooldown"] = fresh_delivery(directory, "post_cooldown", AFTER_COOLDOWN + 1, "serve")["calls"]
+        wanted["post_cooldown"] = ["cursor"] if trip is None else ["codex"]
+        if trip is not None:
+            rows["hold"] = login_command(directory, AFTER_COOLDOWN + 2)
+            wanted["hold"] = (0, "open", trip, True)
+            if trip == 2:
+                rows["stale_approval"] = login_command(directory, AFTER_COOLDOWN + 3, 1)[0]
+                wanted["stale_approval"] = 2
+            rows["approved"] = login_command(directory, AFTER_COOLDOWN + 4, trip)
+            wanted["approved"] = (0, "half_open", trip, False)
+            rows["resumed"] = fresh_delivery(directory, "resumed", AFTER_COOLDOWN + 5, "serve")["calls"]
+            wanted["resumed"] = ["cursor"]
+    return {"passed": observed == expected, "observed": observed}
+
+
 if __name__ == "__main__":
     # The real Cursor adapter uses the deterministic wire transcript above for its process I/O.
     os.environ["CURSOR_AGENT_BIN"] = sys.executable
@@ -236,12 +275,9 @@ if __name__ == "__main__":
         print(json.dumps(deliver(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), mode=sys.argv[4])))
     else:
         with tempfile.TemporaryDirectory() as directory:
-            try:
-                root = Path(directory)
-                reports = {"automatic": observe(root), "manual": early_login(root / "early"),
-                           "overlap": overlapping_refusals(root / "overlap")}
-                result = {"passed": all(report["passed"] for report in reports.values()),
-                          "observed": {name: report["observed"] for name, report in reports.items()}}
-            except Exception as error:
-                result = {"passed": False, "observed": {"error": f"{type(error).__name__}: {error}"}}
-            print(json.dumps(result))
+            root = Path(directory)
+            reports = {"automatic": observe(root), "manual": early_login(root / "early"),
+                       "overlap": overlapping_refusals(root / "overlap"),
+                       "competing": competing_provider_refusals(root / "competing")}
+        print(json.dumps({"passed": all(report["passed"] for report in reports.values()),
+                          "observed": {name: report["observed"] for name, report in reports.items()}}))
