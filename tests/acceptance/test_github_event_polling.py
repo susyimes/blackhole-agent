@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -32,6 +33,14 @@ SCANS = [
         "quiet": [[("during-outage", 30)], [("during-outage", 30), ("quiet-late", -59), ("too-old", -61)]],
     }),
 ]
+PREFIX_SCANS = [
+    (0, "scheduled", [[("prefix", -5)], 504]),
+    (90, "strict", [[("second", 80), ("prefix", -5)], 504]),
+    (91, "scheduled", [[("second", 80), ("prefix", -5)], 504]),
+    (120, "discovery", [[("second", 80)], 503]),
+    (180, "discovery", [[("second", 80)], [("missed", -59), ("too-old", -61)]]),
+    (181, "scheduled", [[("second", 80)], [("missed", -59), ("too-old", -61)]]),
+]
 
 
 class RepositoryFeed(BaseHTTPRequestHandler):
@@ -52,14 +61,14 @@ class RepositoryFeed(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b"[")
                 return
-            if rows is None:
-                self.send_error(503)
-                return
             if rows == 429:
                 self.send_response(429)
                 deadline = START + timedelta(minutes=211, seconds=30)
                 self.send_header("Retry-After", format_datetime(deadline, usegmt=True))
                 self.end_headers()
+                return
+            if rows is None or isinstance(rows, int):
+                self.send_error(rows or 503)
                 return
             self.send_response(200)
             if page < len(pages):
@@ -78,24 +87,40 @@ class RepositoryFeed(BaseHTTPRequestHandler):
         pass
 
 
-def poll(root, port, minute):
+@contextmanager
+def intake_session(root, port):
     with requests.Session() as session, patch.object(growth, "datetime", wraps=datetime) as clock:
         session.trust_env = False
+        client = growth.GitHubEventsClient(session=session, api_base_url=f"http://127.0.0.1:{port}")
+        yield clock, dict(output_dir=root, repo_path=root, client=client, lookback_hours=1, proposal_mode="heuristic")
+
+
+def poll(root, port, minute, mode):
+    with intake_session(root, port) as (clock, options):
         clock.now.return_value = START + timedelta(minutes=minute)
-        growth.run_intake_once(
-            repos=["fixture/active", "fixture/quiet"], output_dir=root, repo_path=root,
-            client=growth.GitHubEventsClient(session=session, api_base_url=f"http://127.0.0.1:{port}"),
-            trend_config=growth.GitHubTrendConfig(), proposal_mode="heuristic", lookback_hours=1,
-        )
+        options.update(repos=["fixture/quiet"])
+        try:
+            if mode == "strict":
+                return delivery(next(growth._scheduled_intakes(0, **options)))
+            options.update(trend_config=growth.GitHubTrendConfig() if mode == "discovery" else None)
+            return delivery(growth.run_intake_once(allow_partial_feeds=mode == "scheduled", **options))
+        except growth.GitHubUnavailable as error:
+            return {"failure": str(error)}
+
+
+def delivery(report):
+    errors = (report.digest.get("source") or report.digest).get("event_fetch_errors", [])
+    markdown = report.markdown_path.read_text(encoding="utf-8")
+    return {
+        "items": [row["item_id"] for row in report.digest["items"]],
+        "warnings": {row["repo"]: row["error"] for row in errors if row["error"] in markdown},
+    }
 
 
 def scheduled(root, server):
     active, quiet = "fixture/active", "fixture/quiet"
-    options = dict(repos=[quiet, active], output_dir=root, repo_path=root, proposal_mode="heuristic",
-                   lookback_hours=1, max_events_per_repo=50)
-    with requests.Session() as session, patch.object(growth, "datetime", wraps=datetime) as clock:
-        session.trust_env = False
-        options["client"] = growth.GitHubEventsClient(session=session, api_base_url=f"http://127.0.0.1:{server.server_port}")
+    with intake_session(root, server.server_port) as (clock, options):
+        options.update(repos=[quiet, active], max_events_per_repo=50)
         scans = iter([*SCANS[:2], (200, {"active": ["truncated"], "quiet": [None]}),
                       (210, {"quiet": [[("during-outage", 30)], 429]}), *SCANS[2:], (241, SCANS[-1][1])])
         waits = []
@@ -108,27 +133,14 @@ def scheduled(root, server):
 
         minute, server.feeds = next(scans)
         clock.now.return_value = START + timedelta(minutes=minute)
-        reports, warned = [], False
-        with patch.object(growth.time, "sleep", advance):
-            try:
-                for _, report in zip(range(4), growth._scheduled_intakes(60, **options)):
-                    warnings = report.digest.get("event_fetch_errors", [])
-                    reports.append(([row["item_id"] for row in report.digest["items"]], [row["repo"] for row in warnings]))
-                    if warnings:
-                        detail = warnings[0]["error"]
-                        warned = "HTTP 503" in detail and detail in report.markdown_path.read_text(encoding="utf-8")
-            except (RuntimeError, requests.RequestException) as error:
-                return {"stopped": str(error), "published": reports}
-        server.feeds = {**server.feeds, "quiet": [None]}
         try:
-            next(growth._scheduled_intakes(0, **options))
-        except growth.GitHubUnavailable:
-            strict = True
-        else:
-            strict = False
+            with patch.object(growth.time, "sleep", advance), patch.object(growth.console, "print"):
+                reports = [delivery(report) for _, report in zip(range(4), growth._scheduled_intakes(60, **options))]
+        except (RuntimeError, requests.RequestException) as error:
+            return {"stopped": str(error)}
     delays, archives, snapshots = map(list, zip(*waits))
     checkpoints = [json.loads(snapshot[0])["last_poll_at_by_repo"] for snapshot in snapshots[:2]]
-    return {"published": reports, "archives": archives, "strict": strict, "warned": warned, "delays": delays,
+    return {"published": reports, "archives": archives, "delays": delays,
             "quiet_held": checkpoints[0][quiet] == checkpoints[1][quiet],
             "active_advanced": checkpoints[0][active] != checkpoints[1][active],
             "all_held": snapshots[1] == snapshots[2] == snapshots[3],
@@ -138,11 +150,13 @@ def scheduled(root, server):
 
 def observe(root, *, interval=False):
     root.mkdir(exist_ok=True)
-    (root / "state.json").write_text(json.dumps({
-        "seen_event_ids": ["known"],
-        "last_seen_at_by_repo": {"fixture/active": (START - timedelta(minutes=6)).isoformat()},
-    }), encoding="utf-8")
-    releases, errors = [], []
+    cursor = root / "state.json"
+    if interval:
+        cursor.write_text(json.dumps({
+            "seen_event_ids": ["known"],
+            "last_seen_at_by_repo": {"fixture/active": (START - timedelta(minutes=6)).isoformat()},
+        }), encoding="utf-8")
+    reports = []
     with HTTPServer(("127.0.0.1", 0), RepositoryFeed) as server:
         server.pages = []
         worker = Thread(target=server.serve_forever, daemon=True)
@@ -150,33 +164,25 @@ def observe(root, *, interval=False):
         try:
             if interval:
                 return scheduled(root, server)
-            for minute, feeds in [*SCANS, (241, SCANS[-1][1])]:
-                server.feeds = feeds
-                command = [sys.executable, __file__, str(root), str(server.server_port), str(minute)]
-                subprocess.run(command, check=True, timeout=25)
-                digest = json.loads((root / "latest.json").read_bytes())
-                releases.append([row["item_id"] for row in digest["items"]])
-                errors.append([row["repo"] for row in digest["source"]["event_fetch_errors"]])
+            for minute, mode, pages in PREFIX_SCANS:
+                server.feeds = {"quiet": pages}
+                command = [sys.executable, __file__, str(root), str(server.server_port), str(minute), mode]
+                report = json.loads(subprocess.check_output(command, timeout=25))
+                state = json.loads(cursor.read_bytes()) if cursor.exists() else {}
+                reports.append({**report, "full_scan": state.get("last_poll_at_by_repo", {}).get("fixture/quiet"),
+                                "archives": len(list(root.glob("github-growth-digest-*.json")))})
         finally:
             server.shutdown()
             worker.join()
-    return {"items": releases, "failed_feeds": errors}
-
-
-EXPECTED = {
-    "items": [["newest", "tie", "cursor-tie", "legacy-late"], ["recent", "late"],
-              ["boundary", "during-outage", "quiet-late"], []],
-    "failed_feeds": [[], ["fixture/quiet"], [], []],
-}
-
-
-def test_restarted_polls(tmp_path):
-    assert observe(tmp_path) == EXPECTED
+    return reports
 
 
 def expected_interval():
-    return {"published": list(zip(EXPECTED["items"], EXPECTED["failed_feeds"])), "archives": [1, 2, 2, 2, 3],
-            "strict": True, "warned": True, "quiet_held": True, "active_advanced": True, "all_held": True,
+    items = [["newest", "tie", "cursor-tie", "legacy-late"], ["recent", "during-outage", "late"],
+             ["boundary", "quiet-late"], []]
+    warnings = {"fixture/quiet": "GitHub events request failed for fixture/quiet: HTTP 503"}
+    return {"published": [dict(items=batch, warnings=warnings if index == 1 else {}) for index, batch in enumerate(items)],
+            "archives": [1, 2, 2, 2, 3], "quiet_held": True, "active_advanced": True, "all_held": True,
             "delays": [60, 60, 60, 90, 60], "page_sizes": True, "quiet_second_pages": 4}
 
 
@@ -184,13 +190,32 @@ def test_scheduled_polls(tmp_path):
     assert observe(tmp_path, interval=True) == expected_interval()
 
 
+def restarted_polls_passed(rows):
+    warnings = [next(iter(row.get("warnings", {}).values()), "") for row in rows]
+    return all((
+        [row.get("items") for row in rows] == [["prefix"], None, ["second"], [], ["missed"], []],
+        [row["archives"] for row in rows] == [1, 1, 2, 3, 4, 5],
+        all("fixture/quiet" in warnings[index] and "HTTP 504" in warnings[index] for index in (0, 2)),
+        "HTTP 504" in rows[1].get("failure", ""),
+        "HTTP 503" in warnings[3] and not any(warnings[4:]),
+        [row["full_scan"] for row in rows] == [None] * 4 + [
+            (START + timedelta(minutes=minute)).isoformat().replace("+00:00", "Z") for minute in (180, 181)
+        ],
+    ))
+
+
+def test_restarted_polls(tmp_path):
+    rows = observe(tmp_path)
+    assert restarted_polls_passed(rows), rows
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 4:
-        poll(Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]))
+    if len(sys.argv) == 5:
+        print(json.dumps(poll(Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])))
     else:
         with TemporaryDirectory() as directory:
             root = Path(directory)
             restarted = observe(root / "restart")
             interval = observe(root / "interval", interval=True)
-        print(json.dumps({"passed": restarted == EXPECTED and interval == expected_interval(),
+        print(json.dumps({"passed": restarted_polls_passed(restarted) and interval == expected_interval(),
                           "observed": {"restarted": restarted, "interval": interval}}))

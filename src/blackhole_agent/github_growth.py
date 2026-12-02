@@ -254,6 +254,7 @@ class GrowthState:
     trend_watchlist: dict[str, Any] = field(default_factory=dict)
     trend_details_by_repo: dict[str, dict[str, Any]] = field(default_factory=dict)
     pending_pushes: list[tuple[str, GitHubEvent]] = field(default_factory=list)
+    partial_poll_anchors: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrowthState":
@@ -261,6 +262,7 @@ class GrowthState:
             seen_event_ids=set(data.get("seen_event_ids", [])),
             last_seen_at_by_repo=dict(data.get("last_seen_at_by_repo", {})),
             last_poll_at_by_repo=dict(data.get("last_poll_at_by_repo", {})),
+            partial_poll_anchors=dict(data.get("partial_poll_anchors", {})),
             pending_pushes=[(scope, GitHubEvent(**row)) for scope, row in data.get("pending_pushes", [])],
             trend_watchlist=data["trend_watchlist"] if isinstance(data.get("trend_watchlist"), dict) else {},
             trend_details_by_repo=dict(data.get("trend_details_by_repo", {})),
@@ -275,6 +277,7 @@ class GrowthState:
             "seen_event_ids": sorted(self.seen_event_ids),
             "last_seen_at_by_repo": dict(sorted(self.last_seen_at_by_repo.items())),
             "last_poll_at_by_repo": dict(sorted(self.last_poll_at_by_repo.items())),
+            "partial_poll_anchors": dict(sorted(self.partial_poll_anchors.items())),
             "trend_seen_repositories": sorted(self.trend_seen_repositories),
             "trend_last_stars_by_repo": dict(sorted(self.trend_last_stars_by_repo.items())),
             "trend_watchlist": self.trend_watchlist,
@@ -703,6 +706,7 @@ class GitHubEventsClient:
         return replace(event, title=f"{event.title}: {subjects[-1]}", summary="; ".join(subjects))
 
     def list_repository_events(self, repo: str, *, per_page: int = 100) -> list[dict[str, Any]]:
+        """Read all pages, carrying completed pages on transient failures for scheduled intake."""
         if per_page < 1 or per_page > 100:
             raise ValueError("per_page must be between 1 and 100")
         owner, name = parse_repo_spec(repo)
@@ -712,8 +716,10 @@ class GitHubEventsClient:
         while url:
             try:
                 response, payload = self._get_json(url, params, f"GitHub events request failed for {repo}", resource="core")
-            except GitHubRateLimited as error:
-                error.partial_feed = params is None  # At least one page was read before the limit.
+            except _RETRYABLE_GITHUB_ERRORS as error:
+                if isinstance(error, GitHubRateLimited):
+                    error.partial_feed = params is None
+                error.partial_events = events
                 raise
             if not isinstance(payload, list):
                 raise RuntimeError(f"GitHub events request failed for {repo}: expected a JSON list")
@@ -1024,7 +1030,8 @@ def select_new_events(
 ) -> list[GitHubEvent]:
     # Older state files have only the newest event time. Overlap that cursor
     # once, then use the start of the last fully fetched scan, even an empty one.
-    checkpoint = state.last_poll_at_by_repo.get(repo) or state.last_seen_at_by_repo.get(repo) or first_due_at
+    checkpoint = (state.last_poll_at_by_repo.get(repo) or state.partial_poll_anchors.get(repo)
+                  or state.last_seen_at_by_repo.get(repo) or first_due_at)
     now = poll_started_at or datetime.now(timezone.utc)
     anchor = min(now, parse_github_timestamp(checkpoint)) if checkpoint else now
     since = anchor - timedelta(hours=lookback_hours)
@@ -3493,6 +3500,7 @@ def _poll_events(
         keep_absent=bool(search.get("incomplete_results")) or search.get("kind") == "github_deferred_search",
     )
     events: list[GitHubEvent] = []
+    readable: set[str] = set()
     retry: Exception | None = None
     for repo, first_due in schedule.items():
         try:
@@ -3506,14 +3514,21 @@ def _poll_events(
             if retry is None or (isinstance(error, GitHubRateLimited) and not isinstance(retry, GitHubRateLimited)):
                 retry = error
             batch.failures.append({"repo": repo, "error": str(error)})
-            continue
-        selected = select_new_events(repo, raw, state, lookback_hours=lookback, poll_started_at=started,
-                                     first_due_at=first_due)
-        state.last_poll_at_by_repo[repo] = generated_at
-        events.extend(selected)
-        pending.pop(repo, None)
+            if not allow_partial or not (raw := getattr(error, "partial_events", [])):
+                continue
+            if not state.last_poll_at_by_repo.get(repo):
+                # A prefix can move last_seen. Keep the old lookback anchor until a complete scan.
+                state.partial_poll_anchors.setdefault(repo, state.last_seen_at_by_repo.get(repo) or first_due)
+        else:
+            pending.pop(repo, None)
+        events.extend(select_new_events(repo, raw, state, lookback_hours=lookback, poll_started_at=started,
+                                        first_due_at=first_due))
+        readable.add(repo)
+        if repo not in pending:
+            state.last_poll_at_by_repo[repo] = generated_at
+            state.partial_poll_anchors.pop(repo, None)
     batch.backlog_updates = backlog.changes(pending)
-    if batch.source is None and retry is not None and len(batch.failures) == len(batch.repos):
+    if batch.source is None and retry is not None and not events and len(batch.failures) == len(batch.repos):
         if batch.backlog_updates:
             publish_intake_batch(state_file, batch.backlog_updates)
         raise retry
@@ -3521,7 +3536,6 @@ def _poll_events(
         batch.source["event_fetch_errors"] = batch.failures
     elif isinstance(retry, GitHubRateLimited):
         batch.retry_at = retry.retry_at
-    readable = set(batch.repos).difference(row["repo"] for row in batch.failures)
     events = _resolve_pushes(github, state, events, readable, batch)
     update_state(state, events)
     batch.events.extend(sorted(events, key=lambda event: parse_github_timestamp(event.created_at), reverse=True))

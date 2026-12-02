@@ -550,43 +550,18 @@ def test_proposal_validation_preflight_marks_missing_test_coverage_as_gap_not_sa
     assert control["review_metadata"]["bypass_label_guard"]["status"] == "passed"
 
 
-def test_proposal_validation_preflight_accepts_unit_test_or_coverage_validation():
-    unit_test_proposal = local_validation_proposal(
-        "test-covered-route", "Add route classification checks.",
-        "Create focused tests with local fixtures before applying the behavior.",
-    )
-    coverage_proposal = {
-        **unit_test_proposal,
-        "proposal_id": "coverage-covered-route",
-        "validation_task": "Verify coverage validation records the changed behavior.",
-    }
-
-    assert proposal_validation_preflight(unit_test_proposal)["status"] == "ready"
-    assert proposal_validation_preflight(unit_test_proposal)["has_unit_test_signal"] is True
-    assert proposal_validation_preflight(coverage_proposal)["status"] == "ready"
-    assert proposal_validation_preflight(coverage_proposal)["has_coverage_signal"] is True
-
-
-def test_proposal_validation_preflight_accepts_smoke_fixture_validation_not_generic_validation():
-    proposal = local_validation_proposal(
-        "fixture-covered-route", "Strengthen coverage-gate behavior.",
-        "Exercise the coverage gate with a small local validation fixture.",
-    )
-    generic_proposal = {
-        **proposal,
-        "proposal_id": "generic-local-validation",
-        "summary": "Improve route behavior.",
-        "validation_task": "Validate locally before applying the behavior.",
-    }
-
-    preflight = proposal_validation_preflight(proposal)
-    generic_preflight = proposal_validation_preflight(generic_proposal)
-
-    assert preflight["status"] == "ready"
-    assert preflight["has_unit_test_signal"] is True
-    assert preflight["has_coverage_signal"] is True
-    assert generic_preflight["status"] == "validation_gap"
-    assert generic_preflight["validation_gaps"] == ["missing_unit_test_or_coverage_validation"]
+@pytest.mark.parametrize("task,units,coverage", [
+    ("Create focused tests with local fixtures before applying the behavior.", True, False),
+    ("Verify coverage validation records the changed behavior.", False, True),
+    ("Exercise the coverage gate with a small local validation fixture.", True, True),
+    ("Validate locally before applying the behavior.", False, False),
+], ids=["unit-test", "coverage", "fixture-with-coverage", "generic"])
+def test_proposal_validation_preflight_recognizes_behavior_checks(task, units, coverage):
+    result = proposal_validation_preflight(local_validation_proposal("test-route", "Improve route behavior.", task))
+    assert result["has_unit_test_signal"] is units
+    assert result["has_coverage_signal"] is coverage
+    assert result["status"] == ("ready" if units or coverage else "validation_gap")
+    assert result["validation_gaps"] == ([] if units or coverage else ["missing_unit_test_or_coverage_validation"])
 
 
 def test_proposal_validation_preflight_keeps_privacy_route_blocked_by_safety_boundary():
@@ -1874,26 +1849,6 @@ def test_llm_controller_internal_governance_candidate_can_apply_after_local_vali
     assert "Implementation scope: local_validation_candidate" in plan.task
 
 
-def test_run_intake_once_falls_back_to_heuristic_when_llm_proposal_json_is_invalid(tmp_path):
-    events = [event_payload("3", "PullRequestEvent", "Improve agent workflow tests")]
-
-    def runner(command, **kwargs):
-        last_message = command[command.index("--output-last-message") + 1]
-        with open(last_message, "w", encoding="utf-8") as handle:
-            handle.write("not json")
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-
-    result = poll_intake(
-        tmp_path, FakeSession(FakeResponse(events)), repos=["example/repo"], topics=["agent", "workflow"],
-        proposal_mode="llm", command_runner=runner,
-    )
-
-    assert result.digest["proposals"][0]["proposal_source"] == "heuristic"
-    review = json.loads((tmp_path / "latest-llm-proposal-review.json").read_text(encoding="utf-8"))
-    assert review["status"] == "rejected"
-    assert "not valid JSON" in review["reason"]
-
-
 def local_trend_plan(tmp_path, name, description, topics, *, stars, forks, issues, generated_at, digest_id):
     repository = TrendingRepository(
         full_name=name, html_url=f"https://github.com/{name}", description=description, topics=topics,
@@ -1962,9 +1917,16 @@ def test_repository_trend_agent_harness_can_be_behavior_or_report_work(tmp_path)
     assert "Autonomous local apply: True" in plan.task
 
 
-def test_run_intake_once_writes_schema_shaped_digest_latest_and_state(tmp_path):
+@pytest.mark.parametrize("mode", ["heuristic", "llm"], ids=["heuristic", "invalid-llm-reply"])
+def test_run_intake_once_writes_schema_shaped_digest_latest_and_state(tmp_path, mode):
     fake_session = FakeSession(FakeResponse([event_payload("3", "PullRequestEvent", "Improve agent workflow tests")]))
-    result = poll_intake(tmp_path, fake_session, repos=["example/repo"], topics=["agent", "workflow"], token="test-token")
+
+    def invalid_reply(command, **kwargs):
+        Path(command[command.index("--output-last-message") + 1]).write_text("not json", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    result = poll_intake(tmp_path, fake_session, repos=["example/repo"], topics=["agent", "workflow"],
+                         token="test-token", proposal_mode=mode, command_runner=invalid_reply)
 
     assert result.json_path.exists()
     assert result.markdown_path.exists()
@@ -1977,6 +1939,10 @@ def test_run_intake_once_writes_schema_shaped_digest_latest_and_state(tmp_path):
     assert digest["repositories"] == ["example/repo"]
     assert digest["items"][0]["event_kind"] == "PullRequestEvent"
     assert digest["proposals"][0]["kind"] == "code_patch"
+    assert digest["proposals"][0]["proposal_source"] == "heuristic"
+    if mode == "llm":
+        review = json.loads((tmp_path / "latest-llm-proposal-review.json").read_bytes())
+        assert review["status"] == "rejected" and "not valid JSON" in review["reason"]
     assert state["seen_event_ids"] == ["3"]
     assert memory["repositories"]["example/repo"]["seen"] >= 1
     assert memory["topics"]["agent"]["useful_signals"] == 1
@@ -2105,14 +2071,13 @@ def test_trend_intake_records_event_fetch_errors_without_failing(tmp_path):
 @pytest.mark.parametrize("discovery", [False, True], ids=["release", "discovery"])
 def test_overlapping_intakes_deliver_one_copy(tmp_path, discovery):
     start = Barrier(2)
-    rows = [event_payload("shared", "ReleaseEvent", "release")]
 
     def poll():
         start.wait(timeout=10)
         if discovery:
             return poll_intake(tmp_path, FakeSession(trend_search_response(), FakeResponse([])),
                                trend_config=GitHubTrendConfig())
-        return poll_intake(tmp_path, FakeSession(FakeResponse(rows)), repos=["example/repo"])
+        return poll_releases(tmp_path, "shared")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = pool.submit(poll), pool.submit(poll)
@@ -2122,18 +2087,16 @@ def test_overlapping_intakes_deliver_one_copy(tmp_path, discovery):
     assert sorted(batches) == [[], ["trend:example/trend-agent" if discovery else "shared"]]
 
 
+def poll_releases(root, *event_ids, **options):
+    rows = [event_payload(ident, "ReleaseEvent", ident) for ident in event_ids]
+    return poll_intake(root, FakeSession(FakeResponse(rows)), repos=["example/repo"], **options)
+
+
 @pytest.mark.parametrize("fault", ["memory_parent", "latest_directory"])
 def test_intake_write_failure_keeps_old_batch_and_allows_retry(tmp_path, fault):
     output = tmp_path / "reports"
     cursor = tmp_path / "state.json"
     memory = tmp_path / "memory.json"
-    rows = [event_payload("release", "ReleaseEvent", "release")]
-
-    def poll(reports, learning):
-        return poll_intake(
-            tmp_path, FakeSession(FakeResponse(rows)), repos=["example/repo"],
-            output_dir=reports, state_path=cursor, memory_path=learning,
-        )
 
     if fault == "memory_parent":
         (tmp_path / "file").touch()
@@ -2141,9 +2104,10 @@ def test_intake_write_failure_keeps_old_batch_and_allows_retry(tmp_path, fault):
     else:
         (output / "latest.md").mkdir(parents=True)
     with pytest.raises(OSError):
-        poll(output, memory)
+        poll_releases(tmp_path, "release", output_dir=output, state_path=cursor, memory_path=memory)
     assert not cursor.exists() and not list(output.glob("github-growth-digest-*"))
-    result = poll(tmp_path / "new", tmp_path / "memory.json")
+    result = poll_releases(tmp_path, "release", output_dir=tmp_path / "new", state_path=cursor,
+                           memory_path=tmp_path / "memory.json")
     assert [item["item_id"] for item in result.digest["items"]] == ["release"]
     assert not any(path.is_file() for path in output.iterdir())
 
@@ -2160,19 +2124,13 @@ def interrupt_after_replacement(monkeypatch, target):
 
 
 def test_recovery_finishes_at_original_destinations_after_reconfiguration(tmp_path, monkeypatch):
-    def poll(event_ids, output):
-        rows = [event_payload(ident, "ReleaseEvent", ident) for ident in event_ids]
-        return poll_intake(
-            tmp_path, FakeSession(FakeResponse(rows)), repos=["example/repo"],
-            output_dir=output, state_path=tmp_path / "state.json",
-        )
-
     old = tmp_path / "old"
+    cursor = tmp_path / "state.json"
     with monkeypatch.context() as patcher:
         interrupt_after_replacement(patcher, old / "latest.json")
         with pytest.raises(OSError, match="interrupted"):
-            poll(["original"], old)
-    result = poll(["original", "new"], tmp_path / "new")
+            poll_releases(tmp_path, "original", output_dir=old, state_path=cursor)
+    result = poll_releases(tmp_path, "original", "new", output_dir=tmp_path / "new", state_path=cursor)
     assert [item["item_id"] for item in result.digest["items"]] == ["new"]
     for folder, ident in ((old, "original"), (result.json_path.parent, "new")):
         digest = json.loads((folder / "latest.json").read_bytes())
