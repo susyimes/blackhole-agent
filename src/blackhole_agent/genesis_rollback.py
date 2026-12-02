@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
+from blackhole_agent import entry_checkout
 from blackhole_agent.file_guard import atomic_write_json, replace_file
 from blackhole_agent.milestone_commit import git_index_path, run_git_pathspec
 
@@ -77,7 +78,8 @@ def _pack_staged_blobs(root: Path, tmp: Path, env: dict, staged: set[bytes], arc
         archive.write(pack, "staged.pack", compress_type=ZIP_STORED)
 
 
-def _save_edits(root: Path, destination: Path, runner: Callable, state_dir: Path) -> bool:
+def save_pending_edits(root: Path, destination: Path, runner: Callable, state_dir: Path | None = None,
+                       *, recovery_head: str = "") -> bool:
     """Save the real index and raw pending files off-branch, before the kernel can change either."""
     from blackhole_agent.unbound import run_command
 
@@ -93,19 +95,21 @@ def _save_edits(root: Path, destination: Path, runner: Callable, state_dir: Path
         stamps = {real_index: _stamp(real_index)}
         if real_index.exists():
             shutil.copyfile(real_index, index)
-            run_command(["git", "update-index", "--no-split-index"], cwd=root, env=env, command_runner=runner)
+            run_command(["git", "update-index", "--no-split-index", "--no-fsmonitor", "--no-untracked-cache"],
+                        cwd=root, env=env, command_runner=runner)
         else:
             run_command(["git", "read-tree", "--empty"], cwd=root, env=env, command_runner=runner)
         files = {}
         bundle = tmp / "edits.zip"
         with ZipFile(bundle, "w", compression=ZIP_DEFLATED, strict_timestamps=False) as archive:
             archive.write(index, "index")
-            staged = {name.encode("utf-8") for code, name in entries if code[0] not in " ?"}
-            _pack_staged_blobs(root, tmp, env, staged, archive, runner)
             for name in dict.fromkeys(name for _, name in entries):
-                if _skip_reason(root, name):
-                    continue
                 raw = root / name
+                reason = _skip_reason(root, name)
+                if recovery_head and (reason or (raw / ".git").exists() or name.endswith("/")):
+                    raise RuntimeError(f"Cannot checkpoint pending path {name!r}: {reason or 'nested repository'}")
+                if reason:
+                    continue
                 stamps[raw] = _stamp(raw)
                 if raw.is_file():
                     member = f"work/{len(files)}"
@@ -113,7 +117,12 @@ def _save_edits(root: Path, destination: Path, runner: Callable, state_dir: Path
                     files[name] = member
                 else:
                     files[name] = "directory" if raw.is_dir() else None
+            staged = {name.encode("utf-8") for code, name in entries if code[0] not in " ?"}
+            _pack_staged_blobs(root, tmp, env, staged, archive, runner)
             archive.writestr("paths.json", json.dumps(files))
+            if recovery_head:
+                archive.write(entry_checkout.__file__, "__main__.py")
+                archive.writestr("HEAD", recovery_head)
         if any(_stamp(path) != stamp for path, stamp in stamps.items()) or _entry_status(root, runner, state_dir) != entries:
             raise RuntimeError("Checkout changed while saving pending edits. Retry the selection turn.")
         bundle.chmod(0o600)
@@ -135,12 +144,7 @@ def _install_member(archive: ZipFile, member: str, path: Path) -> None:
 
 
 def _restore_index(root: Path, archive: ZipFile, runner: Callable) -> None:
-    if "staged.pack" in archive.namelist():
-        # Zip streams are not OS file handles. Spool the pack without loading it into RAM.
-        with tempfile.TemporaryFile() as pack, archive.open("staged.pack") as source:
-            shutil.copyfileobj(source, pack)
-            pack.seek(0)
-            runner(["git", "unpack-objects", "-r"], cwd=root, stdin=pack, capture_output=True, check=True, timeout=120)
+    entry_checkout.unpack_staged_blobs(root, archive, runner)
     index = git_index_path(root, runner)
     lock = index.with_name(index.name + ".lock")
     key = hashlib.sha256(os.fsencode(archive.filename)).hexdigest()
@@ -309,7 +313,7 @@ class GenesisRollback:
                     self.restore_files()
             if "edits_turn" not in self.point:
                 turn = self.path.parent.name
-                if _save_edits(self.workspace, self.edits_path(turn), self.runner, self.state_dir):
+                if save_pending_edits(self.workspace, self.edits_path(turn), self.runner, self.state_dir):
                     self.point["edits_turn"] = turn
             atomic_write_json(self.path, self.point)
             return

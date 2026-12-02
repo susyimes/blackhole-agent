@@ -6,13 +6,16 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlsplit
+from uuid import uuid4
 
 import requests
 import typer
@@ -638,6 +641,7 @@ class RollbackPoint:
     rollback_ref: str
     status_porcelain: str
     restore_commands: list[list[str]]
+    recovery_workspace: str = ""
 
 
 _TRANSPORT_ERRORS = (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError)
@@ -1824,27 +1828,14 @@ def bypass_style_labels(proposal: dict[str, Any]) -> list[str]:
 def build_replayable_validation_report(plan: SelfEvolutionPlan, proposal_controls: list[dict[str, Any]]) -> dict[str, Any]:
     """Return the report contract used to replay evidence review before behavior changes."""
 
-    evidence_urls = sorted(
-        {
-            str(url)
-            for proposal in plan.proposals
-            for url in proposal.get("evidence_urls", [])
-            if str(url).strip()
-        }
-    )
-    validation_gates = sorted(
-        {
-            str(proposal.get("validation_gate"))
-            for proposal in plan.proposals
-            if str(proposal.get("validation_gate") or "").strip()
-        }
-    )
-    proposal_ids = [
-        str(proposal.get("proposal_id"))
-        for proposal in plan.proposals
-        if str(proposal.get("proposal_id") or "").strip()
-    ]
+    def unique_values(rows, key):
+        return sorted({str(value) for row in rows for value in row.get(key, []) if str(value).strip()})
+
+    evidence_urls = unique_values(plan.proposals, "evidence_urls")
+    validation_gates = sorted(set(_proposal_values(plan, "validation_gate")))
     review_metadata = [dict(control.get("review_metadata") or {}) for control in proposal_controls]
+    guards = [metadata.get("bypass_label_guard") or {} for metadata in review_metadata]
+    command = {"command": "", "purpose": "", "cwd": plan.repo_path, "exit_code": None}
     report = {
         "schema_version": 1,
         "source_digest_id": plan.source_digest_id,
@@ -1853,14 +1844,7 @@ def build_replayable_validation_report(plan: SelfEvolutionPlan, proposal_control
         "evidence_urls": evidence_urls,
         "validation_gates": validation_gates,
         "proposal_controls": proposal_controls,
-        "reviewer_routes": sorted(
-            {
-                str(route)
-                for metadata in review_metadata
-                for route in metadata.get("reviewer_routes", [])
-                if str(route).strip()
-            }
-        ),
+        "reviewer_routes": unique_values(review_metadata, "reviewer_routes"),
         "coverage_drop_signals": [
             {
                 "proposal_id": str(control.get("proposal_id") or ""),
@@ -1869,20 +1853,8 @@ def build_replayable_validation_report(plan: SelfEvolutionPlan, proposal_control
             for control in proposal_controls
         ],
         "bypass_label_guard": {
-            "status": "blocked"
-            if any(
-                (metadata.get("bypass_label_guard") or {}).get("status") == "blocked"
-                for metadata in review_metadata
-            )
-            else "passed",
-            "blocked_labels": sorted(
-                {
-                    str(label)
-                    for metadata in review_metadata
-                    for label in (metadata.get("bypass_label_guard") or {}).get("blocked_labels", [])
-                    if str(label).strip()
-                }
-            ),
+            "status": "blocked" if any(guard.get("status") == "blocked" for guard in guards) else "passed",
+            "blocked_labels": unique_values(guards, "blocked_labels"),
             "policy": "bypass-style labels are metadata only and cannot grant autonomous local apply",
         },
         "pre_adoption_risk_review": {
@@ -1898,35 +1870,17 @@ def build_replayable_validation_report(plan: SelfEvolutionPlan, proposal_control
         },
         "provenance": {
             "source_digest_id": plan.source_digest_id,
-            "proposal_ids": proposal_ids,
+            "proposal_ids": _proposal_values(plan, "proposal_id"),
             "evidence_urls": evidence_urls,
             "validation_gates": validation_gates,
             "capability_theme_id": str(plan.capability_theme_window.get("theme_id") or ""),
             "rollback_ref": DRAFT_ROLLBACK_REF,
         },
-        "local_commands": [
-            {
-                "command": "",
-                "purpose": "",
-                "cwd": plan.repo_path,
-                "exit_code": None,
-            }
-        ],
+        "local_commands": [command],
         "startup_health_checks": [
-            {
-                "command": "",
-                "purpose": "prove imports and startup paths touched by the candidate still load",
-                "cwd": plan.repo_path,
-                "exit_code": None,
-            }
+            {**command, "purpose": "prove imports and startup paths touched by the candidate still load"}
         ],
-        "outcomes": [
-            {
-                "check": "",
-                "result": "pending",
-                "evidence_artifact": "",
-            }
-        ],
+        "outcomes": [{"check": "", "result": "pending", "evidence_artifact": ""}],
         "rollback_ref": DRAFT_ROLLBACK_REF,
         "skipped_capabilities": ["none recorded"],
         "runtime_capability_changes": [],
@@ -1961,6 +1915,10 @@ def build_replayable_validation_report(plan: SelfEvolutionPlan, proposal_control
     }
     report["completion_status"] = validation_report_completion_status(report)
     return report
+
+
+def _proposal_values(plan: SelfEvolutionPlan, key: str) -> list[str]:
+    return [str(proposal[key]) for proposal in plan.proposals if str(proposal.get(key) or "").strip()]
 
 
 def validation_report_completion_status(report: dict[str, Any]) -> dict[str, Any]:
@@ -3262,11 +3220,7 @@ def render_self_evolution_task(
 
 
 def write_self_evolution_plan(output_dir: Path, plan: SelfEvolutionPlan) -> tuple[Path, Path]:
-    output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    json_path = output_dir / f"self-evolution-plan-{timestamp}.json"
-    markdown_path = output_dir / f"self-evolution-plan-{timestamp}.md"
-    json_text = json.dumps(asdict(plan), indent=2, sort_keys=True) + "\n"
     markdown_text = "\n".join(
         [
             "# Self-Evolution Plan",
@@ -3288,12 +3242,9 @@ def write_self_evolution_plan(output_dir: Path, plan: SelfEvolutionPlan) -> tupl
             plan.task,
         ]
     )
-    json_path.write_text(json_text, encoding="utf-8")
-    markdown_path.write_text(markdown_text + "\n", encoding="utf-8")
-    (output_dir / "latest-self-evolution-plan.json").write_text(json_text, encoding="utf-8")
-    (output_dir / "latest-self-evolution-plan.md").write_text(markdown_text + "\n", encoding="utf-8")
+    paths = _write_growth_record(output_dir, "self-evolution-plan", timestamp, asdict(plan), markdown_text + "\n")
     write_self_model_snapshot(output_dir, plan.self_model_before, phase="before")
-    return json_path, markdown_path
+    return paths
 
 
 def create_rollback_point(
@@ -3302,40 +3253,44 @@ def create_rollback_point(
     status_porcelain: str,
     command_runner: Any = subprocess.run,
 ) -> RollbackPoint:
-    """Create a durable local git ref that can restore the pre-evolution HEAD."""
+    """Pin the original commit and preserve pending edits before the branch switch."""
+    repo_path = repo_path.resolve()
+    run = partial(run_controller_command, cwd=repo_path, command_runner=command_runner, check=True)
+    now = datetime.now(timezone.utc)
+    head = run(["git", "rev-parse", "--verify", "HEAD"]).stdout.strip()
+    branch = run(["git", "branch", "--show-current"]).stdout.strip()
+    namespace = rollback_ref_repo_namespace(repo_path)
+    identifier = f"{now:%Y%m%dT%H%M%SZ}-{uuid4().hex}"
+    rollback_ref = f"refs/blackhole-agent/rollback/{namespace}/{identifier}"
+    commands = build_restore_commands(original_branch=branch, rollback_ref=rollback_ref)
+    recovered = ""
+    archive = None
+    if status_porcelain.strip():
+        from blackhole_agent.genesis_rollback import save_pending_edits
 
-    created_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    head = run_controller_command(
-        ["git", "rev-parse", "--verify", "HEAD"],
-        cwd=repo_path,
-        command_runner=command_runner,
-        check=True,
-    ).stdout.strip()
-    branch = run_controller_command(
-        ["git", "branch", "--show-current"],
-        cwd=repo_path,
-        command_runner=command_runner,
-        check=True,
-    ).stdout.strip()
-    repo_namespace = rollback_ref_repo_namespace(repo_path)
-    rollback_ref = f"refs/blackhole-agent/rollback/{repo_namespace}/{timestamp}-{head[:12]}"
-    run_controller_command(
-        ["git", "update-ref", rollback_ref, head],
-        cwd=repo_path,
-        command_runner=command_runner,
-        check=True,
-    )
-    restore_commands = build_restore_commands(original_branch=branch, rollback_ref=rollback_ref)
-    return RollbackPoint(
-        created_at=created_at,
-        repo_path=str(repo_path),
-        original_branch=branch,
-        original_head=head,
-        rollback_ref=rollback_ref,
-        status_porcelain=status_porcelain,
-        restore_commands=restore_commands,
-    )
+        common = Path(run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.rstrip("\r\n"))
+        root = Path(run(["git", "rev-parse", "--show-toplevel"]).stdout.rstrip("\r\n"))
+        archive = common / "blackhole-growth-rollback" / f"{namespace}-{identifier}.pyz"
+        if not save_pending_edits(root, archive, command_runner, recovery_head=head):
+            raise RuntimeError("Pending edits changed while preparing the rollback point")
+        recovered = str(root.parent / f"growth-recovery-{identifier}")
+        commands = [[getattr(sys, "_base_executable", None) or sys.executable, "-I", str(archive), recovered]]
+    try:
+        current_status = run(["git", "status", "--porcelain", "--untracked-files=all"]).stdout
+        if (bool(status_porcelain.strip()) != bool(current_status.strip())
+                or run(["git", "rev-parse", "HEAD"]).stdout.strip() != head
+                or run(["git", "branch", "--show-current"]).stdout.strip() != branch):
+            raise RuntimeError("Checkout changed while saving the growth rollback point")
+        run(["git", "update-ref", rollback_ref, head, "0" * len(head)])
+    except Exception:
+        if archive is not None:
+            archive.unlink()
+        raise
+    point = RollbackPoint(now.isoformat().replace("+00:00", "Z"), str(repo_path), branch, head, rollback_ref,
+                          status_porcelain, commands, recovered)
+    if archive is not None:
+        write_rollback_point(archive.parent, point)
+    return point
 
 
 def rollback_ref_repo_namespace(repo_path: Path) -> str:
@@ -3353,18 +3308,18 @@ def build_restore_commands(*, original_branch: str, rollback_ref: str) -> list[l
     ]
 
 
-def write_rollback_point(output_dir: Path, rollback_point: RollbackPoint) -> tuple[Path, Path]:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    json_path = output_dir / f"rollback-point-{timestamp}.json"
-    markdown_path = output_dir / f"rollback-point-{timestamp}.md"
-    json_text = json.dumps(asdict(rollback_point), indent=2, sort_keys=True) + "\n"
-    markdown_text = render_rollback_point_markdown(rollback_point)
-    json_path.write_text(json_text, encoding="utf-8")
-    markdown_path.write_text(markdown_text, encoding="utf-8")
-    (output_dir / "latest-rollback-point.json").write_text(json_text, encoding="utf-8")
-    (output_dir / "latest-rollback-point.md").write_text(markdown_text, encoding="utf-8")
+def _write_growth_record(output_dir: Path, name: str, identifier: str, payload: dict, markdown: str) -> tuple[Path, Path]:
+    json_path = output_dir / f"{name}-{identifier}.json"
+    markdown_path = json_path.with_suffix(".md")
+    for path, text in ((json_path, json_text(payload, ensure_ascii=True)), (markdown_path, markdown)):
+        atomic_write_text(path, text)
+        atomic_write_text(output_dir / f"latest-{name}{path.suffix}", text)
     return json_path, markdown_path
+
+
+def write_rollback_point(output_dir: Path, rollback_point: RollbackPoint) -> tuple[Path, Path]:
+    return _write_growth_record(output_dir, "rollback-point", rollback_point.rollback_ref.rsplit("/", 1)[-1],
+                                asdict(rollback_point), render_rollback_point_markdown(rollback_point))
 
 
 def render_rollback_point_markdown(rollback_point: RollbackPoint) -> str:
@@ -3379,28 +3334,25 @@ def render_rollback_point_markdown(rollback_point: RollbackPoint) -> str:
         "",
         "## Recovery Commands",
         "",
-        "Run these from the repository root only after choosing to discard the failed self-evolution diff:",
+        (f"Recover the pre-run edits in a new detached worktree at `{rollback_point.recovery_workspace}`."
+         if rollback_point.recovery_workspace else "Run these from the repository root to discard the growth changes."),
         "",
     ]
-    lines.extend(f"```bash\n{render_shell_command(command)}\n```" for command in rollback_point.restore_commands)
-    lines.extend(
-        [
-            "",
-            "## Notes",
-            "",
-            "- `git reset --hard` discards tracked working tree changes.",
-            "- `git clean -fd` removes untracked files and directories.",
-            "- Keep this artifact outside any cleanup path until the recovered agent has started successfully.",
-            "",
-        ]
-    )
+    shell = "powershell" if os.name == "nt" else "bash"
+    lines.extend(f"```{shell}\n{render_shell_command(command)}\n```" for command in rollback_point.restore_commands)
+    if rollback_point.recovery_workspace:
+        lines.extend(["", "To choose another unused recovery directory, change the final argument.", ""])
+    else:
+        lines.extend(["", "`git reset --hard` discards tracked changes. `git clean -fd` removes untracked files.", ""])
     if rollback_point.status_porcelain.strip():
         lines.extend(["## Pre-Run Dirty Status", "", "```text", rollback_point.status_porcelain.rstrip(), "```", ""])
     return "\n".join(lines)
 
 
 def render_shell_command(command: list[str]) -> str:
-    return " ".join(shlex.quote(part) for part in command)
+    if os.name == "nt":
+        return "& " + " ".join("'" + part.replace("'", "''") + "'" for part in command)
+    return shlex.join(command)
 
 
 def prepare_self_evolution_branch(
@@ -3411,18 +3363,19 @@ def prepare_self_evolution_branch(
     command_runner: Any = subprocess.run,
 ) -> RollbackPoint | None:
     repo_path = Path(plan.repo_path)
-    status = run_controller_command(["git", "status", "--porcelain"], cwd=repo_path, command_runner=command_runner)
-    if not allow_dirty:
-        if status.stdout.strip():
-            raise RuntimeError("Refusing self-evolution on a dirty worktree. Commit/stash changes or pass --allow-dirty.")
+    status = run_controller_command(["git", "status", "--porcelain", "--untracked-files=all"],
+                                    cwd=repo_path, command_runner=command_runner, check=True)
+    if status.stdout.strip() and not allow_dirty:
+        raise RuntimeError("Refusing self-evolution on a dirty worktree. Commit/stash changes or pass --allow-dirty.")
     rollback_point: RollbackPoint | None = None
-    if output_dir is not None:
+    if output_dir is not None or status.stdout.strip():
         rollback_point = create_rollback_point(
             repo_path=repo_path,
             status_porcelain=status.stdout,
             command_runner=command_runner,
         )
-        write_rollback_point(output_dir, rollback_point)
+        if output_dir is not None:
+            write_rollback_point(output_dir, rollback_point)
     run_controller_command(["git", "switch", "-c", plan.branch_name], cwd=repo_path, command_runner=command_runner, check=True)
     return rollback_point
 
@@ -3581,6 +3534,7 @@ def _run_evolution_kernel(
         for proposal in plan.proposals
         if str(proposal.get("proposal_id") or "").strip()
     ]
+    report = build_replayable_validation_report(plan, proposal_controls)
     manifest = {
         "schema_version": 1,
         "started_at": started_at,
@@ -3600,21 +3554,10 @@ def _run_evolution_kernel(
         "last_message_path": str(run_result.last_message_path),
         f"{name}_result_path": str(run_result.result_path),
         "proposal_controls": proposal_controls,
-        "replayable_validation_report": build_replayable_validation_report(plan, proposal_controls),
-        "validation_gates": [
-            str(proposal.get("validation_gate"))
-            for proposal in plan.proposals
-            if str(proposal.get("validation_gate") or "").strip()
-        ],
+        "replayable_validation_report": report,
+        "validation_gates": _proposal_values(plan, "validation_gate"),
         "proposal_ids": [control["proposal_id"] for control in proposal_controls],
-        "evidence_urls": sorted(
-            {
-                str(url)
-                for proposal in plan.proposals
-                for url in proposal.get("evidence_urls", [])
-                if str(url).strip()
-            }
-        ),
+        "evidence_urls": report["evidence_urls"],
     }
     atomic_write_text(
         output_dir / "latest-self-evolution-manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -3635,7 +3578,7 @@ def run_controller_command(
     timeout: int = 30,
     check: bool = False,
 ) -> subprocess.CompletedProcess:
-    completed = command_runner(command, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    completed = command_runner(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
     if check and completed.returncode != 0:
         rendered = " ".join(shlex.quote(part) for part in command)
         raise RuntimeError(f"Command failed ({completed.returncode}): {rendered}\n{completed.stderr}")

@@ -172,21 +172,19 @@ def test_supervisor_promotion_receipt(tmp_path, outcome):
         assert not record.worktree_result.removed
 
 
-def test_supervisor_runner_liveness_marks_reconnected_idle_runner_as_asleep(tmp_path):
-    heartbeat_path = tmp_path / "latest-supervisor-heartbeat.json"
-    heartbeat = {
-        "last_pass_id": "20260617T040000Z",
-        "last_finished_at": "2026-06-17T04:00:00Z",
-        "last_effective_returncode": 0,
-    }
+@pytest.fixture
+def runner_status(tmp_path):
+    def evaluate(*, now=datetime(2026, 6, 17, 4, 10, tzinfo=timezone.utc), connected=True, **fields):
+        heartbeat = {"last_pass_id": "20260617T040000Z", "last_finished_at": "2026-06-17T04:00:00Z",
+                     "last_effective_returncode": 0, **fields}
+        return supervisor_runner_status_from_heartbeat(
+            tmp_path / "latest-supervisor-heartbeat.json", heartbeat=heartbeat, now=now, controller_connected=connected,
+        )
+    return evaluate
 
-    status = supervisor_runner_status_from_heartbeat(
-        heartbeat_path,
-        heartbeat=heartbeat,
-        interval_seconds=3600,
-        now=datetime(2026, 6, 17, 4, 10, tzinfo=timezone.utc),
-        controller_connected=True,
-    )
+
+def test_supervisor_runner_liveness_marks_reconnected_idle_runner_as_asleep(runner_status):
+    status = runner_status()
 
     assert status.status == "runner_asleep"
     assert status.controller_visible_status == "asleep"
@@ -197,43 +195,12 @@ def test_supervisor_runner_liveness_marks_reconnected_idle_runner_as_asleep(tmp_
     assert "asleep" in status.user_visible_message
 
 
-def test_supervisor_runner_liveness_surfaces_active_children_instead_of_sleeping(tmp_path):
-    heartbeat_path = tmp_path / "latest-supervisor-heartbeat.json"
-    heartbeat = {
-        "last_pass_id": "20260617T040000Z",
-        "last_finished_at": "2026-06-17T04:00:00Z",
-        "last_effective_returncode": 0,
-        "child_sessions": [
-            {
-                "id": "child-a",
-                "state": "running",
-                "busy": True,
-                "current_task_status": "searching",
-                "pending_elicitations_count": 0,
-            },
-            {
-                "id": "child-b",
-                "state": "sleeping",
-                "busy": False,
-                "current_task_status": "idle",
-                "pending_elicitations_count": 0,
-            },
-            {
-                "id": "child-c",
-                "state": "sleeping",
-                "busy": False,
-                "pending_elicitations_count": 1,
-            },
-        ],
-    }
-
-    status = supervisor_runner_status_from_heartbeat(
-        heartbeat_path,
-        heartbeat=heartbeat,
-        interval_seconds=3600,
-        now=datetime(2026, 6, 17, 4, 10, tzinfo=timezone.utc),
-        controller_connected=True,
-    )
+def test_supervisor_runner_liveness_surfaces_active_children_instead_of_sleeping(runner_status):
+    status = runner_status(child_sessions=[
+        {"id": "child-a", "state": "running", "busy": True, "current_task_status": "searching", "pending_elicitations_count": 0},
+        {"id": "child-b", "state": "sleeping", "busy": False, "current_task_status": "idle", "pending_elicitations_count": 0},
+        {"id": "child-c", "state": "sleeping", "busy": False, "pending_elicitations_count": 1},
+    ])
 
     assert status.status == "child_agents_active"
     assert status.controller_visible_status == "children_active"
@@ -244,27 +211,12 @@ def test_supervisor_runner_liveness_surfaces_active_children_instead_of_sleeping
     assert "2 child agents active" in status.user_visible_message
 
 
-def test_supervisor_runner_liveness_surfaces_terminating_children_until_cleanup_finishes(tmp_path):
-    heartbeat = {
-        "last_pass_id": "20260618T223207Z",
-        "last_finished_at": "2026-06-18T22:32:07Z",
-        "last_effective_returncode": 0,
-        "child_sessions": [
-            {
-                "id": "terminating-cli-transport",
-                "pass_id": "20260618T223207Z",
-                "state": "terminating",
-                "busy": False,
-                "current_task_status": "",
-                "pending_elicitations_count": 0,
-            }
-        ],
-    }
-
-    status = supervisor_runner_status_from_heartbeat(
-        tmp_path / "latest-supervisor-heartbeat.json",
-        heartbeat=heartbeat,
-        now=datetime(2026, 6, 18, 22, 40, tzinfo=timezone.utc),
+def test_supervisor_runner_liveness_surfaces_terminating_children_until_cleanup_finishes(runner_status):
+    pass_id = "20260618T223207Z"
+    status = runner_status(
+        last_pass_id=pass_id, last_finished_at="2026-06-18T22:32:07Z", now=datetime(2026, 6, 18, 22, 40, tzinfo=timezone.utc),
+        child_sessions=[{"id": "terminating-cli-transport", "pass_id": pass_id, "state": "terminating",
+                         "busy": False, "current_task_status": "", "pending_elicitations_count": 0}],
     )
 
     assert status.status == "child_agents_active"
@@ -282,33 +234,15 @@ def test_supervisor_runner_liveness_surfaces_terminating_children_until_cleanup_
     ]
 
 
-def test_supervisor_runner_liveness_ignores_pending_children_from_other_pass(tmp_path):
-    heartbeat = {
-        "last_pass_id": "20260617T054315Z",
-        "last_finished_at": "2026-06-17T05:43:15Z",
-        "last_effective_returncode": 0,
-        "active_child_count": 1,
-        "child_sessions": [
-            {
-                "id": "stale-pending-card",
-                "pass_id": "20260617T044315Z",
-                "state": "awaiting_user",
-                "pending_elicitations_count": 1,
-            },
-            {
-                "id": "current-idle-child",
-                "pass_id": "20260617T054315Z",
-                "state": "sleeping",
-                "current_task_status": "idle",
-                "pending_elicitations_count": 0,
-            },
+def test_supervisor_runner_liveness_ignores_pending_children_from_other_pass(runner_status):
+    pass_id = "20260617T054315Z"
+    status = runner_status(
+        last_pass_id=pass_id, last_finished_at="2026-06-17T05:43:15Z", now=datetime(2026, 6, 17, 5, 50, tzinfo=timezone.utc),
+        active_child_count=1, child_sessions=[
+            {"id": "stale-pending-card", "pass_id": "20260617T044315Z", "state": "awaiting_user", "pending_elicitations_count": 1},
+            {"id": "current-idle-child", "pass_id": pass_id, "state": "sleeping", "current_task_status": "idle",
+             "pending_elicitations_count": 0},
         ],
-    }
-
-    status = supervisor_runner_status_from_heartbeat(
-        tmp_path / "latest-supervisor-heartbeat.json",
-        heartbeat=heartbeat,
-        now=datetime(2026, 6, 17, 5, 50, tzinfo=timezone.utc),
     )
 
     assert status.status == "runner_asleep"
@@ -318,29 +252,9 @@ def test_supervisor_runner_liveness_ignores_pending_children_from_other_pass(tmp
     assert status.active_child_sessions == []
 
 
-def test_supervisor_runner_liveness_counts_nested_child_sessions(tmp_path):
-    heartbeat = {
-        "last_pass_id": "20260617T040000Z",
-        "last_finished_at": "2026-06-17T04:00:00Z",
-        "last_effective_returncode": 0,
-        "child_sessions": {
-            "child-a": {
-                "status": "sleeping",
-                "children": {
-                    "grandchild-a": {
-                        "status": "busy",
-                        "current_task_status": "validating",
-                    }
-                },
-            }
-        },
-    }
-
-    status = supervisor_runner_status_from_heartbeat(
-        tmp_path / "latest-supervisor-heartbeat.json",
-        heartbeat=heartbeat,
-        now=datetime(2026, 6, 17, 4, 10, tzinfo=timezone.utc),
-    )
+def test_supervisor_runner_liveness_counts_nested_child_sessions(runner_status):
+    nested = {"grandchild-a": {"status": "busy", "current_task_status": "validating"}}
+    status = runner_status(child_sessions={"child-a": {"status": "sleeping", "children": nested}})
 
     assert status.status == "child_agents_active"
     assert status.active_child_count == 1
@@ -348,43 +262,19 @@ def test_supervisor_runner_liveness_counts_nested_child_sessions(tmp_path):
     assert status.active_child_sessions[0]["id"] == "grandchild-a"
 
 
-def test_supervisor_runner_liveness_distinguishes_disconnect_from_asleep(tmp_path):
-    heartbeat_path = tmp_path / "latest-supervisor-heartbeat.json"
-    heartbeat = {
-        "last_pass_id": "20260617T040000Z",
-        "last_finished_at": "2026-06-17T04:00:00Z",
-        "last_effective_returncode": 0,
-    }
-
-    status = supervisor_runner_status_from_heartbeat(
-        heartbeat_path,
-        heartbeat=heartbeat,
-        now=datetime(2026, 6, 17, 4, 10, tzinfo=timezone.utc),
-        controller_connected=False,
-    )
+def test_supervisor_runner_liveness_distinguishes_disconnect_from_asleep(runner_status):
+    status = runner_status(connected=False)
 
     assert status.status == "controller_disconnected"
     assert status.controller_visible_status == "disconnected"
     assert status.reason == "controller_not_connected"
 
 
-def test_supervisor_runner_liveness_marks_missing_or_stale_heartbeat_unavailable(tmp_path):
-    heartbeat_path = tmp_path / "latest-supervisor-heartbeat.json"
-
+def test_supervisor_runner_liveness_marks_missing_or_stale_heartbeat_unavailable(tmp_path, runner_status):
     missing = supervisor_runner_status_from_heartbeat(
-        heartbeat_path,
-        now=datetime(2026, 6, 17, 4, 10, tzinfo=timezone.utc),
+        tmp_path / "latest-supervisor-heartbeat.json", now=datetime(2026, 6, 17, 4, 10, tzinfo=timezone.utc),
     )
-    stale = supervisor_runner_status_from_heartbeat(
-        heartbeat_path,
-        heartbeat={
-            "last_pass_id": "20260617T010000Z",
-            "last_finished_at": "2026-06-17T01:00:00Z",
-            "last_effective_returncode": 0,
-        },
-        interval_seconds=3600,
-        now=datetime(2026, 6, 17, 4, 10, tzinfo=timezone.utc),
-    )
+    stale = runner_status(last_pass_id="20260617T010000Z", last_finished_at="2026-06-17T01:00:00Z")
 
     assert missing.status == "runner_unavailable"
     assert missing.reason == "missing_heartbeat"
@@ -392,16 +282,8 @@ def test_supervisor_runner_liveness_marks_missing_or_stale_heartbeat_unavailable
     assert stale.reason == "stale_or_invalid_heartbeat"
 
 
-def test_supervisor_runner_liveness_surfaces_failed_last_pass(tmp_path):
-    status = supervisor_runner_status_from_heartbeat(
-        tmp_path / "latest-supervisor-heartbeat.json",
-        heartbeat={
-            "last_pass_id": "20260617T040000Z",
-            "last_finished_at": "2026-06-17T04:00:00Z",
-            "last_effective_returncode": 7,
-        },
-        now=datetime(2026, 6, 17, 4, 10, tzinfo=timezone.utc),
-    )
+def test_supervisor_runner_liveness_surfaces_failed_last_pass(runner_status):
+    status = runner_status(last_effective_returncode=7)
 
     assert status.status == "runner_failed"
     assert status.controller_visible_status == "failed"

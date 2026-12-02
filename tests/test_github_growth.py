@@ -1122,61 +1122,37 @@ def test_pr_event_digest_pressure_records_uncertainty_and_rejects_duplicate_prop
 
 
 def test_repeated_untitled_review_events_require_non_generic_corroboration_for_behavior_proposals():
-    digest = evidence_digest("github-growth-review-anchor-pressure", "2026-06-23T02:56:52Z",
-        digest_item(
-            "review-1", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/598#pullrequestreview-4541005030",
-            summary="submitted pull request review (commented): untitled pull request",
-            reason="review anchor exposed without inspected finding details", confidence=0.82),
-        digest_item(
-            "review-2", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/769#pullrequestreview-4549609007",
-            summary="submitted pull request review (commented): untitled pull request",
-            reason="review anchor exposed without inspected finding details", confidence=0.81),
-        digest_item(
-            "review-3", "PullRequestReviewEvent", "https://github.com/omnigent-ai/omnigent/pull/833#pullrequestreview-4542080133",
-            summary="submitted pull request review (commented): untitled pull request",
-            reason="review anchor exposed without inspected finding details", confidence=0.8),
+    digest_id = "github-growth-review-anchor-pressure"
+    review_ids = [("review-1", 598, 4541005030, 0.82), ("review-2", 769, 4549609007, 0.81),
+                  ("review-3", 833, 4542080133, 0.8)]
+    reviews = [
+        digest_item(item, "PullRequestReviewEvent", f"https://github.com/omnigent-ai/omnigent/pull/{pr}#pullrequestreview-{review}",
+                    summary="submitted pull request review (commented): untitled pull request",
+                    reason="review anchor exposed without inspected finding details", confidence=confidence)
+        for item, pr, review, confidence in review_ids
+    ]
+    digest = evidence_digest(digest_id, "2026-06-23T02:56:52Z", *reviews,
         digest_item("covered-push", "PushEvent", "https://github.com/omnigent-ai/omnigent/commit/validation123",
                     summary="test(runner): add context budget validation coverage",
                     reason="commit message names test coverage for runner behavior", confidence=0.7),
     )
     evidence_package = build_proposal_evidence_package(digest, max_items=4, max_item_text_chars=180)
+    candidate = candidate_proposal(
+        "review-anchor-feature-route", "test", ["review-1", "review-2"],
+        summary="Add a feature-specific test from untitled review anchors.",
+        validation_task="Run a focused proposal interpreter test.",
+        rationale="Repeated review anchors suggest a useful local validation route.",
+        uncertainty="Review titles are generic and missing detail, so the upstream finding is unknown.",
+        self_effect="Would overfit low-detail public review activity.",
+    )
+    def review(proposal):
+        reply = proposal_reply(digest_id, "Repeated low-detail review anchors are uncertainty context.", proposal)
+        return review_llm_proposal_response(reply, evidence_package, mode="hybrid")
 
-    review_only_response = {
-        "schema_version": 1,
-        "input_digest_id": "github-growth-review-anchor-pressure",
-        "run_interpretation": "Repeated low-detail review anchors are uncertainty context.",
-        "self_model_reading": {"status": "unchanged"},
-        "proposals": [
-            {
-                "proposal_id": "review-anchor-feature-route",
-                "kind": "test",
-                "summary": "Add a feature-specific test from untitled review anchors.",
-                "evidence_refs": ["review-1", "review-2"],
-                "added_risk_flags": [],
-                "validation_task": "Run a focused proposal interpreter test.",
-                "rationale": "Repeated review anchors suggest a useful local validation route.",
-                "uncertainty": "Review titles are generic and missing detail, so the upstream finding is unknown.",
-                "self_effect": "Would overfit low-detail public review activity.",
-                "action_lane": "local_validation_candidate",
-            }
-        ],
-        "rejected_items": [],
-    }
-    corroborated_response = {
-        **review_only_response,
-        "proposals": [
-            {
-                **review_only_response["proposals"][0],
-                "proposal_id": "review-anchor-corroborated-route",
-                "evidence_refs": ["review-1", "covered-push"],
-                "rationale": "The review anchor is low-detail, while the push independently names test coverage.",
-            }
-        ],
-    }
-
-    review_only = review_llm_proposal_response(json.dumps(review_only_response), evidence_package, mode="hybrid")
-    corroborated = review_llm_proposal_response(json.dumps(corroborated_response), evidence_package, mode="hybrid")
-
+    review_only = review(candidate)
+    corroborated = review({**candidate, "proposal_id": "review-anchor-corroborated-route",
+                           "evidence_refs": ["review-1", "covered-push"],
+                           "rationale": "The review anchor is low-detail, while the push independently names test coverage."})
     uncertainty = evidence_package["context_budget"]["evidence_truncation_uncertainty"]
     assert uncertainty["selected_generic_pr_count"] == 3
     assert uncertainty["repeated_generic_pr_cluster_count"] == 1
@@ -1563,33 +1539,22 @@ def test_context_budget_preflight_reports_non_truncated_local_metadata_only():
     assert "https://github.com/microsoft/fastcontext" not in preflight_json
 
 
-@pytest.mark.parametrize(
-    ("model", "provider_family", "model_family"),
-    [
-        ("databricks-gpt-5", "gpt", "gpt"),
-        ("databricks-gemini-2-5-pro", "gemini", "gemini"),
-    ],
-)
-def test_provider_routing_preflight_detects_codex_gateway_misroute_without_url_leakage(
-    model: str,
-    provider_family: str,
-    model_family: str,
-):
-    preflight = build_provider_routing_preflight(
-        {
-            "provider": "openai",
-            "model": model,
-            "base_url": "https://workspace.example.test/ai-gateway/codex/v1",
-        }
+def openai_provider_preflight(model, route, *, env=None, **config):
+    return build_provider_routing_preflight(
+        {"provider": "openai", "model": model, "base_url": f"https://workspace.example.test/{route}", **config}, env=env,
     )
 
+
+@pytest.mark.parametrize("model,family", [("databricks-gpt-5", "gpt"), ("databricks-gemini-2-5-pro", "gemini")])
+def test_provider_routing_preflight_detects_codex_gateway_misroute_without_url_leakage(model, family):
+    preflight = openai_provider_preflight(model, "ai-gateway/codex/v1")
     assert preflight == {
         "schema_version": 1,
         "status": "misrouted_codex_gateway",
         "local_metadata_only": True,
         "external_fetch_performed": False,
-        "provider_family": provider_family,
-        "model_family": model_family,
+        "provider_family": family,
+        "model_family": family,
         "route_shape": "codex_gateway",
         "config_status": "ok",
         "missing_config_fields": [],
@@ -1609,14 +1574,7 @@ def test_provider_routing_preflight_detects_codex_gateway_misroute_without_url_l
 
 
 def test_provider_routing_preflight_accepts_gemini_serving_endpoint_route():
-    preflight = build_provider_routing_preflight(
-        {
-            "provider": "openai",
-            "model": "databricks-gemini-2-5-pro",
-            "base_url": "https://workspace.example.test/serving-endpoints",
-        }
-    )
-
+    preflight = openai_provider_preflight("databricks-gemini-2-5-pro", "serving-endpoints")
     assert preflight["status"] == "route_ok"
     assert preflight["provider_family"] == "gemini"
     assert preflight["model_family"] == "gemini"
@@ -1627,51 +1585,22 @@ def test_provider_routing_preflight_accepts_gemini_serving_endpoint_route():
     assert "workspace.example.test" not in json.dumps(preflight, sort_keys=True)
 
 
-def test_provider_routing_preflight_reports_missing_token_without_secret_leakage():
-    preflight = build_provider_routing_preflight(
-        {
-            "provider": "openai",
-            "model": "databricks-gpt-5",
-            "base_url": "https://workspace.example.test/serving-endpoints/chat",
-            "token_env": "PROVIDER_API_KEY",
-            "requires_api_key": True,
-        },
-        env={},
-    )
-
-    assert preflight["status"] == "missing_required_config"
-    assert preflight["config_status"] == "missing_required_config"
-    assert preflight["missing_config_fields"] == ["token"]
+@pytest.mark.parametrize("present", [False, True], ids=["missing_required_token", "present_token_stays_private"])
+def test_provider_routing_preflight_required_token(present):
+    secret = "sk-live-secret-token"
+    config = {"token_env": "PROVIDER_API_KEY", "requires_api_key": True}
+    preflight = openai_provider_preflight("databricks-gpt-5", "serving-endpoints/chat", **config,
+                                          env={"PROVIDER_API_KEY": secret} if present else {})
+    assert preflight["status"] == ("route_ok" if present else "missing_required_config")
+    assert preflight["config_status"] == ("ok" if present else "missing_required_config")
+    assert preflight["missing_config_fields"] == ([] if present else ["token"])
     assert preflight["token_env_names"] == ["PROVIDER_API_KEY"]
-    assert preflight["token_env_present"] == {"PROVIDER_API_KEY": False}
+    assert preflight["token_env_present"] == {"PROVIDER_API_KEY": present}
     assert preflight["token_required"] is True
     assert preflight["token_value_recorded"] is False
     assert preflight["inline_token_present"] is False
-    preflight_json = json.dumps(preflight, sort_keys=True)
-    assert "workspace.example.test" not in preflight_json
-    assert "serving-endpoints/chat" not in preflight_json
-
-
-def test_provider_routing_preflight_records_token_presence_without_token_value():
-    preflight = build_provider_routing_preflight(
-        {
-            "provider": "openai",
-            "model": "databricks-gpt-5",
-            "base_url": "https://workspace.example.test/serving-endpoints/chat",
-            "token_env": "PROVIDER_API_KEY",
-            "requires_api_key": True,
-        },
-        env={"PROVIDER_API_KEY": "sk-live-secret-token"},
-    )
-
-    assert preflight["status"] == "route_ok"
-    assert preflight["config_status"] == "ok"
-    assert preflight["missing_config_fields"] == []
-    assert preflight["token_env_present"] == {"PROVIDER_API_KEY": True}
-    assert preflight["token_value_recorded"] is False
-    preflight_json = json.dumps(preflight, sort_keys=True)
-    assert "sk-live-secret-token" not in preflight_json
-    assert "workspace.example.test" not in preflight_json
+    rendered = json.dumps(preflight, sort_keys=True)
+    assert all(value not in rendered for value in (secret, "workspace.example.test", "serving-endpoints/chat"))
 
 
 def test_context_budget_preflight_reports_item_truncation_and_text_pressure():
@@ -2541,6 +2470,42 @@ def test_prepare_self_evolution_branch_writes_rollback_point(tmp_path):
     assert latest["restore_commands"][2] == ["git", "clean", "-fd"]
     assert git("rev-parse", rollback_point.rollback_ref) == base
     assert git("branch", "--show-current") == plan.branch_name
+
+
+def test_dirty_growth_rollback_refuses_occupied_destination_and_can_be_reused(tmp_path):
+    repo = tmp_path / "repo"
+    git = init_growth_checkout(repo)
+    git("config", "status.showUntrackedFiles", "no")
+    (repo / ".git/info/exclude").write_text(".env\n", encoding="utf-8")
+    (repo / ".env").write_bytes(b"local only")
+    (repo / "pending").write_bytes(b"operator")
+    plan = build_self_evolution_plan(digest_with_proposal(), repo_path=repo)
+    point = prepare_self_evolution_branch(plan, allow_dirty=True)
+    receipt = repo / ".git/blackhole-growth-rollback/latest-rollback-point.json"
+    command, = json.loads(receipt.read_bytes())["restore_commands"]
+    destination = Path(point.recovery_workspace)
+    destination.mkdir()
+    (destination / "existing").write_bytes(b"keep")
+    assert subprocess.run(command, cwd=repo, capture_output=True).returncode != 0
+    assert (destination / "existing").read_bytes() == b"keep"
+    for name in ("first restore", "second restore"):
+        alternate = tmp_path / name
+        subprocess.run([*command[:-1], str(alternate)], cwd=repo, check=True, capture_output=True)
+        assert (alternate / "pending").read_bytes() == b"operator" and not (alternate / ".env").exists()
+
+
+@pytest.mark.parametrize("path", ["credentials.json", "nested"])
+def test_dirty_growth_rollback_stops_before_switch_when_pending_path_cannot_be_saved(tmp_path, path):
+    git = init_growth_checkout(tmp_path)
+    if path == "nested":
+        git("init", "-q", path)
+    else:
+        (tmp_path / path).write_bytes(b"local only")
+    plan = build_self_evolution_plan(digest_with_proposal(), repo_path=tmp_path)
+    with pytest.raises(RuntimeError, match="Cannot checkpoint pending path"):
+        prepare_self_evolution_branch(plan, allow_dirty=True)
+    assert git("branch", "--show-current") == "main" and (tmp_path / path).exists()
+    assert not list((tmp_path / ".git/blackhole-growth-rollback").glob("*.pyz"))
 
 
 BOUNDARY_REQUIREMENT = (

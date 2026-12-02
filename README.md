@@ -654,28 +654,23 @@ storage root.
 
 ## Rollback First
 
-Before `codex` mode switches to a self-evolution branch, the controller writes:
+Before a growth kernel switches branches, the controller records the starting branch, commit,
+status and recovery command in `latest-rollback-point.json` and `latest-rollback-point.md`.
+For a clean start, the receipt contains an in-place Git reset and clean. Running those commands
+discards tracked and untracked work created since that checkpoint.
 
-- `latest-rollback-point.json`
-- `latest-rollback-point.md`
+With `--allow-dirty`, a dirty checkout gets a self-contained Python archive of its index,
+staged objects and Git-visible pending files. Run the command in the receipt to recover them
+in a new detached worktree at `recovery_workspace`. The staged and working versions of a
+partially staged file are recovered independently. An existing destination is refused. To
+recover again, change the final argument to another unused directory.
 
-The rollback point records:
-
-- original branch
-- original HEAD
-- local rollback ref
-- pre-run dirty status
-- explicit recovery commands
-
-The recovery path is intentionally explicit because it can discard work:
-
-```bash
-git switch <original-branch>
-git reset --hard <rollback-ref>
-git clean -fd
-```
-
-This is the escape hatch if a future activation cannot start, imports break, or unsafe behavior appears.
+The archive and a second copy of the receipt live in `blackhole-growth-rollback` under
+Git's common directory (`git rev-parse --path-format=absolute --git-common-dir`).
+Recovery requires the common repository, Git and Python and works after the original linked
+worktree and its growth output have been removed. Ignored untracked files stay local.
+Pending protected filenames, links and nested repositories stop dispatch before the branch
+switch. Older receipts containing only a dirty status and reset commands have no saved file contents.
 
 ## Autonomy Model
 
