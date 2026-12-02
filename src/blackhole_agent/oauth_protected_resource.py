@@ -34,10 +34,15 @@ import html
 import ipaddress
 import json
 import secrets
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Iterator, Mapping
+from urllib import request as urlrequest
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunsplit
 
 from blackhole_agent.invocation_token_scopes import TokenPrincipal, UNRESTRICTED
@@ -725,153 +730,165 @@ def parse_form(raw: bytes) -> dict[str, list[str]]:
     return parse_qs(text, keep_blank_values=True)
 
 
+_OAUTH_PROOF_TOOL = "capability.absorbed-text-reverser"
+
+
+class _OAuthProofNoRedirect(urlrequest.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):  # noqa: ANN001
+        raise urlrequest.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _write_oauth_proof_workspace(root: Path) -> None:
+    tool_dir = root / "capabilities" / "absorbed" / "text-reverser"
+    tool_dir.mkdir(parents=True)
+    (tool_dir / "tool.py").write_text(
+        "import json, sys\n"
+        "state = json.load(sys.stdin)\n"
+        "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n",
+        encoding="utf-8",
+    )
+    (tool_dir / "absorption.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "slug": "text-reverser",
+                "name": "probe text reverser",
+                "command": ["python", "tool.py"],
+                "requires": ["raw_text"],
+                "provides": ["reversed_text"],
+                "cases": [
+                    {"input": {"raw_text": "ab"}, "expect": {"reversed_text": "ba"}},
+                    {"input": {"raw_text": "cd"}, "expect": {"reversed_text": "dc"}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "capabilities" / "ledger.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "updated_at": "",
+                "capabilities": {
+                    _OAUTH_PROOF_TOOL: {
+                        "id": _OAUTH_PROOF_TOOL,
+                        "name": "probe text reverser",
+                        "kind": "python",
+                        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
+                        "proof_command": "uv run python -c \"pass\"",
+                        "dependencies": [],
+                        "behavior_paths": [],
+                        "capability_delta": "",
+                        "tags": [],
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:00:00Z",
+                        "last_proved_at": "2026-01-01T00:00:00Z",
+                        "last_proof_exit_code": 0,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "oauth-proof"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+
+def _oauth_proof_request(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    token: str | None = None,
+    form: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+    follow: bool = True,
+) -> tuple[int, object, dict[str, str]]:
+    data = None
+    extra = dict(headers or {})
+    if form is not None:
+        data = urlencode(form).encode("utf-8")
+        extra.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    elif payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        extra.setdefault("Content-Type", "application/json")
+    req = urlrequest.Request(url, data=data, method=method)
+    for key, value in extra.items():
+        req.add_header(key, value)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    opener = urlrequest.build_opener() if follow else urlrequest.build_opener(_OAuthProofNoRedirect())
+    try:
+        with opener.open(req, timeout=45) as response:
+            captured = {key.lower(): value for key, value in response.headers.items()}
+            raw = response.read().decode("utf-8")
+            try:
+                parsed: object = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                parsed = raw
+            return int(response.status), parsed, captured
+    except HTTPError as exc:
+        captured = {key.lower(): value for key, value in (exc.headers.items() if exc.headers else [])}
+        try:
+            body = exc.read().decode("utf-8")
+        except Exception:
+            body = ""
+        try:
+            parsed = json.loads(body) if body else None
+        except json.JSONDecodeError:
+            parsed = body
+        return int(exc.code), parsed, captured
+    except (URLError, TimeoutError, OSError) as exc:
+        return 0, {"error": f"{type(exc).__name__}: {exc}"}, {}
+
+@contextmanager
+def _oauth_proof_server(root: Path, *, token: str | None = None) -> Iterator[str]:
+    from blackhole_agent.capability_service import build_server
+    from blackhole_agent.mcp_http_transport import _running_http_fixture
+
+    _write_oauth_proof_workspace(root)
+    server = build_server(root, host="127.0.0.1", port=0, token=token)
+    with _running_http_fixture(server):
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def _probe_unprotected_oauth_server(root: Path, path: str, health_key: str, text: str) -> bool:
+    with _oauth_proof_server(root) as origin:
+        health_status, health, _ = _oauth_proof_request("GET", f"{origin}/health")
+        absent_status, _, _ = _oauth_proof_request("GET", origin + path)
+        invoke_status, invoked, _ = _oauth_proof_request(
+            "POST", f"{origin}/invoke", {"capability_id": _OAUTH_PROOF_TOOL, "input": {"raw_text": text}},
+        )
+        return (
+            health_status == 200 and isinstance(health, dict) and health.get(health_key) is False
+            and absent_status == 404 and invoke_status == 200 and isinstance(invoked, dict)
+            and invoked.get("output", {}).get("reversed_text") == text[::-1]
+        )
+
+
 def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
     """Hermetic proof: RFC 9728 discovery plus PKCE token unlocks live MCP/invoke."""
 
-    import tempfile
-    import threading
-    from pathlib import Path
-    from urllib import request as urlrequest
-    from urllib.error import HTTPError, URLError
-    from urllib.parse import parse_qs as parse_query
-    from urllib.parse import urlencode as encode_query
-    from urllib.parse import urlsplit as split_url
-
     from blackhole_agent.capability_compounder import legacy_pipeline_was_used
-    from blackhole_agent.capability_service import build_server
 
-    class NoRedirect(urlrequest.HTTPRedirectHandler):
-        def http_error_302(self, req, fp, code, msg, headers):  # noqa: ANN001
-            raise urlrequest.HTTPError(req.full_url, code, msg, headers, fp)
-
-        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-    reverse_id = "capability.absorbed-text-reverser"
     operator = "operator-oauth-proof"
     probe_text = "oauth-9728-pkce"
     expected_reverse = probe_text[::-1]
 
-    def write_workspace(root: Path) -> None:
-        tool_dir = root / "capabilities" / "absorbed" / "text-reverser"
-        tool_dir.mkdir(parents=True)
-        (tool_dir / "tool.py").write_text(
-            "import json, sys\n"
-            "state = json.load(sys.stdin)\n"
-            "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n",
-            encoding="utf-8",
-        )
-        (tool_dir / "absorption.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "slug": "text-reverser",
-                    "name": "probe text reverser",
-                    "command": ["python", "tool.py"],
-                    "requires": ["raw_text"],
-                    "provides": ["reversed_text"],
-                    "cases": [
-                        {"input": {"raw_text": "ab"}, "expect": {"reversed_text": "ba"}},
-                        {"input": {"raw_text": "cd"}, "expect": {"reversed_text": "dc"}},
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-        (root / "capabilities" / "ledger.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "updated_at": "",
-                    "capabilities": {
-                        reverse_id: {
-                            "id": reverse_id,
-                            "name": "probe text reverser",
-                            "kind": "python",
-                            "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-                            "proof_command": "uv run python -c \"pass\"",
-                            "dependencies": [],
-                            "behavior_paths": [],
-                            "capability_delta": "",
-                            "tags": [],
-                            "created_at": "2026-01-01T00:00:00Z",
-                            "updated_at": "2026-01-01T00:00:00Z",
-                            "last_proved_at": "2026-01-01T00:00:00Z",
-                            "last_proof_exit_code": 0,
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        (root / "pyproject.toml").write_text(
-            '[project]\nname = "oauth-proof"\nversion = "0.1.0"\n',
-            encoding="utf-8",
-        )
-
-    def request(
-        method: str,
-        url: str,
-        payload: dict[str, Any] | None = None,
-        *,
-        token: str | None = None,
-        form: dict[str, str] | None = None,
-        headers: dict[str, str] | None = None,
-        follow: bool = True,
-    ) -> tuple[int, object, dict[str, str]]:
-        data = None
-        extra = dict(headers or {})
-        if form is not None:
-            data = encode_query(form).encode("utf-8")
-            extra.setdefault("Content-Type", "application/x-www-form-urlencoded")
-        elif payload is not None:
-            data = json.dumps(payload).encode("utf-8")
-            extra.setdefault("Content-Type", "application/json")
-        req = urlrequest.Request(url, data=data, method=method)
-        for key, value in extra.items():
-            req.add_header(key, value)
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
-        opener = urlrequest.build_opener() if follow else urlrequest.build_opener(NoRedirect())
-        try:
-            with opener.open(req, timeout=45) as response:
-                captured = {key.lower(): value for key, value in response.headers.items()}
-                raw = response.read().decode("utf-8")
-                try:
-                    parsed: object = json.loads(raw) if raw else {}
-                except json.JSONDecodeError:
-                    parsed = raw
-                return int(response.status), parsed, captured
-        except HTTPError as exc:
-            captured = {key.lower(): value for key, value in (exc.headers.items() if exc.headers else [])}
-            try:
-                body = exc.read().decode("utf-8")
-            except Exception:
-                body = ""
-            try:
-                parsed = json.loads(body) if body else None
-            except json.JSONDecodeError:
-                parsed = body
-            return int(exc.code), parsed, captured
-        except (URLError, TimeoutError, OSError) as exc:
-            return 0, {"error": f"{type(exc).__name__}: {exc}"}, {}
-
     checks: dict[str, bool] = {}
     with tempfile.TemporaryDirectory(prefix="oauth-resource-proof-") as directory:
-        root = Path(directory) / "repo"
-        write_workspace(root)
-        server = build_server(root, host="127.0.0.1", port=0, token=operator)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            origin = f"http://127.0.0.1:{server.server_address[1]}"
+        with _oauth_proof_server(Path(directory) / "repo", token=operator) as origin:
             mcp = f"{origin}/mcp"
-            health_status, health, _ = request("GET", f"{origin}/health")
+            health_status, health, _ = _oauth_proof_request("GET", f"{origin}/health")
             checks["health"] = (
                 health_status == 200
                 and isinstance(health, dict)
                 and health.get("oauth_protected_resource") is True
             )
-            unauth_status, unauth, unauth_headers = request(
+            unauth_status, unauth, unauth_headers = _oauth_proof_request(
                 "POST",
                 mcp,
                 {
@@ -889,14 +906,14 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 and "resource_metadata=" in www
                 and RESOURCE_METADATA_PATH in www
             )
-            meta_status, meta, _ = request("GET", f"{origin}{RESOURCE_METADATA_PATH}")
+            meta_status, meta, _ = _oauth_proof_request("GET", f"{origin}{RESOURCE_METADATA_PATH}")
             checks["resource_metadata"] = (
                 meta_status == 200
                 and isinstance(meta, dict)
                 and meta.get("resource") == mcp
                 and origin in (meta.get("authorization_servers") or [])
             )
-            as_status, as_meta, _ = request("GET", f"{origin}{AUTHORIZATION_SERVER_METADATA_PATH}")
+            as_status, as_meta, _ = _oauth_proof_request("GET", f"{origin}{AUTHORIZATION_SERVER_METADATA_PATH}")
             checks["as_metadata"] = (
                 as_status == 200
                 and isinstance(as_meta, dict)
@@ -907,7 +924,7 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 and "S256" in (as_meta.get("code_challenge_methods_supported") or [])
             )
             redirect = "http://127.0.0.1:9/cb"
-            reg_status, registered, _ = request(
+            reg_status, registered, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}{REGISTER_PATH}",
                 {
@@ -920,7 +937,7 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
             )
             client_id = str((registered or {}).get("client_id") or "") if isinstance(registered, dict) else ""
             checks["register"] = reg_status == 201 and bool(client_id)
-            foreign_status, foreign, _ = request(
+            foreign_status, foreign, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}{REGISTER_PATH}",
                 {"redirect_uris": ["https://evil.example/cb"]},
@@ -934,7 +951,7 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
             challenge = pkce_s256(verifier)
             authorize_url = (
                 f"{origin}{AUTHORIZE_PATH}?"
-                + encode_query(
+                + urlencode(
                     {
                         "response_type": "code",
                         "client_id": client_id,
@@ -946,7 +963,7 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                     }
                 )
             )
-            denied_status, denied_body, denied_headers = request("GET", authorize_url, follow=False)
+            denied_status, denied_body, denied_headers = _oauth_proof_request("GET", authorize_url, follow=False)
             denied_page = denied_body if isinstance(denied_body, str) else ""
             checks["authorize_requires_operator"] = (
                 denied_status == 200
@@ -954,13 +971,13 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 and "operator_token" in denied_page
                 and not str(denied_headers.get("location") or "")
             )
-            loc_status, _, loc_headers = request(
+            loc_status, _, loc_headers = _oauth_proof_request(
                 "GET", authorize_url, token=operator, follow=False
             )
             location = str(loc_headers.get("location") or "")
-            code = (parse_query(split_url(location).query).get("code") or [""])[0]
+            code = (parse_qs(urlsplit(location).query).get("code") or [""])[0]
             checks["authorize_redirect"] = loc_status == 302 and bool(code) and location.startswith(redirect)
-            token_status, token_body, _ = request(
+            token_status, token_body, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}{TOKEN_PATH}",
                 form={
@@ -981,7 +998,7 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 and token_body.get("token_type") == "Bearer"
                 and bool(access)
             )
-            replay_status, replay, _ = request(
+            replay_status, replay, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}{TOKEN_PATH}",
                 form={
@@ -998,7 +1015,7 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 and isinstance(replay, dict)
                 and replay.get("error") == "invalid_grant"
             )
-            hs_status, handshake, hs_headers = request(
+            hs_status, handshake, hs_headers = _oauth_proof_request(
                 "POST",
                 mcp,
                 {
@@ -1019,10 +1036,10 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 and bool(hs_headers.get("mcp-session-id"))
                 and isinstance(handshake.get("result"), dict)
             )
-            invoke_status, invoked, _ = request(
+            invoke_status, invoked, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}/invoke",
-                {"capability_id": reverse_id, "input": {"raw_text": probe_text}},
+                {"capability_id": _OAUTH_PROOF_TOOL, "input": {"raw_text": probe_text}},
                 token=access,
             )
             checks["invoke_with_issued_token"] = (
@@ -1030,7 +1047,7 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 and isinstance(invoked, dict)
                 and invoked.get("output", {}).get("reversed_text") == expected_reverse
             )
-            cc_status, cc_body, _ = request(
+            cc_status, cc_body, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}{TOKEN_PATH}",
                 form={
@@ -1041,10 +1058,10 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 },
             )
             cc_token = str(cc_body.get("access_token") or "") if isinstance(cc_body, dict) else ""
-            follow_status, follow, _ = request(
+            follow_status, follow, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}/invoke",
-                {"capability_id": reverse_id, "input": {"raw_text": probe_text}},
+                {"capability_id": _OAUTH_PROOF_TOOL, "input": {"raw_text": probe_text}},
                 token=cc_token,
             )
             checks["client_credentials"] = (
@@ -1054,7 +1071,7 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 and isinstance(follow, dict)
                 and follow.get("output", {}).get("reversed_text") == expected_reverse
             )
-            options_status, _, options_headers = request(
+            options_status, _, options_headers = _oauth_proof_request(
                 "OPTIONS",
                 f"{origin}{RESOURCE_METADATA_PATH}",
                 headers={"Origin": "http://127.0.0.1:9"},
@@ -1063,40 +1080,10 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
                 options_status == 204
                 and options_headers.get("access-control-allow-origin") == "http://127.0.0.1:9"
             )
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
 
-        closed_root = Path(directory) / "closed"
-        write_workspace(closed_root)
-        closed = build_server(closed_root, host="127.0.0.1", port=0)
-        closed_thread = threading.Thread(target=closed.serve_forever, daemon=True)
-        closed_thread.start()
-        try:
-            closed_origin = f"http://127.0.0.1:{closed.server_address[1]}"
-            closed_health_status, closed_health, _ = request("GET", f"{closed_origin}/health")
-            closed_meta_status, _, _ = request(
-                "GET", f"{closed_origin}{RESOURCE_METADATA_PATH}"
-            )
-            closed_invoke_status, closed_invoked, _ = request(
-                "POST",
-                f"{closed_origin}/invoke",
-                {"capability_id": reverse_id, "input": {"raw_text": probe_text}},
-            )
-            checks["fail_closed"] = (
-                closed_health_status == 200
-                and isinstance(closed_health, dict)
-                and closed_health.get("oauth_protected_resource") is False
-                and closed_meta_status == 404
-                and closed_invoke_status == 200
-                and isinstance(closed_invoked, dict)
-                and closed_invoked.get("output", {}).get("reversed_text") == expected_reverse
-            )
-        finally:
-            closed.shutdown()
-            closed.server_close()
-            closed_thread.join(timeout=5)
+        checks["fail_closed"] = _probe_unprotected_oauth_server(
+            Path(directory) / "closed", RESOURCE_METADATA_PATH, "oauth_protected_resource", probe_text,
+        )
 
     return {
         "ok": bool(checks) and all(checks.values()),
@@ -1108,8 +1095,6 @@ def builtin_oauth_protected_resource_proof() -> dict[str, Any]:
 
 def ensure_oauth_protected_resource_capability(*, repo_path: Any | None = None) -> Any:
     """Register the live-plane OAuth protected-resource capability on the ledger."""
-
-    from pathlib import Path
 
     from blackhole_agent.capability_compounder import (
         Capability,
@@ -1174,151 +1159,24 @@ def ensure_oauth_protected_resource_capability(*, repo_path: Any | None = None) 
 def builtin_oauth_authorize_consent_proof() -> dict[str, Any]:
     """Hermetic proof: browser consent POST issues a PKCE code without a header."""
 
-    import tempfile
-    import threading
-    from pathlib import Path
-    from urllib import request as urlrequest
-    from urllib.error import HTTPError, URLError
-    from urllib.parse import parse_qs as parse_query
-    from urllib.parse import urlencode as encode_query
-    from urllib.parse import urlsplit as split_url
-
     from blackhole_agent.capability_compounder import legacy_pipeline_was_used
-    from blackhole_agent.capability_service import build_server
 
-    class NoRedirect(urlrequest.HTTPRedirectHandler):
-        def http_error_302(self, req, fp, code, msg, headers):  # noqa: ANN001
-            raise urlrequest.HTTPError(req.full_url, code, msg, headers, fp)
-
-        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-    reverse_id = "capability.absorbed-text-reverser"
     operator = "operator-oauth-consent-proof"
     probe_text = "oauth-consent-pkce"
     expected_reverse = probe_text[::-1]
 
-    def write_workspace(root: Path) -> None:
-        tool_dir = root / "capabilities" / "absorbed" / "text-reverser"
-        tool_dir.mkdir(parents=True)
-        (tool_dir / "tool.py").write_text(
-            "import json, sys\n"
-            "state = json.load(sys.stdin)\n"
-            "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n",
-            encoding="utf-8",
-        )
-        (tool_dir / "absorption.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "slug": "text-reverser",
-                    "name": "probe text reverser",
-                    "command": ["python", "tool.py"],
-                    "requires": ["raw_text"],
-                    "provides": ["reversed_text"],
-                    "cases": [
-                        {"input": {"raw_text": "ab"}, "expect": {"reversed_text": "ba"}},
-                        {"input": {"raw_text": "cd"}, "expect": {"reversed_text": "dc"}},
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-        (root / "capabilities" / "ledger.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "updated_at": "",
-                    "capabilities": {
-                        reverse_id: {
-                            "id": reverse_id,
-                            "name": "probe text reverser",
-                            "kind": "python",
-                            "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-                            "proof_command": "uv run python -c \"pass\"",
-                            "dependencies": [],
-                            "behavior_paths": [],
-                            "capability_delta": "",
-                            "tags": [],
-                            "created_at": "2026-01-01T00:00:00Z",
-                            "updated_at": "2026-01-01T00:00:00Z",
-                            "last_proved_at": "2026-01-01T00:00:00Z",
-                            "last_proof_exit_code": 0,
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        (root / "pyproject.toml").write_text(
-            '[project]\nname = "oauth-consent-proof"\nversion = "0.1.0"\n',
-            encoding="utf-8",
-        )
-
-    def request(
-        method: str,
-        url: str,
-        payload: dict[str, Any] | None = None,
-        *,
-        token: str | None = None,
-        form: dict[str, str] | None = None,
-        headers: dict[str, str] | None = None,
-        follow: bool = True,
-    ) -> tuple[int, object, dict[str, str]]:
-        data = None
-        extra = dict(headers or {})
-        if form is not None:
-            data = encode_query(form).encode("utf-8")
-            extra.setdefault("Content-Type", "application/x-www-form-urlencoded")
-        elif payload is not None:
-            data = json.dumps(payload).encode("utf-8")
-            extra.setdefault("Content-Type", "application/json")
-        req = urlrequest.Request(url, data=data, method=method)
-        for key, value in extra.items():
-            req.add_header(key, value)
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
-        opener = urlrequest.build_opener() if follow else urlrequest.build_opener(NoRedirect())
-        try:
-            with opener.open(req, timeout=45) as response:
-                captured = {key.lower(): value for key, value in response.headers.items()}
-                raw = response.read().decode("utf-8")
-                try:
-                    parsed: object = json.loads(raw) if raw else {}
-                except json.JSONDecodeError:
-                    parsed = raw
-                return int(response.status), parsed, captured
-        except HTTPError as exc:
-            captured = {key.lower(): value for key, value in (exc.headers.items() if exc.headers else [])}
-            try:
-                body = exc.read().decode("utf-8")
-            except Exception:
-                body = ""
-            try:
-                parsed = json.loads(body) if body else None
-            except json.JSONDecodeError:
-                parsed = body
-            return int(exc.code), parsed, captured
-        except (URLError, TimeoutError, OSError) as exc:
-            return 0, {"error": f"{type(exc).__name__}: {exc}"}, {}
-
     checks: dict[str, bool] = {}
     with tempfile.TemporaryDirectory(prefix="oauth-consent-proof-") as directory:
-        root = Path(directory) / "repo"
-        write_workspace(root)
-        server = build_server(root, host="127.0.0.1", port=0, token=operator)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            origin = f"http://127.0.0.1:{server.server_address[1]}"
+        with _oauth_proof_server(Path(directory) / "repo", token=operator) as origin:
             mcp = f"{origin}/mcp"
-            health_status, health, _ = request("GET", f"{origin}/health")
+            health_status, health, _ = _oauth_proof_request("GET", f"{origin}/health")
             checks["health"] = (
                 health_status == 200
                 and isinstance(health, dict)
                 and health.get("oauth_authorize_consent") is True
             )
             redirect = "http://127.0.0.1:9/cb"
-            reg_status, registered, _ = request(
+            reg_status, registered, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}{REGISTER_PATH}",
                 {
@@ -1342,8 +1200,8 @@ def builtin_oauth_authorize_consent_proof() -> dict[str, Any]:
                 "state": "st",
                 "resource": mcp,
             }
-            authorize_url = f"{origin}{AUTHORIZE_PATH}?" + encode_query(authorize_query)
-            page_status, page_body, page_headers = request("GET", authorize_url, follow=False)
+            authorize_url = f"{origin}{AUTHORIZE_PATH}?" + urlencode(authorize_query)
+            page_status, page_body, page_headers = _oauth_proof_request("GET", authorize_url, follow=False)
             page_text = page_body if isinstance(page_body, str) else ""
             checks["consent_page"] = (
                 page_status == 200
@@ -1354,7 +1212,7 @@ def builtin_oauth_authorize_consent_proof() -> dict[str, Any]:
                 and html.escape(client_id) in page_text
                 and not str(page_headers.get("location") or "")
             )
-            wrong_status, wrong_body, wrong_headers = request(
+            wrong_status, wrong_body, wrong_headers = _oauth_proof_request(
                 "POST",
                 f"{origin}{AUTHORIZE_PATH}",
                 form={**authorize_query, "operator_token": "wrong-operator-token", "decision": "allow"},
@@ -1367,34 +1225,34 @@ def builtin_oauth_authorize_consent_proof() -> dict[str, Any]:
                 and "operator token rejected" in wrong_text
                 and not str(wrong_headers.get("location") or "")
             )
-            deny_status, _, deny_headers = request(
+            deny_status, _, deny_headers = _oauth_proof_request(
                 "POST",
                 f"{origin}{AUTHORIZE_PATH}",
                 form={**authorize_query, "decision": "deny"},
                 follow=False,
             )
             deny_location = str(deny_headers.get("location") or "")
-            deny_query = parse_query(split_url(deny_location).query)
+            deny_query = parse_qs(urlsplit(deny_location).query)
             checks["deny_redirects"] = (
                 deny_status == 302
                 and deny_location.startswith(redirect)
                 and (deny_query.get("error") or [""])[0] == "access_denied"
                 and not (deny_query.get("code") or [""])[0]
             )
-            allow_status, _, allow_headers = request(
+            allow_status, _, allow_headers = _oauth_proof_request(
                 "POST",
                 f"{origin}{AUTHORIZE_PATH}",
                 form={**authorize_query, "operator_token": operator, "decision": "allow"},
                 follow=False,
             )
             allow_location = str(allow_headers.get("location") or "")
-            code = (parse_query(split_url(allow_location).query).get("code") or [""])[0]
+            code = (parse_qs(urlsplit(allow_location).query).get("code") or [""])[0]
             checks["consent_allow_redirect"] = (
                 allow_status == 302
                 and bool(code)
                 and allow_location.startswith(redirect)
             )
-            token_status, token_body, _ = request(
+            token_status, token_body, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}{TOKEN_PATH}",
                 form={
@@ -1409,10 +1267,10 @@ def builtin_oauth_authorize_consent_proof() -> dict[str, Any]:
             access = (
                 str(token_body.get("access_token") or "") if isinstance(token_body, dict) else ""
             )
-            invoke_status, invoked, _ = request(
+            invoke_status, invoked, _ = _oauth_proof_request(
                 "POST",
                 f"{origin}/invoke",
-                {"capability_id": reverse_id, "input": {"raw_text": probe_text}},
+                {"capability_id": _OAUTH_PROOF_TOOL, "input": {"raw_text": probe_text}},
                 token=access,
             )
             checks["consent_issued_token"] = (
@@ -1422,46 +1280,18 @@ def builtin_oauth_authorize_consent_proof() -> dict[str, Any]:
                 and isinstance(invoked, dict)
                 and invoked.get("output", {}).get("reversed_text") == expected_reverse
             )
-            loc_status, _, loc_headers = request(
+            loc_status, _, loc_headers = _oauth_proof_request(
                 "GET", authorize_url, token=operator, follow=False
             )
             bearer_location = str(loc_headers.get("location") or "")
-            bearer_code = (parse_query(split_url(bearer_location).query).get("code") or [""])[0]
+            bearer_code = (parse_qs(urlsplit(bearer_location).query).get("code") or [""])[0]
             checks["bearer_still_auto_approves"] = (
                 loc_status == 302 and bool(bearer_code) and bearer_location.startswith(redirect)
             )
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
 
-        closed_root = Path(directory) / "closed"
-        write_workspace(closed_root)
-        closed = build_server(closed_root, host="127.0.0.1", port=0)
-        closed_thread = threading.Thread(target=closed.serve_forever, daemon=True)
-        closed_thread.start()
-        try:
-            closed_origin = f"http://127.0.0.1:{closed.server_address[1]}"
-            closed_health_status, closed_health, _ = request("GET", f"{closed_origin}/health")
-            closed_auth_status, _, _ = request("GET", f"{closed_origin}{AUTHORIZE_PATH}")
-            closed_invoke_status, closed_invoked, _ = request(
-                "POST",
-                f"{closed_origin}/invoke",
-                {"capability_id": reverse_id, "input": {"raw_text": probe_text}},
-            )
-            checks["fail_closed"] = (
-                closed_health_status == 200
-                and isinstance(closed_health, dict)
-                and closed_health.get("oauth_authorize_consent") is False
-                and closed_auth_status == 404
-                and closed_invoke_status == 200
-                and isinstance(closed_invoked, dict)
-                and closed_invoked.get("output", {}).get("reversed_text") == expected_reverse
-            )
-        finally:
-            closed.shutdown()
-            closed.server_close()
-            closed_thread.join(timeout=5)
+        checks["fail_closed"] = _probe_unprotected_oauth_server(
+            Path(directory) / "closed", AUTHORIZE_PATH, "oauth_authorize_consent", probe_text,
+        )
 
     return {
         "ok": bool(checks) and all(checks.values()),
@@ -1473,8 +1303,6 @@ def builtin_oauth_authorize_consent_proof() -> dict[str, Any]:
 
 def ensure_oauth_authorize_consent_capability(*, repo_path: Any | None = None) -> Any:
     """Register the browser authorize-consent capability on the ledger."""
-
-    from pathlib import Path
 
     from blackhole_agent.capability_compounder import (
         Capability,

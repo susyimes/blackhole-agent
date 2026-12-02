@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urljoin
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from blackhole_agent.capability_compounder import (
@@ -39,6 +39,7 @@ from blackhole_agent.mcp_handshake_isolation import (
     connect_mcp_plane,
 )
 from blackhole_agent.mcp_http_transport import McpHttpSession, _McpHttpHandler, _finish_transport_proof, _running_http_fixture
+from blackhole_agent.oauth_protected_resource import AUTHORIZATION_SERVER_METADATA_PATH, RESOURCE_METADATA_PATH
 from blackhole_agent.smtp_actuation import SMTP_ACTUATION_GOAL, SMTP_ACTUATION_ID
 
 SCHEMA_VERSION = 1
@@ -76,11 +77,11 @@ class HttpAuthHandle:
 
     @property
     def resource_metadata_url(self) -> str:
-        return f"{self.origin}/.well-known/oauth-protected-resource"
+        return self.origin + RESOURCE_METADATA_PATH
 
     @property
     def authorization_server_url(self) -> str:
-        return f"{self.origin}/.well-known/oauth-authorization-server"
+        return self.origin + AUTHORIZATION_SERVER_METADATA_PATH
 
     @property
     def token_url(self) -> str:
@@ -128,24 +129,65 @@ def _json_request(
     return payload
 
 
-def discover_token_endpoint(
-    metadata_url: str, *, timeout_seconds: float, open_request: Callable[[Request], HTTPResponse] | None = None,
-) -> tuple[str, str]:
-    """Return ``(token_endpoint, resource)`` from RFC 9728 then RFC 8414 metadata."""
+def _oauth_url(value: Any, *, allow_http: bool) -> SplitResult:
+    try:
+        parts = urlsplit(value) if isinstance(value, str) else None
+        if (parts and parts.hostname and parts.username is None and "#" not in value
+                and (parts.scheme == "https" or (allow_http and parts.scheme == "http"))):
+            return parts
+    except ValueError:
+        pass
+    raise McpProtocolError("invalid OAuth metadata or token URL")
 
+
+def _first_metadata(fetch: Callable[[str], dict[str, Any]], *urls: str) -> dict[str, Any]:
+    *optional, last = dict.fromkeys(urls)
+    for url in optional:
+        try:
+            return fetch(url)
+        except McpProtocolError as error:
+            if error.status_code not in {404, 410}:
+                raise
+    return fetch(last)
+
+
+def discover_token_endpoint(
+    metadata_url: str, *, timeout_seconds: float, resource: str = "",
+    open_request: Callable[[Request], HTTPResponse] | None = None,
+) -> tuple[str, str]:
+    """Resolve metadata for the resource and verify the selected issuer before returning its endpoint."""
+    target = _oauth_url(resource or metadata_url, allow_http=True)
+    allow_http = target.scheme == "http"
     fetch = partial(_json_request, timeout_seconds=timeout_seconds, open_request=open_request)
-    resource_metadata = fetch(metadata_url)
-    resource = str(resource_metadata.get("resource") or "")
-    servers = resource_metadata.get("authorization_servers") or []
-    issuer = str(servers[0]) if servers else ""
-    if not issuer:
-        raise McpProtocolError(f"resource metadata missing authorization_servers: {metadata_url}")
-    well_known = urljoin(issuer.rstrip("/") + "/", ".well-known/oauth-authorization-server")
-    as_metadata = fetch(well_known)
-    token_endpoint = str(as_metadata.get("token_endpoint") or "")
-    if not token_endpoint:
-        raise McpProtocolError(f"authorization server missing token_endpoint: {well_known}")
-    return token_endpoint, resource
+    if metadata_url:
+        _oauth_url(metadata_url, allow_http=allow_http)
+        resource_metadata = fetch(metadata_url)
+    else:
+        root = f"{target.scheme}://{target.netloc}{RESOURCE_METADATA_PATH}"
+        scoped = urlunsplit((target.scheme, target.netloc, RESOURCE_METADATA_PATH + target.path.rstrip("/"),
+                             target.query, ""))
+        resource_metadata = _first_metadata(fetch, scoped, root)
+    advertised = resource_metadata.get("resource")
+    if not isinstance(advertised, str) or not advertised or (resource and advertised != resource):
+        raise McpProtocolError("protected resource metadata does not match the MCP endpoint")
+
+    servers = resource_metadata.get("authorization_servers")
+    if not isinstance(servers, list) or not servers:
+        raise McpProtocolError("protected resource metadata missing authorization_servers")
+    issuer = servers[0]
+    authority = _oauth_url(issuer, allow_http=allow_http)
+    if "?" in issuer:
+        raise McpProtocolError("OAuth issuer URL must not have a query")
+    base, path = f"{authority.scheme}://{authority.netloc}", authority.path.rstrip("/")
+    oidc_path = "/.well-known/openid-configuration"
+    metadata = _first_metadata(
+        fetch, base + AUTHORIZATION_SERVER_METADATA_PATH + path, base + oidc_path + path, base + path + oidc_path,
+    )
+    if metadata.get("issuer") != issuer:
+        raise McpProtocolError("authorization server metadata does not match the advertised issuer")
+    endpoint = metadata.get("token_endpoint")
+    _oauth_url(endpoint, allow_http=allow_http)
+    return endpoint, advertised
 
 
 def exchange_client_credentials(
@@ -166,10 +208,9 @@ def exchange_client_credentials(
     if not client_secret:
         raise McpProtocolError("missing client_secret", status_code=401)
     if not token_endpoint:
-        token_endpoint, advertised_resource = discover_token_endpoint(
-            metadata_url, timeout_seconds=timeout_seconds, open_request=open_request,
+        token_endpoint, resource = discover_token_endpoint(
+            metadata_url, timeout_seconds=timeout_seconds, resource=resource, open_request=open_request,
         )
-        resource = resource or advertised_resource
     body = urlencode(
         {
             "grant_type": "client_credentials",
@@ -217,7 +258,7 @@ class _ProtectedMcpHandler(_McpHttpHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib
         path = self.path.split("?", 1)[0]
-        if path == "/.well-known/oauth-protected-resource":
+        if path == RESOURCE_METADATA_PATH:
             self._write_rpc(
                 {
                     "resource": self.server.mcp_url,  # type: ignore[attr-defined]
@@ -226,7 +267,7 @@ class _ProtectedMcpHandler(_McpHttpHandler):
                 }
             )
             return
-        if path == "/.well-known/oauth-authorization-server":
+        if path == AUTHORIZATION_SERVER_METADATA_PATH:
             origin = self.server.origin  # type: ignore[attr-defined]
             self._write_rpc(
                 {
@@ -295,7 +336,7 @@ class _ProtectedMcpHandler(_McpHttpHandler):
             return token.strip() in server.tokens
 
     def _challenge(self) -> None:
-        metadata = f"{self.server.origin}/.well-known/oauth-protected-resource"  # type: ignore[attr-defined]
+        metadata = self.server.origin + RESOURCE_METADATA_PATH  # type: ignore[attr-defined]
         body = b'{"error":"invalid_token"}'
         self.send_response(401)
         self.send_header(

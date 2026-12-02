@@ -719,9 +719,6 @@ class McpHttpSession(_McpRequestMethods):
             if sent_token != self.access_token:
                 return bool(self.access_token)
             metadata_url = self.resource_metadata_url or challenge.get("resource_metadata", "")
-            if not metadata_url:
-                raise McpProtocolError("http 401 missing resource_metadata", status_code=401,
-                                       www_authenticate=www_authenticate)
             with ExitStack() as owner:
                 deadline = _ResponseDeadline(self.timeout_seconds, ends_at)
                 owner.callback(deadline.cancel)
