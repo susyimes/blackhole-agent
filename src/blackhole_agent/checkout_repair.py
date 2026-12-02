@@ -1,19 +1,23 @@
-"""Reconstruct missing blobs of one Git commit from surviving working files."""
+"""Recover a pinned Git checkout from registered indexes and working files."""
 
 import os
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 
 from blackhole_agent.revision_checkout import disabled_git_filters, parse_worktrees
-from blackhole_agent.storage_budget import unavailable_checkout_blobs
+from blackhole_agent.storage_budget import checkout_gaps, checkout_tree_inventory
+
+IndexEntries = tuple[Path, list[bytes]]
 
 
 def _git(repo: Path, *args: str, env: dict[str, str], input: bytes | None = None,
          stdin: BinaryIO | None = None, stdout: BinaryIO | int = subprocess.PIPE) -> bytes:
-    result = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=repo, env=env, check=True,
+    result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", *args],
+                            cwd=repo, env=env, check=True,
                             timeout=120, stderr=subprocess.PIPE, stdin=stdin, input=input, stdout=stdout)
     return result.stdout or b""
 
@@ -23,20 +27,63 @@ def _object_dir(repo: Path, env: dict[str, str]) -> Path:
     return Path(os.fsdecode(path.removesuffix(b"\n")))
 
 
-def _recover_worktree(worktree: Path, objects: Path, wanted: set[str], recovered: dict[str, dict[str, str]],
+def _indexes(repo: Path, objects: Path, env: dict[str, str]) -> Iterator[IndexEntries]:
+    for record in parse_worktrees(os.fsdecode(_git(repo, "worktree", "list", "--porcelain", "-z", env=env))):
+        if "bare" in record or "prunable" in record:
+            continue
+        worktree = Path(record["worktree"])
+        try:
+            if worktree.resolve() != worktree or not (worktree / ".git").exists() or _object_dir(worktree, env) != objects:
+                continue
+            listing = _git(worktree, "ls-files", "--stage", "-z", env=env)
+            yield worktree, [row for row in listing.split(b"\0") if row.partition(b"\t")[0].endswith(b" 0")]
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            continue  # A removed or unreadable donor does not preclude another one.
+
+
+def _install(repo: Path, oids: list[str], quarantine: dict[str, str], env: dict[str, str]) -> None:
+    if oids:
+        with tempfile.TemporaryFile() as pack:
+            _git(repo, "pack-objects", "--stdout", env=quarantine, stdout=pack,
+                 input="".join(f"{oid}\n" for oid in oids).encode("ascii"))
+            pack.seek(0)
+            _git(repo, "unpack-objects", "-q", stdin=pack, env=env)
+
+
+def _rebuild_trees(repo: Path, commit: str, indexes: Iterator[IndexEntries], scratch: Path, quarantine: dict[str, str],
+                   env: dict[str, str]) -> list[str]:
+    # Start from index entries, never its cache-tree extension, which may name the lost object.
+    for worktree, entries in indexes:
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            private = {**quarantine, "GIT_INDEX_FILE": str(Path(directory) / "index")}
+            git = partial(_git, worktree, "-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false",
+                          "-c", "core.ignoreCase=false", env=private)
+            try:
+                git("update-index", "-z", "--index-info", input=b"".join(row + b"\0" for row in entries))
+                git("write-tree", "--missing-ok")
+            except (OSError, subprocess.SubprocessError):
+                continue
+    # Quarantine can contain unrelated staged trees. Export only missing IDs reachable from the pinned commit.
+    reachable, _ = checkout_tree_inventory(repo, commit, quarantine)
+    original_objects = _git(repo, "cat-file", "--batch-check=%(objecttype)", env=env,
+                            input="".join(f"{oid}\n" for oid in reachable).encode("ascii")).decode("ascii")
+    restored = sorted(row.split()[0] for row in original_objects.splitlines() if row.endswith(" missing"))
+    _install(repo, restored, quarantine, env)
+    return restored
+
+
+def _recover_worktree(worktree: Path, entries: list[bytes], wanted: set[str], recovered: dict[str, dict[str, str]],
                       env: dict[str, str], quarantine: dict[str, str]) -> None:
-    if worktree.resolve() != worktree or not (worktree / ".git").exists() or _object_dir(worktree, env) != objects:
-        return
     git = partial(_git, worktree, env=env)
     conversions = [["hash-object", "--no-filters"]]
     try:
         conversions.append([*disabled_git_filters(git, "clean"), "hash-object"])
     except ValueError:
         pass  # An unrepresentable driver override still permits literal recovery.
-    for entry in git("ls-files", "--stage", "-z").split(b"\0")[:-1]:
+    for entry in entries:
         metadata, raw_name = entry.split(b"\t", 1)
-        mode, oid, stage = metadata.decode("ascii").split()
-        if stage != "0" or mode not in {"100644", "100755"} or oid not in wanted or oid in recovered:
+        mode, oid, _ = metadata.decode("ascii").split()
+        if mode not in {"100644", "100755"} or oid not in wanted or oid in recovered:
             continue
         name = os.fsdecode(raw_name)
         path = worktree / name
@@ -59,40 +106,41 @@ def _recover_worktree(worktree: Path, objects: Path, wanted: set[str], recovered
 
 
 def repair_checkout_blobs(repo: Path, revision: str) -> dict:
-    """Install only matching Git objects. Report any paths still missing after repair."""
+    """Restore verified Git objects and identify any missing directory IDs or file paths."""
     selectors = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_ATTR_SOURCE"}
     env = {key: value for key, value in os.environ.items() if key not in selectors}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
     git = partial(_git, repo, env=env)
     commit = git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}").decode("ascii").strip()
-    missing = unavailable_checkout_blobs(repo, commit, env=env)
+    trees, missing = checkout_gaps(repo, commit, env)
     recovered = {}
-    if missing:
-        wanted = set(missing.values())
+    restored = []
+    if trees or missing:
         objects = _object_dir(repo, env)
-        worktrees = parse_worktrees(os.fsdecode(git("worktree", "list", "--porcelain", "-z")))
         with tempfile.TemporaryDirectory(prefix="blackhole-blob-repair-") as directory:
+            scratch = Path(directory)
+            (scratch / "objects").mkdir()
             # Git's C-quoted search path accepts octal bytes, including literal path-list separators.
             alternate = '"' + "".join(f"\\{byte:03o}" for byte in os.fsencode(objects)) + '"'
-            quarantine = {**env, "GIT_OBJECT_DIRECTORY": directory,
+            quarantine = {**env, "GIT_OBJECT_DIRECTORY": str(scratch / "objects"),
                           "GIT_ALTERNATE_OBJECT_DIRECTORIES": alternate}
-            for record in worktrees:
-                if "bare" in record or "prunable" in record:
-                    continue
-                try:
-                    _recover_worktree(Path(record["worktree"]), objects, wanted, recovered, env, quarantine)
-                except (OSError, subprocess.SubprocessError):
-                    continue  # A removed or unreadable worktree does not preclude another donor.
-                if wanted == recovered.keys():
-                    break
-            if recovered:
-                with tempfile.TemporaryFile() as pack:
-                    git("pack-objects", "--stdout", env=quarantine, stdout=pack,
-                        input="".join(f"{oid}\n" for oid in recovered).encode("ascii"))
-                    pack.seek(0)
-                    git("unpack-objects", "-q", stdin=pack)
-        missing = unavailable_checkout_blobs(repo, commit, env=env)
+            if trees:
+                restored = _rebuild_trees(repo, commit, _indexes(repo, objects, env), scratch, quarantine, env)
+                if restored:
+                    trees, missing = checkout_gaps(repo, commit, env)
+            if missing:
+                wanted = set(missing.values())
+                for worktree, entries in _indexes(repo, objects, env):
+                    try:
+                        _recover_worktree(worktree, entries, wanted, recovered, env, quarantine)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                    if wanted == recovered.keys():
+                        break
+                _install(repo, list(recovered), quarantine, env)
+                trees, missing = checkout_gaps(repo, commit, env)
         for oid in missing.values():
             recovered.pop(oid, None)
-    return {"ok": not missing, "commit": commit, "recovered": recovered, "unavailable_blobs": missing}
+    return {"ok": not (trees or missing), "commit": commit, "recovered": recovered, "unavailable_blobs": missing,
+            "recovered_trees": restored, "unavailable_trees": trees}

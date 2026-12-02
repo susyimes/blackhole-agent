@@ -3374,11 +3374,11 @@ def storage_budget(
     console.print_json(data={key: result[key] for key in fields})
 
 
-@app.command(help="Recover missing Git blobs for a revision from registered local worktrees.")
+@app.command("repair-checkout", help="Rebuild missing directory trees and files for a pinned Git checkout offline.")
+@app.command(help="Recover missing Git objects for a revision from registered local worktrees.")
 def repair_checkout_blobs(revision: str, repo_path: Path = typer.Option(Path("."), "--repo-path")) -> None:
-    from blackhole_agent.checkout_repair import repair_checkout_blobs as repair
-
     try:
+        from blackhole_agent.checkout_repair import repair_checkout_blobs as repair
         result = repair(repo_path, revision)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         detail = (getattr(error, "stderr", None) or b"").decode(errors="replace").strip()

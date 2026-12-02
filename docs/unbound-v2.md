@@ -416,22 +416,27 @@ A Git pricing timeout triggers one retry against the same commit, with a shared
 two-minute deadline across the retry's Git commands. The receipt records it in
 `expansion.pricing_retried`. A second timeout refuses the checkout.
 
-If the receipt lists `expansion.unavailable_blobs`, `expansion.repair_command`
-gives the arguments for recovering its pinned commit from surviving local worktrees.
+When Git objects are missing, run the receipt's `expansion.repair_command`.
+To repair a known commit directly, use
 
 ```bash
-blackhole-unbound repair-checkout-blobs <checkout_commit> --repo-path .
+blackhole-unbound repair-checkout <checkout_commit> --repo-path .
 ```
 
-The command looks for each missing object ID in registered worktree indexes.
-A tracked regular file can supply the object under a different name. Git checks
-its literal bytes and built-in conversions, including line endings and `ident`.
-An exact match goes into the Git object store. Branches, indexes, and working
-files keep their contents. The command runs offline with external filters disabled.
-The JSON result identifies each recovered object's source and lists any remaining
-paths under `unavailable_blobs`. Exit code 1 means the repair is incomplete or
-encountered an error. Verified objects from a partial repair are available on
-the next run. After exit code 0, retry mission creation at the same commit.
+`unavailable_trees` lists the directory object IDs Git needs before it can
+enumerate the files. The command reads staged paths, file modes and object IDs
+from registered local worktrees into temporary indexes. Git rebuilds candidate
+trees offline. Only exact directory IDs reachable from the requested commit enter
+the repository. The JSON result lists them under `recovered_trees`.
+If every donor has a different staged directory, the required ID stays in
+`unavailable_trees` and admission stays closed.
+
+Once it can read the directories, the command also recovers missing blobs from
+tracked working files, including renamed files and Git's built-in line-ending
+and `ident` conversions. The command disables external filters and supports the
+`repair-checkout-blobs` alias. Exit code 1 leaves verified objects available for
+a retry and reports outstanding tree IDs or blob paths. After exit code 0,
+retry mission creation at the same commit.
 
 Worktree creation uses a dedicated 15-minute setup timeout. If Git reports a
 timeout after leaving the expected branch, commit, and clean tracked checkout,

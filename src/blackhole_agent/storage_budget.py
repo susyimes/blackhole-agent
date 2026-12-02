@@ -972,6 +972,29 @@ def unavailable_checkout_blobs(repo: Path, commit: str, *, env: dict[str, str] |
     return unavailable
 
 
+def checkout_tree_inventory(repo: Path, commit: str, env: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Read this commit's directory IDs, including the first missing ID on each reachable path."""
+    listing = subprocess.check_output(
+        ["git", "rev-list", "--no-walk", "--objects", "--no-object-names", "--filter=blob:none",
+         "--missing=print", commit, "--"], cwd=repo, env=env, stderr=subprocess.PIPE, timeout=120,
+    )
+    rows = listing.decode("ascii").splitlines()
+    return ([row for row in rows if not row.startswith("?") and row != commit],
+            sorted(row[1:] for row in rows if row.startswith("?")))
+
+
+def checkout_gaps(repo: Path, commit: str, env: dict[str, str] | None = None) -> tuple[list[str], dict[str, str]]:
+    offline = {**(os.environ if env is None else env), "GIT_NO_LAZY_FETCH": "1",
+               "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ALLOW_PROTOCOL": ""}
+    try:
+        return [], unavailable_checkout_blobs(repo, commit, env=offline)
+    except subprocess.CalledProcessError:
+        _, missing = checkout_tree_inventory(repo, commit, offline)
+        if not missing:
+            raise
+        return missing, {}  # Missing directories must be restored before enumerating their files.
+
+
 def authorize_mission_worktree(
     repo_path: Path, target_ref: str = "HEAD", *, command_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
@@ -997,19 +1020,24 @@ def authorize_mission_worktree(
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = getattr(error, "stderr", None)
         pricing_details["pricing_error"] = (detail.decode(errors="replace").strip() if detail else str(error))[-500:]
-        if isinstance(error, subprocess.CalledProcessError) and "ls-files" in error.cmd:
+        if isinstance(error, subprocess.CalledProcessError) and {"read-tree", "ls-files"}.intersection(error.cmd):
             try:
-                unavailable = unavailable_checkout_blobs(repo, target_head)
+                trees, unavailable = checkout_gaps(repo, target_head)
             except (OSError, subprocess.SubprocessError):
-                unavailable = {}  # Preserve the original error if the tree itself is unreadable.
-            if unavailable:
+                trees, unavailable = [], {}  # Keep the original pricing diagnostic.
+            if trees:
+                pricing_details["unavailable_trees"] = trees
+                pricing_details["pricing_error"] = f"Unavailable Git checkout trees: {', '.join(trees[:3])}"
+            elif unavailable:
                 pricing_details["unavailable_blobs"] = unavailable
-                pricing_details["repair_command"] = [
-                    "blackhole-unbound", "repair-checkout-blobs", target_head, "--repo-path", str(repo.resolve()),
-                ]
                 pricing_details["pricing_error"] = (
                     f"Unavailable Git blobs for {len(unavailable)} checkout path(s), including {next(iter(unavailable))!r}"
                 )
+            if trees or unavailable:
+                command = "repair-checkout" if trees else "repair-checkout-blobs"
+                pricing_details["repair_command"] = [
+                    "blackhole-unbound", command, target_head, "--repo-path", str(repo.resolve()),
+                ]
         price = None
     before = measure_roots(roots)
     after = before
@@ -1330,6 +1358,10 @@ def _rotate_log(path: Path, roots: Sequence[str], active: Sequence[str], tail_by
     }
 
 
+def _skipped_scratch(path: str, reason: str) -> dict[str, str]:
+    return {"path": path, "action": "delete_scratch", "outcome": "skipped", "reason": reason}
+
+
 def _reclaim_scratch(
     scratch: Path, roots: Sequence[str], active: Sequence[str]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1338,24 +1370,10 @@ def _reclaim_scratch(
     skipped: list[dict[str, Any]] = []
     container = _owning_root(absolute, roots)
     if container is None or not _strictly_inside(container, absolute):
-        skipped.append(
-            {
-                "path": absolute,
-                "action": "delete_scratch",
-                "outcome": "skipped",
-                "reason": "scratch directory must stay strictly inside a measured root",
-            }
-        )
+        skipped.append(_skipped_scratch(absolute, "scratch directory must stay strictly inside a measured root"))
         return deleted, skipped
     if _is_reparse(absolute) or _reparse_between(container, absolute) or _protected(absolute):
-        skipped.append(
-            {
-                "path": absolute,
-                "action": "delete_scratch",
-                "outcome": "skipped",
-                "reason": "scratch directory is protected or a reparse point",
-            }
-        )
+        skipped.append(_skipped_scratch(absolute, "scratch directory is protected or a reparse point"))
         return deleted, skipped
     candidates: list[str] = []
     repro_dirs: list[str] = []
@@ -1363,45 +1381,22 @@ def _reclaim_scratch(
     while stack:
         current = stack.pop()
         if _is_reparse(current):
-            skipped.append(
-                {
-                    "path": current,
-                    "action": "delete_scratch",
-                    "outcome": "skipped",
-                    "reason": "reparse point was not followed or deleted",
-                }
-            )
+            skipped.append(_skipped_scratch(current, "reparse point was not followed or deleted"))
             continue
         try:
             iterator = os.scandir(current)
         except OSError as exc:
-            skipped.append(
-                {"path": current, "action": "delete_scratch", "outcome": "skipped", "reason": str(exc)}
-            )
+            skipped.append(_skipped_scratch(current, str(exc)))
             continue
         with iterator:
             for entry in iterator:
                 if _is_reparse(entry.path):
-                    skipped.append(
-                        {
-                            "path": os.path.abspath(entry.path),
-                            "action": "delete_scratch",
-                            "outcome": "skipped",
-                            "reason": "reparse point was not followed or deleted",
-                        }
-                    )
+                    skipped.append(_skipped_scratch(os.path.abspath(entry.path), "reparse point was not followed or deleted"))
                     continue
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError as exc:
-                    skipped.append(
-                        {
-                            "path": entry.path,
-                            "action": "delete_scratch",
-                            "outcome": "skipped",
-                            "reason": str(exc),
-                        }
-                    )
+                    skipped.append(_skipped_scratch(entry.path, str(exc)))
                     continue
                 if stat.S_ISDIR(st.st_mode):
                     if Path(entry.path).name in _REPRO_DIRS:
@@ -1424,26 +1419,16 @@ def _unlink_reproducible(path: str, root: str, scratch: str, active: Sequence[st
     absolute = os.path.abspath(path)
     refusal = _refuse_mutation(absolute, [root], active, kind="scratch")
     if refusal:
-        return {"path": absolute, "action": "delete_scratch", "outcome": "skipped", "reason": refusal}
+        return _skipped_scratch(absolute, refusal)
     if not _strictly_inside(scratch, absolute) or not _reproducible(scratch, absolute):
-        return {
-            "path": absolute,
-            "action": "delete_scratch",
-            "outcome": "skipped",
-            "reason": "path is not reproducible scratch inside the declared directory",
-        }
+        return _skipped_scratch(absolute, "path is not reproducible scratch inside the declared directory")
     if _is_reparse(absolute) or not os.path.isfile(absolute):
-        return {
-            "path": absolute,
-            "action": "delete_scratch",
-            "outcome": "skipped",
-            "reason": "path changed before deletion",
-        }
+        return _skipped_scratch(absolute, "path changed before deletion")
     try:
         size = os.path.getsize(absolute)
         os.remove(absolute)
     except OSError as exc:
-        return {"path": absolute, "action": "delete_scratch", "outcome": "skipped", "reason": str(exc)}
+        return _skipped_scratch(absolute, str(exc))
     return {
         "path": absolute,
         "action": "delete_scratch",
@@ -1470,14 +1455,7 @@ def _remove_empty_repro_dirs(
         try:
             os.rmdir(absolute)
         except OSError as exc:
-            skipped.append(
-                {
-                    "path": absolute,
-                    "action": "delete_scratch",
-                    "outcome": "skipped",
-                    "reason": str(exc),
-                }
-            )
+            skipped.append(_skipped_scratch(absolute, str(exc)))
 
 
 def _refuse_mutation(path: str, roots: Iterable[str], active: Sequence[str], *, kind: str) -> str:
