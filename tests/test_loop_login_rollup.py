@@ -1,5 +1,4 @@
 import json
-import os
 from functools import partial
 from pathlib import Path
 
@@ -27,12 +26,6 @@ from blackhole_agent.loop_login_rollup import (
 )
 from blackhole_agent.loop_login_task import (
     LOGIN_TASK_NAME,
-    dispatch_login_startup,
-    load_login_startup_registration,
-    login_startup_launcher_path,
-    login_startup_registration_path,
-    login_startup_task_xml_path,
-    register_loop_restore_at_login,
 )
 from blackhole_agent.loop_login_sweep import sweep_login_tasks_missing_registration
 from blackhole_agent.loop_login_verify import (
@@ -40,7 +33,7 @@ from blackhole_agent.loop_login_verify import (
     LOOP_LOGIN_VERIFY_ID,
 )
 from blackhole_agent.mission_selection import assess_mission_selection
-from tests.loop_login_fixtures import RecordingScheduler, fresh_dead_pid, seed_orphaned_loop, tombstone
+from tests.loop_login_fixtures import ScheduledLoginPair, fresh_dead_pid, seed_orphaned_loop, tombstone
 
 
 seed_orphaned = partial(seed_orphaned_loop, loop_id="login-rollup-test")
@@ -157,40 +150,17 @@ def test_rollup_survives_prune_and_idle_compact(tmp_path: Path):
 
 
 def test_sweep_compaction_leaves_rollup_and_keeps_live_owner(tmp_path: Path):
-    starts: list[int] = []
-
-    def starter(repo, output_dir=None, payload=None):
-        starts.append(os.getpid())
-        unbound.save_continuous_loop_state(
-            unbound.continuous_loop_state_path(repo),
-            {**(payload or {}), "status": "running_mission", "pid": os.getpid()},
-        )
-        return {"started": True, "pid": os.getpid()}
-
-    orphan = tmp_path / "orphan-repo"
-    orphan.mkdir()
-    seed_orphaned(orphan, pid=fresh_dead_pid(1_000_283))
-    surviving = tmp_path / "surviving-repo"
-    surviving.mkdir()
-    state_path = seed_orphaned(surviving, pid=os.getpid(), status="running_mission")
-    unbound.continuous_loop_lock_path(surviving).write_text(f"{os.getpid()}\n", encoding="utf-8")
-    scheduler = RecordingScheduler()
-    register_loop_restore_at_login(orphan, scheduler=scheduler)
-    register_loop_restore_at_login(surviving, scheduler=scheduler)
-    surviving_launcher = login_startup_launcher_path(surviving)
-    surviving_xml = login_startup_task_xml_path(surviving)
-    orphan_audit_root = login_startup_registration_path(orphan).parent
-    surviving_audit_root = login_startup_registration_path(surviving).parent
+    pair = ScheduledLoginPair(tmp_path, seed_orphaned, fresh_dead_pid(1_000_283))
+    orphan_audit_root = pair.orphan_registration.parent
     tombstone = ancient_tombstone(
         "ancient-task", pruned_days=DEFAULT_COMPACT_RETENTION_DAYS + 45
     )
     login_audit_log_path(orphan_audit_root).write_text(
         json.dumps(tombstone, sort_keys=True) + "\n", encoding="utf-8"
     )
-    login_startup_registration_path(orphan).unlink()
+    pair.orphan_registration.unlink()
 
-    before = state_path.read_bytes()
-    swept = sweep_login_tasks_missing_registration(scheduler=scheduler)
+    swept = sweep_login_tasks_missing_registration(scheduler=pair.scheduler)
     assert swept["swept"] == [LOGIN_TASK_NAME]
     trail = read_login_scrub_audit(orphan_audit_root)
     assert trail["entry_count"] == 2
@@ -199,15 +169,7 @@ def test_sweep_compaction_leaves_rollup_and_keeps_live_owner(tmp_path: Path):
     assert rollup["compacted_count"] == 1
     assert rollup["compaction_runs"] == 1
 
-    result = dispatch_login_startup(surviving, controller_starter=starter)
-    assert result["started"] is False
-    assert result["restore_reason"] == "live_owner"
-    assert surviving_launcher.is_file()
-    assert surviving_xml.is_file()
-    assert load_login_startup_registration(surviving) is not None
-    assert state_path.read_bytes() == before
-    assert not login_audit_log_path(surviving_audit_root).exists()
-    assert starts == []
+    pair.assert_live_owner_kept()
 
 
 def test_cli_login_compact_reports_rollup(tmp_path: Path):

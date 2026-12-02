@@ -1,5 +1,4 @@
 import json
-import os
 from functools import partial
 from pathlib import Path
 
@@ -26,7 +25,6 @@ from blackhole_agent.loop_login_sweep import (
 )
 from blackhole_agent.loop_login_task import (
     LOGIN_TASK_NAME,
-    dispatch_login_startup,
     load_login_startup_registration,
     login_startup_launcher_path,
     login_startup_registration_path,
@@ -34,7 +32,7 @@ from blackhole_agent.loop_login_task import (
     register_loop_restore_at_login,
 )
 from blackhole_agent.mission_selection import assess_mission_selection
-from tests.loop_login_fixtures import RecordingScheduler, seed_orphaned_loop
+from tests.loop_login_fixtures import RecordingScheduler, ScheduledLoginPair, seed_orphaned_loop
 
 
 seed_orphaned = partial(seed_orphaned_loop, loop_id="login-audit-test")
@@ -81,37 +79,13 @@ def test_selection_accepts_login_audit_and_next_family(tmp_path: Path):
 
 
 def test_sweep_records_scrub_in_durable_audit_trail(tmp_path: Path):
-    starts: list[int] = []
+    pair = ScheduledLoginPair(tmp_path, seed_orphaned, fresh_dead_pid())
+    orphan_launcher = login_startup_launcher_path(pair.orphan)
+    orphan_xml = login_startup_task_xml_path(pair.orphan)
+    orphan_audit_root = pair.orphan_registration.parent
+    pair.orphan_registration.unlink()
 
-    def starter(repo, output_dir=None, payload=None):
-        starts.append(os.getpid())
-        unbound.save_continuous_loop_state(
-            unbound.continuous_loop_state_path(repo),
-            {**(payload or {}), "status": "running_mission", "pid": os.getpid()},
-        )
-        return {"started": True, "pid": os.getpid()}
-
-    dead_pid = fresh_dead_pid()
-    orphan = tmp_path / "orphan-repo"
-    orphan.mkdir()
-    seed_orphaned(orphan, pid=dead_pid)
-    surviving = tmp_path / "surviving-repo"
-    surviving.mkdir()
-    state_path = seed_orphaned(surviving, pid=os.getpid(), status="running_mission")
-    unbound.continuous_loop_lock_path(surviving).write_text(f"{os.getpid()}\n", encoding="utf-8")
-    scheduler = RecordingScheduler()
-    register_loop_restore_at_login(orphan, scheduler=scheduler)
-    register_loop_restore_at_login(surviving, scheduler=scheduler)
-    orphan_launcher = login_startup_launcher_path(orphan)
-    orphan_xml = login_startup_task_xml_path(orphan)
-    surviving_launcher = login_startup_launcher_path(surviving)
-    surviving_xml = login_startup_task_xml_path(surviving)
-    orphan_audit_root = login_startup_registration_path(orphan).parent
-    surviving_audit_root = login_startup_registration_path(surviving).parent
-    login_startup_registration_path(orphan).unlink()
-
-    before = state_path.read_bytes()
-    swept = sweep_login_tasks_missing_registration(scheduler=scheduler)
+    swept = sweep_login_tasks_missing_registration(scheduler=pair.scheduler)
     assert swept["swept"] == [LOGIN_TASK_NAME]
     assert swept["scrubbed_count"] == 2
     assert swept["audit_recorded"] == 1
@@ -133,20 +107,12 @@ def test_sweep_records_scrub_in_durable_audit_trail(tmp_path: Path):
     assert not orphan_launcher.exists()
     assert not orphan_xml.exists()
 
-    again = sweep_login_tasks_missing_registration(scheduler=scheduler)
+    again = sweep_login_tasks_missing_registration(scheduler=pair.scheduler)
     assert again["swept"] == []
     assert again["audit_recorded"] == 0
     assert read_login_scrub_audit(orphan_audit_root)["entry_count"] == 1
 
-    result = dispatch_login_startup(surviving, controller_starter=starter)
-    assert result["started"] is False
-    assert result["restore_reason"] == "live_owner"
-    assert surviving_launcher.is_file()
-    assert surviving_xml.is_file()
-    assert load_login_startup_registration(surviving) is not None
-    assert state_path.read_bytes() == before
-    assert not login_audit_log_path(surviving_audit_root).exists()
-    assert starts == []
+    pair.assert_live_owner_kept()
 
 
 def test_record_appends_one_jsonl_entry_per_scrub(tmp_path: Path):

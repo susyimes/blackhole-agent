@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
+from uuid import uuid4
 
-from blackhole_agent.acceptance_sweep import DEFAULT_PROBE_TIMEOUT, sweep_acceptance_probes
+from blackhole_agent import acceptance_sweep
+from blackhole_agent.acceptance_sweep import DEFAULT_PROBE_TIMEOUT
+from blackhole_agent.behavior_acceptance import probe_verdict
 from blackhole_agent.capability_compounder import (
     Capability,
     default_ledger_path,
@@ -172,13 +177,78 @@ def run_acceptance_hygiene(
         return _run_sweep(repo, state_path, hygiene_report_path(repo, output_dir), timeout)
 
 
+def _sweep_progress(stream: BinaryIO, scope: str, completed: str) -> tuple[str, dict[str, Any]]:
+    """Read complete observations. Repair a torn tail before reusing its prefix."""
+    stream.seek(0)
+    header = stream.readline()
+    saved_scope, _, sweep_id = header.rstrip(b"\n").decode("ascii", errors="replace").partition(" ")
+    if not header.endswith(b"\n") or saved_scope != scope or len(sweep_id) != 32 or sweep_id == completed:
+        stream.truncate(0)
+        sweep_id = uuid4().hex
+        stream.write(f"{scope} {sweep_id}\n".encode("ascii"))
+        stream.flush()
+        return sweep_id, {}
+    saved = {}
+    while line := stream.readline():
+        if not line.endswith(b"\n"):
+            stream.truncate(stream.tell() - len(line))
+            break
+        row = probe_verdict(line.decode("utf-8", errors="surrogateescape"))
+        if row and isinstance(row.get("path"), str) and row.get("exit_code") == 0:
+            if row.get("status") == ("met" if row["passed"] else "unmet") and row.get("error") == "":
+                saved[row["path"]] = row
+    return sweep_id, saved
+
+
+class _SweepCheckoutChanged(Exception):
+    """Saved observations cannot be combined with the live checkout."""
+
+
+def _resume_sweep(repo: Path, output: Path, progress: Path, head: str, timeout: int, completed: str) -> dict[str, Any]:
+    # This key scopes only an unfinished sweep. The next scheduled sweep always starts fresh.
+    context = [str(repo), head, timeout, sys.executable, sys.version, sorted(os.environ.items())]
+    scope = hashlib.sha256(json.dumps(context, ensure_ascii=True).encode("ascii")).hexdigest()
+    with progress.open("a+b") as stream:
+        sweep_id, saved = _sweep_progress(stream, scope, completed)
+        resumed = 0
+
+        def observe(probe: Path, **options: Any) -> dict[str, Any]:
+            nonlocal resumed
+            if (receipt := saved.get(str(probe))) is not None:
+                resumed += 1
+                return receipt
+            row = acceptance_sweep.run_probe(probe, **options)
+            if checkout_state(repo, output) != (head, True):
+                raise _SweepCheckoutChanged
+            if row["status"] in {"met", "unmet"}:
+                stream.write(json.dumps(row, ensure_ascii=True).encode("ascii") + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            return row
+
+        sweep = acceptance_sweep.sweep_acceptance_probes(repo, timeout=timeout, observe=observe)
+        if checkout_state(repo, output) != (head, True):
+            raise _SweepCheckoutChanged
+    return {**sweep, "sweep_id": sweep_id, "resumed": resumed}
+
+
 def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) -> dict[str, Any]:
     state = _read_json(state_path) or {"schema_version": SCHEMA_VERSION, "green": {}}
     baseline = state.get("green") if isinstance(state.get("green"), dict) else {}
 
+    progress = durable_write_path(state_path.with_name("sweep-progress.jsonl"))
     start_head, start_clean = checkout_state(repo, state_path.parent)
-    sweep = sweep_acceptance_probes(repo, timeout=timeout)
-    head, clean = checkout_state(repo, state_path.parent)
+    sweep = None
+    if start_clean:
+        try:
+            sweep = _resume_sweep(repo, state_path.parent, progress, start_head, timeout, state.get("completed_sweep", ""))
+        except _SweepCheckoutChanged:
+            start_head, start_clean = checkout_state(repo, state_path.parent)
+    head, clean = start_head, start_clean
+    if sweep is None:
+        progress.unlink(missing_ok=True)
+        sweep = acceptance_sweep.sweep_acceptance_probes(repo, timeout=timeout)
+        head, clean = checkout_state(repo, state_path.parent)
     stable = bool(head) and head == start_head
     deadline = time.monotonic() + timeout
     regressions: list[dict[str, Any]] = []
@@ -220,12 +290,15 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, timeout: int) ->
             key: sweep.get(key)
             for key in ("total", "executed", "met", "unmet", "crashed", "timed_out", "invalid", "ok")
         },
+        "resumed_probes": sweep.get("resumed", 0),
         "probes": sweep.get("probes") or [],
     }
     atomic_write_json(durable_write_path(report_path), report, ensure_ascii=True)
     atomic_write_json(durable_write_path(state_path), {
         "schema_version": SCHEMA_VERSION, "updated_at": utc_now_iso(), "green": green_now, "last_ok": ok,
+        "completed_sweep": sweep.get("sweep_id"),
     }, ensure_ascii=True)
+    progress.unlink(missing_ok=True)
     return {**report, "report_path": str(report_path), "state_path": str(state_path)}
 
 

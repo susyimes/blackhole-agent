@@ -16,7 +16,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from blackhole_agent.behavior_acceptance import observe_outcome_probe
 
@@ -55,6 +55,7 @@ def sweep_acceptance_probes(
     *,
     timeout: int = DEFAULT_PROBE_TIMEOUT,
     only: Sequence[str] | None = None,
+    observe: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run every selected probe and return an aggregate machine-readable report."""
 
@@ -63,9 +64,10 @@ def sweep_acceptance_probes(
         wanted = {Path(name).stem for name in only}
         probes = [probe for probe in probes if probe.stem in wanted]
     records = []
+    observer = observe or run_probe
     for probe in probes:
         with tempfile.TemporaryDirectory(prefix="blackhole-acceptance-sweep-") as overlay:
-            records.append(run_probe(probe, timeout=timeout, env={**os.environ, "BLACKHOLE_DURABLE_ROOT": overlay}))
+            records.append(observer(probe, timeout=timeout, env={**os.environ, "BLACKHOLE_DURABLE_ROOT": overlay}))
     counts = Counter(record["status"] for record in records)
     return {
         "total": len(records),

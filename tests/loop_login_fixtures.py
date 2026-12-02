@@ -1,11 +1,23 @@
 """Shared scheduler and on-disk mission fixtures for login recovery tests."""
 
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
+from unittest.mock import Mock
 
 from blackhole_agent import unbound
+from blackhole_agent.loop_login_audit import login_audit_log_path
 from blackhole_agent.loop_login_prune import DEFAULT_PRUNE_RETENTION_DAYS
 from blackhole_agent.loop_login_rollup import LOGIN_AUDIT_ROLLUP_EVENT
+from blackhole_agent.loop_login_task import (
+    dispatch_login_startup,
+    load_login_startup_registration,
+    login_startup_launcher_path,
+    login_startup_registration_path,
+    login_startup_task_xml_path,
+    register_loop_restore_at_login,
+)
 from blackhole_agent.loop_login_tombstone import LOGIN_AUDIT_TOMBSTONE_EVENT
 
 
@@ -51,6 +63,34 @@ def seed_orphaned_loop(repo: Path, *, loop_id: str, pid: int, status: str = "orp
     )
     (repo / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
     return path
+
+
+class ScheduledLoginPair:
+    """A registered orphan to sweep alongside a controller that still owns its loop."""
+
+    def __init__(self, root: Path, seed: Callable[..., Path], dead_pid: int):
+        self.orphan, self.survivor = root / "orphan-repo", root / "surviving-repo"
+        self.orphan.mkdir()
+        self.survivor.mkdir()
+        seed(self.orphan, pid=dead_pid)
+        self.state_path = seed(self.survivor, pid=os.getpid(), status="running_mission")
+        unbound.continuous_loop_lock_path(self.survivor).write_text(f"{os.getpid()}\n", encoding="utf-8")
+        self.scheduler = RecordingScheduler()
+        for repo in (self.orphan, self.survivor):
+            register_loop_restore_at_login(repo, scheduler=self.scheduler)
+        self.orphan_registration = login_startup_registration_path(self.orphan)
+        self.original_state = self.state_path.read_bytes()
+
+    def assert_live_owner_kept(self) -> None:
+        starter = Mock()
+        result = dispatch_login_startup(self.survivor, controller_starter=starter)
+        assert result["started"] is False and result["restore_reason"] == "live_owner"
+        starter.assert_not_called()
+        assert login_startup_launcher_path(self.survivor).is_file()
+        assert login_startup_task_xml_path(self.survivor).is_file()
+        assert load_login_startup_registration(self.survivor) is not None
+        assert not login_audit_log_path(login_startup_registration_path(self.survivor).parent).exists()
+        assert self.state_path.read_bytes() == self.original_state
 
 
 def aged_iso(days: int) -> str:

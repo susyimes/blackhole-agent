@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -18,14 +19,25 @@ ORDER = """# replay-input: rates
 import json, os
 from invoice import total
 cents = total({region!r})
-if {region!r} in ('standard', 'relapse'):
-    with open(os.environ['BLACKHOLE_TEST_ORDER_LOG'], 'a', encoding='ascii') as stream:
-        print({region!r}, cents, file=stream)
+with open(os.environ['BLACKHOLE_TEST_ORDER_LOG'], 'a', encoding='ascii') as stream:
+    print({region!r}, cents, file=stream)
 print(json.dumps({{'passed': cents == 1350, 'observed': {{'cents': cents}}}}))
+"""
+INTERRUPT = """import os, runpy, sys
+sys.path.insert(0, sys.argv[1])
+from blackhole_agent import acceptance_sweep
+original = acceptance_sweep.run_probe
+def stop_before_last(probe, **options):
+    if probe.stem == 'test_standard':
+        os._exit(47)
+    return original(probe, **options)
+acceptance_sweep.run_probe = stop_before_last
+runpy.run_path(sys.argv[2], run_name='__main__')
 """
 
 
 def observe(scratch):
+    from blackhole_agent import acceptance_sweep, loop_acceptance_hygiene as hygiene
     from blackhole_agent.durable_state import durable_read_path
     from blackhole_agent.loop_acceptance_hygiene import HYGIENE_TASK_NAME, dispatch_acceptance_hygiene, schedule_acceptance_hygiene
 
@@ -61,10 +73,45 @@ def observe(scratch):
     for region in regions:
         (rates / region).write_text("8")
         (probes / f"test_{region}.py").write_text(ORDER.format(region=region), encoding="utf-8")
-    releases = [commit("open shop")]
+    commit("open shop")
     scheduler = Mock(return_value={"backend": "fixture", "applied": True})
     scheduled = schedule_acceptance_hygiene(repo, output, scheduler=scheduler)
+    source = Path(hygiene.__file__).resolve().parents[1]
+    interrupt = [sys.executable, "-I", "-c", INTERRUPT, str(source), scheduled["launcher_path"]]
+    order_log = Path(os.environ["BLACKHOLE_TEST_ORDER_LOG"])
+
+    def abort_sweep():
+        order_log.write_text("", encoding="ascii")
+        return subprocess.run(interrupt, cwd=scratch, capture_output=True, timeout=30).returncode
+
+    aborted = abort_sweep()
+    report_file = durable_read_path(hygiene.hygiene_report_path(repo, output))
+    unpublished = not report_file.exists()
     first = dispatch_acceptance_hygiene(repo, output)
+    same_release_orders = order_log.read_text(encoding="ascii").splitlines()
+    previous_report = report_file.read_bytes()
+    after_completion = abort_sweep()
+    old_report_preserved = report_file.read_bytes() == previous_report
+    fresh_orders = order_log.read_text(encoding="ascii").splitlines()
+    order_log.write_text("", encoding="ascii")
+    (repo / "edition").write_text("0")
+    releases = [commit("publish the shop catalog")]
+    on_release = dispatch_acceptance_hygiene(repo, output)
+    new_release_orders = order_log.read_text(encoding="ascii").splitlines()
+    initial_orders = [f"{region} 1350" for region in sorted(regions)]
+    abort_sweep()
+    original = acceptance_sweep.run_probe
+
+    def edit_after_last_probe(probe, **options):
+        result = original(probe, **options)
+        if probe.stem == "test_standard":
+            (rates / "local").write_text("12")
+        return result
+
+    with patch.object(acceptance_sweep, "run_probe", edit_after_last_probe):
+        changed = dispatch_acceptance_hygiene(repo, output)
+    (rates / "local").write_text("8")
+    live_edit = next(row["observed"] for row in changed["probes"] if Path(row["path"]).stem == "test_local")
     changes = {
         2: {"crashing": "release feed error", "relapse": "20"},
         3: {"crashing": "8", "reduced": "temporarily unavailable", "crashing_gap": "temporary feed error"},
@@ -95,7 +142,6 @@ def observe(scratch):
     executable = task.findtext(".//{*}Exec/{*}Command")
     arguments = task.findtext(".//{*}Exec/{*}Arguments")
     command = subprocess.list2cmdline([executable]) + " " + arguments if os.name == "nt" else scheduled["command"]
-    order_log = Path(os.environ["BLACKHOLE_TEST_ORDER_LOG"])
     order_log.write_text("", encoding="ascii")
     launched = subprocess.run(command, cwd=scratch, capture_output=True, timeout=60)
     orders = [line.split() for line in order_log.read_text(encoding="ascii").splitlines()]
@@ -111,6 +157,12 @@ def observe(scratch):
         "schedules_recurring_sweep": scheduled["scheduled"] and not scheduled["ran"] and scheduler.call_count == 1
         and scheduler.call_args.args[0]["name"] == HYGIENE_TASK_NAME,
         "green_pass_clean": first["ok"] and not first["regressions"],
+        "interrupted_sweep_resumes": aborted == 47 and unpublished and first["sweep"]["met"] == len(regions)
+        and same_release_orders == initial_orders,
+        "completed_sweep_expires": after_completion == 47 and old_report_preserved and fresh_orders == initial_orders[:-1],
+        "new_release_rechecks_all": on_release["ok"] and on_release["sweep"]["met"] == len(regions)
+        and new_release_orders == initial_orders,
+        "edit_during_resume_refreshes_report": live_edit == {"cents": 1400} and not changed["ok"],
         "registered_command": arguments == subprocess.list2cmdline(scheduled["command"][1:]) and launched.returncode == 1,
         "regression_surfaces_automatically": not report["ok"] and all(row["previously_green"] for row in report["regressions"]),
         "durable_report_names_regression": set(origins) == {f"test_{name}" for name in regions},
@@ -159,7 +211,9 @@ def observe(scratch):
     checks["restored_check_clears_finding"] = restored["ok"] and restored["sweep"]["met"] == len(regions) and not restored["regressions"]
     observed = {"totals": totals, "checks": checks, "possible_commits": gap.get("candidates", []),
                 "expected_relapse": releases[6], "reported_relapse": relapse.get("first_bad"),
-                "relapse_orders": relapse_orders, "missing_check": finding}
+                "relapse_orders": relapse_orders, "missing_check": finding,
+                "after_interrupt": same_release_orders, "fresh_interrupted_sweep": fresh_orders,
+                "on_new_release": new_release_orders, "live_edit": live_edit}
     return {"passed": all(checks.values()), "observed": observed}
 
 

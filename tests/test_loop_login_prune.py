@@ -1,5 +1,4 @@
 import json
-import os
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -28,16 +27,10 @@ from blackhole_agent.loop_login_tombstone import (
 )
 from blackhole_agent.loop_login_task import (
     LOGIN_TASK_NAME,
-    dispatch_login_startup,
-    load_login_startup_registration,
-    login_startup_launcher_path,
-    login_startup_registration_path,
-    login_startup_task_xml_path,
-    register_loop_restore_at_login,
 )
 from blackhole_agent.loop_login_sweep import sweep_login_tasks_missing_registration
 from blackhole_agent.mission_selection import assess_mission_selection
-from tests.loop_login_fixtures import RecordingScheduler, aged_iso, seed_orphaned_loop
+from tests.loop_login_fixtures import ScheduledLoginPair, aged_iso, seed_orphaned_loop
 
 
 seed_orphaned = partial(seed_orphaned_loop, loop_id="login-prune-test")
@@ -177,40 +170,17 @@ def test_recorded_scrub_prunes_aged_records_on_append(tmp_path: Path):
 
 
 def test_sweep_keeps_trail_bounded_without_disturbing_live_owner(tmp_path: Path):
-    starts: list[int] = []
-
-    def starter(repo, output_dir=None, payload=None):
-        starts.append(os.getpid())
-        unbound.save_continuous_loop_state(
-            unbound.continuous_loop_state_path(repo),
-            {**(payload or {}), "status": "running_mission", "pid": os.getpid()},
-        )
-        return {"started": True, "pid": os.getpid()}
-
-    orphan = tmp_path / "orphan-repo"
-    orphan.mkdir()
-    seed_orphaned(orphan, pid=fresh_dead_pid())
-    surviving = tmp_path / "surviving-repo"
-    surviving.mkdir()
-    state_path = seed_orphaned(surviving, pid=os.getpid(), status="running_mission")
-    unbound.continuous_loop_lock_path(surviving).write_text(f"{os.getpid()}\n", encoding="utf-8")
-    scheduler = RecordingScheduler()
-    register_loop_restore_at_login(orphan, scheduler=scheduler)
-    register_loop_restore_at_login(surviving, scheduler=scheduler)
-    surviving_launcher = login_startup_launcher_path(surviving)
-    surviving_xml = login_startup_task_xml_path(surviving)
-    orphan_audit_root = login_startup_registration_path(orphan).parent
-    surviving_audit_root = login_startup_registration_path(surviving).parent
+    pair = ScheduledLoginPair(tmp_path, seed_orphaned, fresh_dead_pid())
+    orphan_audit_root = pair.orphan_registration.parent
     stale = {
         "event": "login_task_artifacts_scrubbed",
         "task_name": "stale-task",
         "scrubbed_at": aged_iso(DEFAULT_PRUNE_RETENTION_DAYS + 90),
     }
     write_trail(orphan_audit_root, [stale])
-    login_startup_registration_path(orphan).unlink()
+    pair.orphan_registration.unlink()
 
-    before = state_path.read_bytes()
-    swept = sweep_login_tasks_missing_registration(scheduler=scheduler)
+    swept = sweep_login_tasks_missing_registration(scheduler=pair.scheduler)
     assert swept["swept"] == [LOGIN_TASK_NAME]
     assert swept["audit_recorded"] == 1
     trail = read_login_scrub_audit(orphan_audit_root)
@@ -221,15 +191,7 @@ def test_sweep_keeps_trail_bounded_without_disturbing_live_owner(tmp_path: Path)
     scrub_entries = [entry for entry in trail["entries"] if not is_login_audit_tombstone(entry)]
     assert scrub_entries[0]["task_name"] == LOGIN_TASK_NAME
 
-    result = dispatch_login_startup(surviving, controller_starter=starter)
-    assert result["started"] is False
-    assert result["restore_reason"] == "live_owner"
-    assert surviving_launcher.is_file()
-    assert surviving_xml.is_file()
-    assert load_login_startup_registration(surviving) is not None
-    assert state_path.read_bytes() == before
-    assert not login_audit_log_path(surviving_audit_root).exists()
-    assert starts == []
+    pair.assert_live_owner_kept()
 
 
 def test_cli_login_prune_reports_aged_out_records(tmp_path: Path):
