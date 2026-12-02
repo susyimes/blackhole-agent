@@ -81,8 +81,6 @@ from blackhole_agent.validation_replay import (
     reproduce_resilient as reproduce_validation,
 )
 from blackhole_agent.capability_compounder import (
-    CONTEXT_ONLY_OUTCOME_KINDS,
-    OUTCOME_PREDICATE_PATTERN,
     Capability,
     absorb_domain_surface,
     absorb_second_wave_domains,
@@ -93,7 +91,6 @@ from blackhole_agent.capability_compounder import (
     evaluate_outcome_contract,
     ledger_prompt_summary,
     load_ledger,
-    parse_outcome_contract,
     plan_capability_program,
     promote_composition,
     prove_capability,
@@ -1553,37 +1550,18 @@ def evaluate_milestone(
     baseline_ref: str = "",
     candidate_tree: str | None = None,
     turn_dir: Path | None = None,
+    preflight_reasons: tuple[str, ...] = (),
 ) -> MilestoneGate:
-    # Prefer worktree bytecode after agent edits within this tick.
-    cc = reload_worktree_compounder() if workspace is not None else None
-    parse_contract = (
-        cc.parse_outcome_contract if cc is not None else parse_outcome_contract
-    )
-    eval_contract = (
-        cc.evaluate_outcome_contract if cc is not None else evaluate_outcome_contract
-    )
-    context_only_kinds = (
-        cc.CONTEXT_ONLY_OUTCOME_KINDS if cc is not None else CONTEXT_ONLY_OUTCOME_KINDS
-    )
-    predicate_pattern = (
-        cc.OUTCOME_PREDICATE_PATTERN if cc is not None else OUTCOME_PREDICATE_PATTERN
-    )
-
     requested = decision.status in {"milestone", "complete"}
-    behavior_paths = [path for path in changed_paths if is_behavior_path(path)]
+    behavior_paths = tuple(filter(is_behavior_path, changed_paths))
+    intake = MilestoneGate(requested, False, preflight_reasons, tuple(changed_paths), behavior_paths)
     if not requested:
-        return MilestoneGate(
-            requested=False,
-            accepted=False,
-            reasons=(),
-            changed_paths=tuple(changed_paths),
-            behavior_paths=tuple(behavior_paths),
-        )
+        return intake
     waive = False
     try:
         from blackhole_agent.kernel_finality import waive_git_milestone_for_local_finality
 
-        waive = bool(waive_git_milestone_for_local_finality(decision, kernel))
+        waive = not (autonomous or preflight_reasons) and waive_git_milestone_for_local_finality(decision, kernel)
         if waive and workspace is not None:
             from blackhole_agent.kernel_finality import can_finalize_local_campaign
             from blackhole_agent.local_mission_sovereignty import load_campaign, evaluate_campaign_contract
@@ -1599,37 +1577,23 @@ def evaluate_milestone(
                      and can_finalize_local_campaign(verified_contract, campaign))
     except Exception:  # noqa: BLE001 - missing finality helper must not block the gate
         waive = False
+    if not waive and not behavior_paths:
+        detail = ("changes are limited to docs, tests, artifacts, or controller state" if changed_paths
+                  else "no repository change exists since the previous milestone")
+        return replace(intake, requested=False, auto_declined=True, reasons=(
+            f"paperwork milestone request auto-declined at intake: {detail}"
+            "; a milestone requires a behavior-path delta and is recorded as continue instead",
+            *preflight_reasons,
+        ))
+    if preflight_reasons:
+        return intake
     reasons: list[str] = []
     if autonomous:
-        # A local campaign may not waive acceptance of an autonomous capability
-        # mission merely by closing an unrelated inventory/program contract.
-        waive = False
         if ledger_only_contract(mission_done_when or decision.done_when):
             reasons.append("ledger registration/self-proof alone does not demonstrate the mission outcome")
-        if workspace is not None and behavior_paths:
+        if workspace is not None:
             for match in find_renamed_implementations(workspace, behavior_paths, baseline_ref=baseline_ref):
                 reasons.append(f"renamed implementation lacks marginal behavior value: {match}")
-    if not waive and not behavior_paths:
-        # Class-level repair for paperwork_milestone: a milestone/complete
-        # request without a behavior-path delta is declined at intake, before
-        # it can become a gate rejection. The turn is recorded as continue,
-        # so the paperwork failure class cannot recur through the gate.
-        return MilestoneGate(
-            requested=False,
-            accepted=False,
-            reasons=(
-                "paperwork milestone request auto-declined at intake: "
-                + (
-                    "no repository change exists since the previous milestone"
-                    if not changed_paths
-                    else "changes are limited to docs, tests, artifacts, or controller state"
-                )
-                + "; a milestone requires a behavior-path delta and is recorded as continue instead",
-            ),
-            changed_paths=tuple(changed_paths),
-            behavior_paths=(),
-            auto_declined=True,
-        )
     if not decision.capability_delta:
         reasons.append("capability_delta is empty")
     if not decision.outcome_evidence:
@@ -1701,7 +1665,8 @@ def evaluate_milestone(
         contract_text = (mission_done_when or decision.done_when or "").strip()
         if contract_text:
             try:
-                parsed = parse_contract(contract_text)
+                compounder = reload_worktree_compounder()
+                parsed = compounder.parse_outcome_contract(contract_text)
                 # Drop soft-extract accidents like capability_proved:unhealed
                 # and context-only plane tokens invented from incidental prose
                 # ("The pre-mission plane reads the canary successfully").
@@ -1712,18 +1677,16 @@ def evaluate_milestone(
                     if kind in {"capability_proved", "capability_exists", "ledger_has"}:
                         if "." not in arg:
                             continue
-                    if kind in context_only_kinds:
+                    if kind in compounder.CONTEXT_ONLY_OUTCOME_KINDS:
                         source = str(item.get("source") or "").strip()
                         expected = f"{kind}:{arg}" if arg else kind
                         explicit = source.lower() == expected.lower() or bool(
-                            predicate_pattern.match(source)
+                            compounder.OUTCOME_PREDICATE_PATTERN.match(source)
                         )
                         if not explicit:
                             continue
                     predicates.append(item)
-                parsed = {**parsed, "predicates": predicates, "predicate_count": len(predicates)}
                 if predicates:
-                    context: dict[str, Any] = {}
                     # Evaluate the filtered predicate set only (drops bare-word
                     # soft-extract accidents even if parse is re-run on prose).
                     structured_contract = "; ".join(
@@ -1735,10 +1698,9 @@ def evaluate_milestone(
                         for item in predicates
                         if item.get("kind")
                     )
-                    verdict = eval_contract(
+                    verdict = compounder.evaluate_outcome_contract(
                         workspace,
                         structured_contract or contract_text,
-                        context=context or None,
                         run_programs=False,
                         timeout=90,
                     )
@@ -1752,12 +1714,10 @@ def evaluate_milestone(
                         )
             except Exception as error:  # pragma: no cover - defensive gate
                 reasons.append(f"outcome-contract evaluation error: {error}")
-    return MilestoneGate(
-        requested=True,
+    return replace(
+        intake,
         accepted=not reasons,
         reasons=tuple(reasons),
-        changed_paths=tuple(changed_paths),
-        behavior_paths=tuple(behavior_paths),
         validation_replay=tuple(validation_replays),
     )
 
@@ -1985,8 +1945,10 @@ def run_unbound_turn(
 
         selection_gate = None
         selection_rejection_count = 0
-        contract_changed = bool(state.stage == "execution" and state.done_when and decision.done_when
-                                and decision.done_when.strip() != state.done_when.strip())
+        preflight_reasons = ()
+        if (state.stage == "execution" and state.done_when and decision.done_when
+                and decision.done_when.strip() != state.done_when.strip()):
+            preflight_reasons = ("bound done_when cannot be replaced by an execution-stage decision",)
         if rollback is not None:
             proposed_goal = state.goal or decision.mission_goal
             proposed_done_when = state.done_when or decision.done_when
@@ -2003,6 +1965,7 @@ def run_unbound_turn(
                 state.stage = "execution"
                 state.selection_checked = True
             else:
+                preflight_reasons += selection_gate.reasons
                 rollback.record_rejection()
                 selection_rejection_count = 1
                 for prior in reversed(state.recent_turns):
@@ -2017,7 +1980,8 @@ def run_unbound_turn(
             command_runner=command_runner,
         )
         expected = capture_error = None
-        if decision.status in {"milestone", "complete"} and any(map(is_behavior_path, changed_paths)):
+        if (not preflight_reasons and decision.status in {"milestone", "complete"}
+                and any(map(is_behavior_path, changed_paths))):
             try:
                 expected = preview_milestone_tree(workspace, command_runner)
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -2032,15 +1996,10 @@ def run_unbound_turn(
             baseline_ref=state.last_milestone_head,
             candidate_tree=expected[1] if expected else None,
             turn_dir=turn_dir,
+            preflight_reasons=preflight_reasons,
         )
-        if contract_changed:
-            gate = replace(
-                gate, accepted=False,
-                reasons=(*gate.reasons, "bound done_when cannot be replaced by an execution-stage decision"),
-            )
         effective_status = decision.status
-        if selection_gate is not None and not selection_gate.accepted:
-            gate = replace(gate, accepted=False, reasons=(*gate.reasons, *selection_gate.reasons))
+        if selection_rejection_count:
             effective_status = "blocked" if selection_rejection_count >= SELECTION_REJECTION_LIMIT else "continue"
         elif gate.auto_declined or (gate.requested and not gate.accepted):
             effective_status = "continue"
@@ -2051,7 +2010,7 @@ def run_unbound_turn(
         state.session_id = kernel_result.session_id or state.session_id
         state.session_started = bool(state.session_id) or state.session_started
         rejection_restore = None
-        if selection_gate is not None and not selection_gate.accepted:
+        if selection_rejection_count:
             rejection_restore = rollback.restore()
             rejection_summary = (
                 f"Autonomous mission selection rejected ({selection_rejection_count}/"
