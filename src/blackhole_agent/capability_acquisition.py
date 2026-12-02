@@ -688,8 +688,15 @@ def _extract_tar(source: Path, staging_dir: Path) -> None:
 
 def _extract_zip(source: Path, staging_dir: Path) -> None:
     staging_dir.mkdir(parents=True, exist_ok=True)
+    wheel = source.suffix.lower() == ".whl"
     with zipfile.ZipFile(source) as archive:
-        for name in archive.namelist():
+        for member in archive.infolist():
+            name = member.filename
+            if wheel:
+                folder, _, remainder = name.partition("/")
+                scheme, _, relative = remainder.partition("/")
+                if folder.endswith(".data") and scheme in {"purelib", "platlib"}:
+                    name = relative
             if _stage_skip_member(name):
                 continue
             target = _safe_stage_target(staging_dir, name)
@@ -699,7 +706,7 @@ def _extract_zip(source: Path, staging_dir: Path) -> None:
                 os.makedirs(os_fs_path(target), exist_ok=True)
                 continue
             os.makedirs(os_fs_path(target.parent), exist_ok=True)
-            with archive.open(name) as extracted, open(os_fs_path(target), "wb") as handle:
+            with archive.open(member) as extracted, open(os_fs_path(target), "xb" if wheel else "wb") as handle:
                 shutil.copyfileobj(extracted, handle)
 
 

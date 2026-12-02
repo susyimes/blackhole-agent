@@ -70,8 +70,9 @@ from blackhole_agent.capability_compounder import (
 from blackhole_agent.capability_foraging import (
     _urlopen,
     fetch_npm_tarball,
-    fetch_pypi_sdist,
+    fetch_pypi_release,
     forage_package,
+    registry_download_dir,
 )
 
 SCHEMA_VERSION = 1
@@ -275,12 +276,6 @@ def _repo_relative(path: Path, repo_root: Path) -> str:
         return path.as_posix()
 
 
-def registry_download_dir(repo_root: Path = REPO_ROOT) -> Path:
-    """Live-fetch cache: published archives, not the stewardship tree."""
-
-    return repo_root / "artifacts" / "capability-foraging" / "downloads"
-
-
 def cached_registry_download(
     entry: Mapping[str, Any],
     *,
@@ -342,7 +337,7 @@ def live_registry_archive(
     if registry == "npm":
         fetched = fetch_npm_tarball(normalized["name"], version, dest_dir=dest)
     else:
-        fetched = fetch_pypi_sdist(normalized["name"], version, dest_dir=dest)
+        fetched = fetch_pypi_release(normalized["name"], version, dest_dir=dest)
     if not fetched.get("ok"):
         return None
     fetched["cache_hit"] = False

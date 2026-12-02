@@ -1689,23 +1689,21 @@ def test_python_introspection_reflects_nested_namespace_class_static(tmp_path: P
     assert record["python_class_instance"] is False
 
 
-def test_python_class_static_sdist_forages_marko(tmp_path: Path) -> None:
+def _infer_registry_release(tmp_path, name, version, *, hint="", runtime=""):
     from blackhole_agent.capability_forage_targets import live_registry_archive
 
-    fetched = live_registry_archive(
-        {"name": "marko", "slug": "marko", "registry": "pypi", "version": "2.2.4"}
-    )
+    fetched = live_registry_archive({"name": name, "slug": name, "registry": "pypi", "version": version})
     assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
     result = infer_acquisition_spec(
-        slug="marko",
-        name="marko",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="marko",
-        close_deps=True,
+        slug=name, name=name, source=Path(str(fetched["path"])), staging_root=tmp_path / "infer",
+        hint=hint or name, runtime=runtime, close_deps=True,
     )
     assert result["ok"], result
+    return result
+
+
+def test_python_class_static_sdist_forages_marko(tmp_path: Path) -> None:
+    result = _infer_registry_release(tmp_path, "marko", "2.2.4")
     assert result["record"]["winner"] == "HTMLRenderer.escape_html"
     assert result["record"]["python_class_static"] is True
     assert result["record"]["python_class_instance"] is False
@@ -1717,22 +1715,7 @@ def test_python_class_static_sdist_forages_marko(tmp_path: Path) -> None:
 
 
 def test_python_nested_namespace_class_static_sdist_forages_tomlkit(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "tomlkit", "slug": "tomlkit", "registry": "pypi", "version": "0.15.1"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="tomlkit",
-        name="tomlkit",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="tomlkit",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "tomlkit", "0.15.1")
     assert result["record"]["winner"] == "api.String.from_raw"
     assert result["record"]["python_nested_namespace_class_static"] is True
     assert result["record"]["python_class_static"] is False
@@ -1744,22 +1727,7 @@ def test_python_nested_namespace_class_static_sdist_forages_tomlkit(tmp_path: Pa
 
 
 def test_python_nested_namespace_class_instance_sdist_forages_mako(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "mako", "slug": "mako", "registry": "pypi", "version": "1.4.1"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="mako",
-        name="mako",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="mako",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "mako", "1.4.1")
     assert result["record"]["winner"] == "cmd.Template.has_def"
     assert result["record"]["python_nested_namespace_class_instance"] is True
     assert result["record"]["python_class_instance"] is False
@@ -1773,22 +1741,7 @@ def test_python_nested_namespace_class_instance_sdist_forages_mako(tmp_path: Pat
 
 
 def test_python_deep_nested_namespace_class_instance_sdist_forages_html5lib(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "html5lib", "slug": "html5lib", "registry": "pypi", "version": "1.1"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="html5lib",
-        name="html5lib",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="html5lib",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "html5lib", "1.1")
     assert result["record"]["winner"] == "filters.sanitizer.Filter.allowed_token"
     assert result["record"]["python_deep_nested_namespace_class_instance"] is True
     assert result["record"]["python_nested_namespace_class_instance"] is False
@@ -1803,22 +1756,7 @@ def test_python_deep_nested_namespace_class_instance_sdist_forages_html5lib(tmp_
 
 
 def test_python_nested_namespace_function_sdist_forages_packaging(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "packaging", "slug": "packaging", "registry": "pypi", "version": "26.3"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="packaging",
-        name="packaging",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="packaging",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "packaging", "26.3")
     assert result["record"]["winner"] == "utils.canonicalize_name"
     assert result["record"]["python_nested_namespace_function"] is True
     assert result["record"]["python_deep_nested_namespace_function"] is False
@@ -1833,22 +1771,7 @@ def test_python_nested_namespace_function_sdist_forages_packaging(tmp_path: Path
 
 
 def test_python_deep_nested_namespace_class_static_sdist_forages_isbnlib(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "isbnlib", "slug": "isbnlib", "registry": "pypi", "version": "3.10.14"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="isbnlib",
-        name="isbnlib",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="isbnlib",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "isbnlib", "3.10.14")
     assert result["record"]["winner"] == "dev.helpers.File.exists"
     assert result["record"]["python_deep_nested_namespace_class_static"] is True
     assert result["record"]["python_nested_namespace_class_static"] is False
@@ -1865,22 +1788,7 @@ def test_python_deep_nested_namespace_class_static_sdist_forages_isbnlib(tmp_pat
 
 
 def test_python_triple_nested_namespace_class_static_sdist_forages_docutils(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "docutils", "slug": "docutils", "registry": "pypi", "version": "0.23"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="docutils",
-        name="docutils",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="docutils",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "docutils", "0.23")
     assert result["record"]["winner"] == "utils.math.math2html.Cloner.clone"
     assert result["record"]["python_triple_nested_namespace_class_static"] is True
     assert result["record"]["python_deep_nested_namespace_class_static"] is False
@@ -1898,23 +1806,7 @@ def test_python_triple_nested_namespace_class_static_sdist_forages_docutils(tmp_
 
 
 def test_python_quadruple_nested_namespace_class_static_sdist_forages_django(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "django", "slug": "django", "registry": "pypi", "version": "6.1"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="django",
-        name="django",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="django",
-        runtime="python",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "django", "6.1", runtime="python")
     assert result["record"]["winner"] == (
         "contrib.humanize.templatetags.humanize.NaturalTimeFormatter.string_for"
     )
@@ -1938,28 +1830,9 @@ def test_python_quadruple_nested_namespace_class_static_sdist_forages_django(tmp
 def test_python_sextuple_nested_namespace_class_instance_sdist_forages_airflow_amazon(
     tmp_path: Path,
 ) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {
-            "name": "apache-airflow-providers-amazon",
-            "slug": "apache-airflow-providers-amazon",
-            "registry": "pypi",
-            "version": "9.35.0",
-        }
+    result = _infer_registry_release(
+        tmp_path, "apache-airflow-providers-amazon", "9.35.0", hint="airflow", runtime="python",
     )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="apache-airflow-providers-amazon",
-        name="apache-airflow-providers-amazon",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="airflow",
-        runtime="python",
-        close_deps=True,
-    )
-    assert result["ok"], result
     assert result["record"]["winner"] == (
         "providers.amazon.aws.executors.batch.utils.BatchJobCollection.failure_count_by_id"
     )
@@ -1974,23 +1847,7 @@ def test_python_sextuple_nested_namespace_class_instance_sdist_forages_airflow_a
 
 
 def test_python_sextuple_nested_namespace_class_static_sdist_forages_google_ads(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "google-ads", "slug": "google-ads", "registry": "pypi", "version": "31.4.0"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="google-ads",
-        name="google-ads",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="google-ads",
-        runtime="python",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "google-ads", "31.4.0", runtime="python")
     assert result["record"]["winner"] == (
         "ads.googleads.v25.services.services.account_budget_proposal_service."
         "AccountBudgetProposalServiceClient.common_billing_account_path"
@@ -2008,23 +1865,7 @@ def test_python_sextuple_nested_namespace_class_static_sdist_forages_google_ads(
 
 
 def test_python_quintuple_nested_namespace_class_static_sdist_forages_virtualenv(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "virtualenv", "slug": "virtualenv", "registry": "pypi", "version": "21.7.4"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="virtualenv",
-        name="virtualenv",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="virtualenv",
-        runtime="python",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "virtualenv", "21.7.4", runtime="python")
     assert result["record"]["winner"] == "create.via_global_ref.builtin.cpython.common.CPython.exe_stem"
     assert result["record"]["python_quintuple_nested_namespace_class_static"] is True
     assert result["record"]["python_quintuple_nested_namespace_class_instance"] is False
@@ -2039,22 +1880,7 @@ def test_python_quintuple_nested_namespace_class_static_sdist_forages_virtualenv
 
 
 def test_python_deep_nested_namespace_function_sdist_forages_python_stdnum(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "python-stdnum", "slug": "python-stdnum", "registry": "pypi", "version": "2.2"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="python-stdnum",
-        name="python-stdnum",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="stdnum",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "python-stdnum", "2.2", hint="stdnum")
     assert result["record"]["winner"] == "ad.nrt.compact"
     assert result["record"]["python_deep_nested_namespace_function"] is True
     assert result["record"]["python_nested_namespace_function"] is False
@@ -2069,22 +1895,7 @@ def test_python_deep_nested_namespace_function_sdist_forages_python_stdnum(tmp_p
 
 
 def test_python_class_instance_sdist_forages_markdown_it_py(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "markdown-it-py", "slug": "markdown-it-py", "registry": "pypi", "version": "4.0.0"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    result = infer_acquisition_spec(
-        slug="markdown-it-py",
-        name="markdown-it-py",
-        source=source,
-        staging_root=tmp_path / "infer",
-        hint="markdown_it",
-        close_deps=True,
-    )
-    assert result["ok"], result
+    result = _infer_registry_release(tmp_path, "markdown-it-py", "4.0.0", hint="markdown_it")
     assert result["record"]["winner"] == "MarkdownIt.normalizeLink"
     assert result["record"]["python_class_instance"] is True
     assert result["record"]["named_export_class"] is False

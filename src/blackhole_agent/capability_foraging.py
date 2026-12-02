@@ -2254,26 +2254,28 @@ def _cached_pypi_archive(name: str, dest: Path, *, wheel: bool = False) -> Path 
 
 
 def _wheel_compatible(filename: str) -> bool:
-    """True when a wheel filename can import on this interpreter."""
-
-    name = filename.lower()
-    if not name.endswith(".whl"):
+    """Recognize universal Python wheels and native wheels tagged for this host."""
+    stem, _, extension = filename.lower().rpartition(".")
+    fields = stem.rsplit("-", 3)
+    if extension != "whl" or len(fields) != 4 or "-" not in fields[0]:
         return False
-    impl = f"cp{sys.version_info.major}{sys.version_info.minor}"
-    plat = sysconfig.get_platform().replace("-", "_").replace(".", "_").lower()
-    if "py3-none-any" in name or "py2.py3-none-any" in name:
+    python_tags, abis, platforms = (set(part.split(".")) for part in fields[1:])
+    major, minor = sys.version_info[:2]
+    platform = sysconfig.get_platform().replace("-", "_").replace(".", "_").lower()
+    generic = {f"py{major}", *(f"py{major}{version}" for version in range(minor + 1))}
+    if "none" in abis and platforms & {"any", platform} and python_tags & generic:
         return True
-    if plat not in name.replace("-", "_"):
+    if sys.implementation.name != "cpython":
         return False
-    if impl in name:
+    interpreter = f"cp{major}{minor}"
+    if interpreter in python_tags and "none" in abis and platforms & {"any", platform}:
         return True
-    if "abi3" not in name:
+    if platform not in platforms:
         return False
-    match = re.search(r"cp(\d)(\d+)", name)
-    if not match:
-        return False
-    minimum = (int(match.group(1)), int(match.group(2)))
-    return (sys.version_info.major, sys.version_info.minor) >= minimum
+    threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    abi = interpreter + ("t" if threaded else "") + ("d" if sysconfig.get_config_var("Py_DEBUG") else "")
+    stable = {f"cp{major}{version}" for version in range(2, minor + 1)}
+    return (interpreter in python_tags and abi in abis) or (not threaded and "abi3" in abis and bool(python_tags & stable))
 
 
 def _cached_npm_archive(name: str, dest: Path) -> Path | None:
@@ -2329,9 +2331,10 @@ def _materialize_python_archive(archive: Path, expected_digest: str) -> tuple[Pa
         raise OSError(f"cannot read dependency archive: {archive}")
     if expected_digest and expected_digest != digest:
         raise ValueError(f"download changed before staging: {archive.name}")
-    suffix = ".zip" if archive.suffix.lower() in {".whl", ".zip"} else ".tar.gz"
+    suffix = archive.suffix.lower() if archive.suffix.lower() in {".whl", ".zip"} else ".tar.gz"
     # A fresh namespace keeps existing consumers of old version directories readable.
-    entry = EXTRACT_CACHE_DIR / (".zip-v1" if suffix == ".zip" else ".tar-v1") / digest
+    namespace = {".whl": ".wheel-v1", ".zip": ".zip-v1", ".tar.gz": ".tar-v1"}
+    entry = EXTRACT_CACHE_DIR / namespace[suffix] / digest
     ready = entry / "tree"
     if ready.is_dir():
         return ready, digest
@@ -2866,8 +2869,13 @@ def _urlopen(url: str, timeout: int):
     return urllib.request.urlopen(url, timeout=timeout)
 
 
+def registry_download_dir(repo_root: Path = REPO_ROOT) -> Path:
+    """Locate the live registry cache for this workspace."""
+    return repo_root / "artifacts" / "capability-foraging" / "downloads"
+
+
 def _fetch_pypi_distribution(
-    name: str, version: str | None, dest_dir: Path, timeout: int, package_type: str,
+    name: str, version: str | None, dest_dir: Path, timeout: int, *package_types: str,
 ) -> dict[str, Any]:
     from http.client import HTTPException
 
@@ -2877,21 +2885,25 @@ def _fetch_pypi_distribution(
             meta = json.loads(response.read().decode("utf-8"))
     except (OSError, HTTPException, json.JSONDecodeError) as exc:
         return {"ok": False, "stage": "fetch", "name": name, "error": f"pypi metadata failed: {exc}"}
-    files = [item for item in meta.get("urls") or [] if item.get("packagetype") == package_type]
-    kind = "wheel" if package_type == "bdist_wheel" else "sdist"
-    if kind == "wheel":
-        files = [item for item in files if _wheel_compatible(Path(str(item.get("url") or "")).name)]
-        files.sort(key=lambda item: (
-            "none-any" not in str(item.get("filename") or item.get("url") or "").lower(),
-            str(item.get("filename") or ""),
-        ))
-    if not files:
-        wanted = "compatible wheel" if kind == "wheel" else kind
+    entries = [item for item in meta.get("urls") or []
+               if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"]]
+    for package_type in package_types:
+        files = [item for item in entries if item.get("packagetype") == package_type]
+        if package_type == "bdist_wheel":
+            files = [item for item in files if _wheel_compatible(Path(item["url"].split("?", 1)[0]).name)]
+            files.sort(key=lambda item: ("-none-any.whl" not in item["url"].lower(), item["url"]))
+        if files:
+            break
+    else:
+        wanted = " or ".join("compatible wheel" if kind == "bdist_wheel" else kind for kind in package_types)
         return {"ok": False, "stage": "fetch", "name": name, "error": f"registry release ships no {wanted}"}
     chosen = files[0]
+    kind = "wheel" if package_type == "bdist_wheel" else "sdist"
     url = str(chosen["url"])
     dest = dest_dir / Path(url.split("?")[0]).name
     expected = str((chosen.get("digests") or {}).get("sha256") or "")
+    if kind == "wheel" and not re.fullmatch("[0-9a-f]{64}", expected):
+        return {"ok": False, "stage": "fetch", "name": name, "error": "registry wheel has no valid SHA-256 digest"}
     record = {
         "ok": True, "name": name, "version": str(meta.get("info", {}).get("version") or ""),
         "path": str(dest), "url": url,
@@ -2929,6 +2941,13 @@ def fetch_pypi_wheel(
 ) -> dict[str, Any]:
     """Download an importable wheel matching the registry digest."""
     return _fetch_pypi_distribution(name, version, dest_dir, timeout, "bdist_wheel")
+
+
+def fetch_pypi_release(
+    name: str, version: str | None = None, dest_dir: Path = DEFAULT_DOWNLOAD_DIR, timeout: int = 60,
+) -> dict[str, Any]:
+    """Download a source distribution or a compatible wheel from the same release."""
+    return _fetch_pypi_distribution(name, version, dest_dir, timeout, "sdist", "bdist_wheel")
 
 
 def fetch_npm_tarball(
@@ -3014,34 +3033,18 @@ def forage_package(
     runtime = str(request.get("runtime") or "")
     registry = str(request.get("registry") or "").strip().lower()
 
-    if registry == "pypi":
-        fetch_record = fetch_pypi_sdist(name, version or None)
+    if registry in {"pypi", "npm"}:
+        fetch = fetch_pypi_release if registry == "pypi" else fetch_npm_tarball
+        fetch_record = fetch(name, version or None, dest_dir=registry_download_dir(repo_root))
         if not fetch_record["ok"]:
             return {"ok": False, "slug": slug, "stage": "fetch", "error": fetch_record["error"]}
         source = fetch_record["path"]
         version = fetch_record["version"]
+        if registry == "npm":
+            runtime = runtime or "node"
         origin = {
-            "kind": "pypi-live",
-            "registry": "pypi",
-            "name": name,
-            "version": version,
-            "sha256": fetch_record["sha256"],
-            "url": fetch_record["url"],
-        }
-    elif registry == "npm":
-        fetch_record = fetch_npm_tarball(name, version or None)
-        if not fetch_record["ok"]:
-            return {"ok": False, "slug": slug, "stage": "fetch", "error": fetch_record["error"]}
-        source = fetch_record["path"]
-        version = fetch_record["version"]
-        runtime = runtime or "node"
-        origin = {
-            "kind": "npm-live",
-            "registry": "npm",
-            "name": name,
-            "version": version,
-            "sha256": fetch_record["sha256"],
-            "url": fetch_record["url"],
+            "kind": f"{registry}-live", "registry": registry, "name": name,
+            **{key: fetch_record[key] for key in ("version", "sha256", "url")},
         }
     if source is None or not Path(str(source)).exists():
         return {"ok": False, "slug": slug, "stage": "fetch", "error": f"forage source missing: {source}"}
