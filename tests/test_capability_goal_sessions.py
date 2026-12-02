@@ -615,11 +615,9 @@ def test_console_html_drives_session_elicitation(tmp_path: Path) -> None:
 
 
 def test_manager_rejects_malformed_requests(tmp_path: Path) -> None:
-    root = _fixture_root(tmp_path)
-    manager = SessionManager(root)
-    with pytest.raises(InvocationError):
-        manager.create_session([], ["loud_text"])
-    with pytest.raises(InvocationError):
-        manager.create_session({}, [])
-    with pytest.raises(InvocationError):
-        manager.create_session({}, ["loud_text", "  "])
+    manager = SessionManager(_fixture_root(tmp_path))
+    for state, goal in (([], ["loud_text"]), ({}, []), ({}, ["loud_text", "  "])):
+        with pytest.raises(InvocationError):
+            manager.create_session(state, goal)
+    with pytest.raises(InvocationError, match="resume_on_restart must be a boolean"):
+        manager.create_session({}, ["loud_text"], resume_on_restart="true")

@@ -1,4 +1,4 @@
-"""Reconcile real goal tool effects at both sides of their saved-result boundary."""
+"""Recover an HTTP goal after process loss at each step handoff boundary."""
 
 import http.client
 import json
@@ -7,8 +7,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from threading import Event
 
@@ -57,11 +57,11 @@ def serve(root, interrupt):
             return transition(self, record, kind, detail)
 
         sessions.SessionManager._transition = stop_before_checkpoint
-    elif interrupt == "receipt":
+    elif interrupt in {"dispatch", "receipt"}:
         write_receipt = sessions.write_step_receipt
 
         def stop_before_receipt(path, body):
-            if "step" in body:
+            if ("pending" if interrupt == "dispatch" else "step") in body:
                 hang()
             write_receipt(path, body)
 
@@ -90,15 +90,13 @@ def server(root, interrupt=""):
 
 
 def request(port, path, payload=None):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
-    try:
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as connection:
         connection.request("GET" if payload is None else "POST", path,
                            None if payload is None else json.dumps(payload),
                            {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
         response = connection.getresponse()
-        return response.status, json.load(response)
-    finally:
-        connection.close()
+        body = json.load(response)
+        return response.status, body.get("session", body)
 
 
 def wait_for(read, ready):
@@ -110,43 +108,48 @@ def wait_for(read, ready):
         time.sleep(0.03)
 
 
-def crashed_session(root, boundary):
+def crashed_session(root, boundary, auto):
     install_tools(root)
     with server(root, boundary) as port:
-        created, body = request(port, "/sessions", {"initial_state": {"label": "box"}, "goal": ["parcel"]})
-        path = "/sessions/" + body["session"]["session_id"]
+        payload = {"initial_state": {"label": "box"}, "goal": ["parcel"]}
+        if auto:
+            payload["resume_on_restart"] = True
+        created, body = request(port, "/sessions", payload)
+        if created != 200:
+            raise RuntimeError(f"session creation failed: {body}")
+        path = "/sessions/" + body["session_id"]
         if not wait_for((root / "halted").exists, bool):
             raise RuntimeError(f"session did not reach the {boundary} boundary")
-        before = request(port, path)[1]["session"]
-    if created != 200 or before["status"] != "running" or before["steps"]:
+        before = request(port, path)[1]
+    if before["status"] != "running" or before["steps"]:
         raise RuntimeError(f"unexpected session before owner exit: {before}")
     return path, root / ".blackhole-agent" / "invocation-artifacts"
 
 
-def observe(root, boundary, observed):
-    path, effects = crashed_session(root, boundary)
+def observe(root, boundary, auto, observed):
+    path, effects = crashed_session(root, boundary, auto)
     original = next(effects.glob("*/issued.json"), None)
     ticket = json.loads(original.read_bytes())["ticket"] if original else None
-
-    def session(port):
-        return request(port, path)[1]["session"]
+    observed["effect_before_restart"] = bool(ticket)
+    if bool(ticket) != (boundary in {"checkpoint", "receipt"}):
+        return False
 
     def resume(port, body):
         return request(port, path + "/resume", body)
 
-    with server(root) as port:
-        orphan = session(port)
-        pending = orphan.get("interruption")
-        bare, refusal = resume(port, {})
-        observed.update(interrupted=orphan["status"], bare=bare, effect_before_resume=bool(ticket))
-        if orphan["status"] != "interrupted":
-            return False
-        decision = None
-        if boundary != "checkpoint":
-            if bare == 200:
-                wait_for(lambda: session(port)["status"], lambda status: status in {"solved", "failed"})
+    decision = None
+    with ExitStack() as stack, ThreadPoolExecutor(2) as clients:
+        peers = [stack.enter_context(ExitStack()) for _ in range(2)]
+        port, replica = clients.map(lambda peer: peer.enter_context(server(root)), peers)
+        orphan = request(port, path)[1]
+        observed["after_restart"] = orphan["status"]
+        if boundary in {"receipt", "invoke"}:
+            pending = orphan.get("interruption")
+            bare, refusal = resume(port, {})
+            observed["bare_resume"] = bare
             observed["issued_after_bare"] = len(list(effects.glob("*/issued.json")))
-            if (bare != 409 or refusal.get("error") != "session_reconciliation_required"
+            if (orphan["status"] != "interrupted" or request(replica, path)[1]["status"] != "interrupted"
+                    or bare != 409 or refusal.get("error") != "session_reconciliation_required"
                     or pending != refusal.get("interruption") or not pending
                     or pending["provides"] != ["ticket"] or observed["issued_after_bare"] != int(bool(ticket))):
                 return False
@@ -155,16 +158,18 @@ def observe(root, boundary, observed):
             invalid = {**decision, "resolution": {"output": {"extra": 1}}}
             stale = {**decision, "interruption_id": "0" * 32}
             observed["invalid"], observed["stale"] = resume(port, invalid)[0], resume(port, stale)[0]
-            with server(root) as replica, ThreadPoolExecutor(2) as clients:
-                observed["concurrent"] = list(clients.map(lambda peer: resume(peer, decision)[0], (port, replica)))
-                final = wait_for(lambda: session(replica), lambda row: row["status"] in {"solved", "failed"})
-        else:
-            final = wait_for(lambda: session(port), lambda row: row["status"] in {"solved", "failed"})
+            observed["concurrent"] = list(clients.map(lambda peer: resume(peer, decision)[0], (port, replica)))
+        elif not auto:
+            observed["bare_resume"] = resume(port, {})[0]
+            if orphan["status"] != "interrupted" or observed["bare_resume"] != 200:
+                return False
+        final = wait_for(lambda: request(replica, path)[1], lambda row: row["status"] != "running")
         issued = list(effects.glob("*/issued.json"))
-        if not ticket and len(issued) == 1:
-            ticket = json.loads(issued[0].read_bytes())["ticket"]
-        observed.update(final=final["status"], outcome=final["outcome"], issued=len(issued),
-                        packed=len(list(effects.glob("*/packed.json"))))
+        packed = list(effects.glob("*/packed.json"))
+        observed.update(final=final["status"], outcome=final["outcome"], issued=len(issued), packed=len(packed))
+        if final["status"] != "solved" or len(issued) != 1 or len(packed) != 1:
+            return False
+        ticket = ticket or json.loads(issued[0].read_bytes())["ticket"]
         delivered, artifact = request(port, f"/artifacts/{ticket}/issued.json")
     events = [row["kind"] for row in final["transitions"]]
     if decision:
@@ -174,12 +179,11 @@ def observe(root, boundary, observed):
         observed.update(replayed=retry, conflict=conflict)
         if (observed["invalid"], observed["stale"], observed["concurrent"], retry, conflict) != (422, 409, [200, 200], 200, 409):
             return False
-        if replay["session"]["session_digest"] != final["session_digest"] or events.count("step_reconciled") != 1:
+        if replay["session_digest"] != final["session_digest"] or events.count("step_reconciled") != 1:
             return False
-    return (bool(original) == (boundary != "invoke") and (decision is not None or bare == 200)
-            and final["status"] == "solved" and observed["outcome"] == {"parcel": "packed/" + ticket}
+    return (observed["outcome"] == {"parcel": "packed/" + ticket}
             and delivered == 200 and artifact == {"label": "box", "ticket": ticket}
-            and (observed["issued"], observed["packed"], events.count("step_completed")) == (1, 1, 2))
+            and events.count("step_completed") == 2 and events.count("resumed") == 1)
 
 
 if __name__ == "__main__":
@@ -189,9 +193,11 @@ if __name__ == "__main__":
         observed = {}
         try:
             with tempfile.TemporaryDirectory() as folder:
-                results = [observe(Path(folder) / boundary, boundary, observed.setdefault(boundary, {}))
-                           for boundary in ("checkpoint", "receipt", "invoke")]
-                passed = all(results)
+                for name in ("manual_checkpoint", "dispatch", "checkpoint", "receipt", "invoke"):
+                    boundary = name.removeprefix("manual_")
+                    result = observed.setdefault(name, {})
+                    result["passed"] = observe(Path(folder) / name, boundary, name == boundary, result)
+                passed = all(result["passed"] for result in observed.values())
         except Exception as exc:
             passed = False
             observed["error"] = f"{type(exc).__name__}: {exc}"

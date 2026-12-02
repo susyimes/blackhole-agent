@@ -42,7 +42,12 @@
   one server holds each running session's execution lock. Peers can cancel
   its tool tree with `DELETE /sessions/{id}`. After an owner exits,
   [reconcile the interrupted step](durable-invocation.md#resuming-a-goal-session)
-  before continuing if its result is uncertain.
+  before continuing if its result is uncertain. Set `resume_on_restart: true`
+  when creating a session to resume after worker loss against the same durable
+  state. Startup and status reads recover sessions whose next step was never
+  dispatched or whose result was saved. An unconfirmed tool call still
+  requires reconciliation. Pending cancellation requests keep the session
+  paused. Sessions default to manual resumption.
 - The plane is fail-closed: unknown, unproved, or non-absorbed capability
   ids, malformed bodies, missing/extra input keys, empty or
   non-machine-checkable done_when texts, and malformed solve requests all

@@ -167,24 +167,15 @@ def plan_goal_with_elicitation(
 
 
 def _compute_session_digest(record: Mapping[str, Any]) -> str:
-    return _digest(
-        {
-            "session_id": record["session_id"],
-            "goal": record["goal"],
-            "initial_state": record["initial_state"],
-            "status": record["status"],
-            "plan": record["plan"],
-            "outcome": record["outcome"],
-            "transitions": [
-                {
-                    "seq": transition["seq"],
-                    "kind": transition["kind"],
-                    "detail": transition.get("detail"),
-                }
-                for transition in record["transitions"]
-            ],
-        }
-    )
+    fields = ("session_id", "goal", "initial_state", "status", "plan", "outcome")
+    payload = {key: record[key] for key in fields}
+    payload["transitions"] = [
+        {"seq": event["seq"], "kind": event["kind"], "detail": event.get("detail")}
+        for event in record["transitions"]
+    ]
+    if record.get("resume_on_restart") is True:
+        payload["resume_on_restart"] = True
+    return _digest(payload)
 
 
 def session_event_offset(record: Mapping[str, Any], cursor: str) -> int:
@@ -223,18 +214,12 @@ def session_event_payload(record: Mapping[str, Any], after: int = -1) -> dict[st
 
 
 def _plan_digest(record: Mapping[str, Any]) -> str:
-    return _digest(
-        {
-            "initial_state": record["initial_state"],
-            "goal": record["goal"],
-            "plan": record["plan"],
-            "steps": [
-                {"capability_id": step["capability_id"], "response_digest": step["response_digest"]}
-                for step in record["steps"]
-            ],
-            "outcome": record["outcome"],
-        }
-    )
+    payload = {key: record[key] for key in ("initial_state", "goal", "plan", "outcome")}
+    payload["steps"] = [
+        {"capability_id": step["capability_id"], "response_digest": step["response_digest"]}
+        for step in record["steps"]
+    ]
+    return _digest(payload)
 
 
 class SessionManager:
@@ -387,23 +372,23 @@ class SessionManager:
             return
         with guard:
             record = self._load(session_id)
-            if record.get("status") == "running":
-                lease = try_file_guard(path.with_suffix(".worker"))
-                if lease is not None:
-                    with lease:
-                        cancel = _CancelRequest(path)
-                        detail = "execution owner exited"
-                        if cancel.is_set():
-                            detail += " before confirming cancellation"
-                        record["status"] = "interrupted"
-                        record["interruption"] = self._interruption(record)
-                        self._transition(record, "interrupted", detail)
-                        self._persist(record)
-                        if recovered is not None:
-                            recovered.append(session_id)
+            if record["status"] == "running" and (lease := try_file_guard(path.with_suffix(".worker"))) is not None:
+                with lease:
+                    detail = "execution owner exited"
+                    if _CancelRequest(path).is_set():
+                        detail += " before confirming cancellation"
+                    record.update(status="interrupted", interruption=self._interruption(record))
+                    self._transition(record, "interrupted", detail)
+                    self._persist(record)
+                    if recovered is not None:
+                        recovered.append(session_id)
             elif record["status"] == "interrupted" and "interruption" not in record:
                 record["interruption"] = self._interruption(record)
                 self._persist(record)
+            # A status read may revive opted-in work. Let explicit edits such as DELETE go first.
+            if (allow_snapshot and record["status"] == "interrupted" and record.get("resume_on_restart") is True
+                    and record["interruption"] is None and not _CancelRequest(path).is_set()):
+                self._start_execution(record)
             yield record
 
     def _current(self, session_id: str, recovered: list[str] | None = None) -> dict[str, Any]:
@@ -449,7 +434,10 @@ class SessionManager:
         *,
         notify_url: Any = None,
         notify_secret: Any = None,
+        resume_on_restart: bool = False,
     ) -> dict[str, Any]:
+        if type(resume_on_restart) is not bool:
+            raise InvocationError(422, "resume_on_restart must be a boolean")
         if not isinstance(initial_state, dict) or not all(
             isinstance(key, str) for key in initial_state
         ):
@@ -486,6 +474,8 @@ class SessionManager:
             "transitions": [],
             "plan_digest": None,
         }
+        if resume_on_restart:
+            record["resume_on_restart"] = True
         if callback_url and callback_secret:
             record["notify_url"] = callback_url
             record["notify_secret"] = callback_secret
@@ -583,7 +573,6 @@ class SessionManager:
                 raise InvocationError(
                     409, "session_reconciliation_required", extra={"interruption": record["interruption"]},
                 )
-            self._transition(record, "resumed", {"completed_steps": len(record["steps"])})
             return self._start_execution(record)
 
     def cancel_session(self, session_id: str) -> dict[str, Any]:
@@ -657,8 +646,9 @@ class SessionManager:
             raise InvocationError(409, f"session {session_id} already has an execution owner")
         try:
             _CancelRequest(path).path.unlink(missing_ok=True)
-            record["status"] = "running"
-            record["interruption"] = None
+            if record["status"] == "interrupted":
+                self._transition(record, "resumed", {"completed_steps": len(record["steps"])})
+            record.update(status="running", interruption=None)
             self._persist(record)
             threading.Thread(
                 target=self._execute, args=(session_id, path, lease), daemon=True, name=f"session-{session_id}"

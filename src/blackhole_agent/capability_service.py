@@ -2909,6 +2909,7 @@ def build_server(
                             body.get("goal"),
                             notify_url=body.get("notify_url"),
                             notify_secret=body.get("notify_secret"),
+                            resume_on_restart=body.get("resume_on_restart", False),
                         )
                     elif session_action == "input":
                         result = sessions.supply_input(session_id, body.get("input"))
