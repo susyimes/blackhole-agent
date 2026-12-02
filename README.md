@@ -820,11 +820,12 @@ the recorded candidate tree. The report includes its exit code and output tails.
 commands appear with a null exit code. Recovery exits zero when at least one check was deferred
 and every deferred check passes. The archived gate decision remains the record of the original run.
 
-Add `--verify-pytest-repair FULL_COMMIT_ID` to compare the rejected candidate with a proposed
-repair. Verification requires a recorded failing case or stalled phase, unchanged selected test
-files, a reproduced failure at the rejected candidate, and a passing shard at the proposed commit.
-The report shows the rejected and proposed observations. A skipped case or a failure that no
-longer reproduces leaves the repair unverified and exits nonzero.
+Add `--verify-pytest-repair FULL_COMMIT_ID` to check a proposed repair against every failed
+standalone pytest command in a rejected turn. The `checks` array follows receipt order. Each
+command runs in its own checkouts with its original selection, even when two commands name
+the same test. Exit zero requires every recorded failure or stalled phase to reproduce on the
+rejected tree, the selected test files to match, and every shard and affected case to pass on
+the repair commit. An unsupported selection or missing failure evidence leaves the batch unverified.
 
 To verify a repair after the acceptance probe itself failed, run
 

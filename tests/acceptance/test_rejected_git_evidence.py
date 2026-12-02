@@ -19,10 +19,7 @@ def observe(root, mode):
     fixture = runpy.run_path(str(helpers / "test_promotion_locked_dependencies.py"))["PromotionFixture"](
         root, BH_TEST_SKIP_BASELINE="",
     )
-    source = fixture.repo / "src/pricing.py"
-    source.parent.mkdir()
-    source.write_text("RATE = 125\n", encoding="ascii")
-    (fixture.repo / "tests/acceptance").mkdir(parents=True)
+    source = fixture.write("src/pricing.py", "RATE = 125\n")
     marker = root / "unavailable"
     setup = """
 from pathlib import Path
@@ -42,13 +39,11 @@ def invoice():
             "    if RATE == 999:\n        Event().wait()\n"
             "    if os.getenv('BH_TEST_SKIP_BASELINE'):\n        pytest.skip('baseline tariff unavailable')\n"
         )
-    (fixture.repo / "tests/test_invoice.py").write_text((setup if transient else "") + test, encoding="utf-8")
+    fixture.write("tests/test_invoice.py", (setup if transient else "") + test)
     if transient:
-        (fixture.repo / "pytest.ini").write_text("[pytest]\naddopts = -rN\n", encoding="ascii")
-    (fixture.repo / "tests/acceptance/quote.py").write_text(
-        "import json\nfrom pricing import RATE\nprint(json.dumps({'passed': RATE == 999, 'observed': RATE}))\n",
-        encoding="ascii",
-    )
+        fixture.write("pytest.ini", "[pytest]\naddopts = -rN\n")
+    fixture.write("tests/acceptance/quote.py",
+                  "import json\nfrom pricing import RATE\nprint(json.dumps({'passed': RATE == 999, 'observed': RATE}))\n")
     baseline = fixture.commit("publish the original rate")
     source.write_text("RATE = 999\n", encoding="ascii")
     fixture.git("add", "src/pricing.py")

@@ -513,7 +513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     replay_mode.add_argument("--isolate-changes", metavar="NODEID", default="",
                              help="find the file changes sufficient to reproduce an archived pytest failure")
     replay_mode.add_argument("--verify-pytest-repair", metavar="COMMIT", default="",
-                             help="verify that a commit repairs the reported failure in a rejected pytest shard")
+                             help="verify a commit against each failed pytest command in a rejected turn")
     replay_mode.add_argument("--verify-behavior-repair", metavar="COMMIT", default="",
                              help="verify a repair commit with the acceptance probe from a rejected turn")
     parser.add_argument("--shards", type=int, default=DEFAULT_SHARD_COUNT, help="number of shards")
@@ -526,32 +526,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-resume", action="store_true", help="re-run shards even when the ledger is green")
     parser.add_argument("--no-balance", action="store_true", help="pack round-robin and ignore duration profiles")
     args = parser.parse_args(argv)
+    replay_options = dict(isolate_node=args.isolate_pytest_modules, order_node=args.isolate_pytest_order,
+                          repair_commit=args.verify_pytest_repair, behavior_repair=args.verify_behavior_repair,
+                          change_node=args.isolate_changes, run_deferred=args.run_deferred)
     if args.replay_promotion is not None:
         from blackhole_agent.promotion_replay import replay_promotion
 
-        report = replay_promotion(Path(args.repo), args.replay_promotion, timeout=args.shard_timeout,
-                                  isolate_node=args.isolate_pytest_modules, repair_commit=args.verify_pytest_repair,
-                                  order_node=args.isolate_pytest_order, run_deferred=args.run_deferred,
-                                  change_node=args.isolate_changes, behavior_repair=args.verify_behavior_repair)
-        print(json.dumps(report, sort_keys=True))
-        return 0 if report["ok"] else 1
-    if any((args.isolate_pytest_modules, args.isolate_pytest_order, args.verify_pytest_repair,
-            args.run_deferred, args.isolate_changes, args.verify_behavior_repair)):
-        parser.error("replay modes require --replay-promotion")
-    for name in ("case_timeout", "collection_timeout"):
-        limit = getattr(args, name)
-        if limit is not None and (not math.isfinite(limit) or limit <= 0):
-            parser.error(f"--{name.replace('_', '-')} must be positive and finite")
-    report = run_suite_shards(
-        Path(args.repo),
-        shard_count=args.shards,
-        shard_timeout=args.shard_timeout,
-        case_timeout=args.case_timeout,
-        collection_timeout=args.collection_timeout,
-        ledger_path=Path(args.ledger) if args.ledger else None,
-        resume=not args.no_resume,
-        balance=not args.no_balance,
-    )
+        report = replay_promotion(Path(args.repo), args.replay_promotion, timeout=args.shard_timeout, **replay_options)
+    else:
+        if any(replay_options.values()):
+            parser.error("replay modes require --replay-promotion")
+        for name in ("case_timeout", "collection_timeout"):
+            limit = getattr(args, name)
+            if limit is not None and (not math.isfinite(limit) or limit <= 0):
+                parser.error(f"--{name.replace('_', '-')} must be positive and finite")
+        report = run_suite_shards(Path(args.repo), shard_count=args.shards, shard_timeout=args.shard_timeout,
+                                  case_timeout=args.case_timeout, collection_timeout=args.collection_timeout,
+                                  ledger_path=Path(args.ledger) if args.ledger else None,
+                                  resume=not args.no_resume, balance=not args.no_balance)
     print(json.dumps(report, sort_keys=True))
     return 0 if report["ok"] else 1
 

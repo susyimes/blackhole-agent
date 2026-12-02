@@ -1,9 +1,10 @@
 # replay-input: tests/acceptance/test_promotion_locked_dependencies.py
-"""Replay archived pytest shards, including their smallest verified module context."""
+"""Replay archived pytest commands and verify repairs across ordered selections."""
 
 import json
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 from runpy import run_path
 
@@ -24,6 +25,7 @@ def fixture_run(root, *, quiet=False, collection=False, verify=False):
         "import os, pytest\n\n@pytest.fixture\ndef tariff():\n"
         "    if getattr(catalog, 'offline', False): pytest.skip('tariff unavailable')\n"
         "    assert not catalog.bad or catalog.steps != ['open', 'close']\n"
+        "    if catalog.steps == ['close', 'open']: assert not getattr(catalog, 'reverse_bad', catalog.bad)\n"
         "def test_invoice(tariff):\n    pass\n"
         "def test_local():\n    assert not catalog.bad\n"
         f"def test_transient():\n    assert not os.getenv('{ORIGINAL}')\n",
@@ -39,32 +41,52 @@ def fixture_run(root, *, quiet=False, collection=False, verify=False):
                        encoding="ascii")
     fixture.git("add", "catalog.py")
     candidate = fixture.git("write-tree")
-    command = (sys.executable, "-m", "pytest", "-q", *FILES)
-    original = fixture.run(*command, **{ORIGINAL: "" if quiet or verify else "1"})
-    check = {"command": ".venv/Scripts/python.exe -m pytest -q " + " ".join(map(json.dumps, FILES)),
-             "reproduced_exit_code": original.returncode, "stdout_tail": original.stdout}
+
+    def capture(args, incident=""):
+        run = fixture.run(sys.executable, "-m", "pytest", "-q", *args, **{ORIGINAL: incident})
+        return {"command": "python -m pytest -q " + " ".join(map(json.dumps, args)),
+                "reproduced_exit_code": run.returncode, "stdout_tail": run.stdout}
+
+    check = capture(FILES, "" if quiet or verify else "1")
     snapshot = {"command": "controller:behavior-acceptance", "baseline_commit": baseline, "candidate_tree": candidate}
     if verify:
+        reverse = capture([FILES[2], FILES[0], TARGET + "::test_invoice", "-p", "no:cacheprovider"])
+        catalog.write_text(good_catalog + "reverse_bad = True\n", encoding="ascii")
+        partial_fix = fixture.commit("repair forward orders")
         catalog.write_text(good_catalog + "offline = True\n", encoding="ascii")
         skipped = fixture.commit("defer invoice when the tariff is unavailable")
         catalog.write_text(good_catalog, encoding="ascii")
         fixed = fixture.commit("keep tariff available after loading the catalog")
-        transient = fixture.run(*command, **{ORIGINAL: "1"})
+        transient = capture(FILES, "1")
         test = fixture.repo / TARGET
         test.write_text(test.read_text(encoding="ascii") + "\n# modified archived test\n", encoding="ascii")
         changed = fixture.commit("change the archived test file")
     before = fixture.dirty(catalog)
 
-    def replay(*args):
-        return fixture.rejected(snapshot, check, *args, timeout=25)
-
+    replay = partial(fixture.rejected, snapshot, check, timeout=25)
     if verify:
-        observed = {"original_exits": [original.returncode, transient.returncode]}
+        observed = {"original_exits": [row["reproduced_exit_code"] for row in (check, reverse, transient)]}
+        for name, revision, second in (("partial", partial_fix, reverse), ("complete", fixed, reverse),
+                                       ("unsupported", fixed, {**reverse, "command": reverse["command"] + " --last-failed"})):
+            commands = [snapshot, check, {"command": "ruff check .", "reproduced_exit_code": 1}, second,
+                        {**check, "not_run": True, "reproduced_exit_code": None}, {**check, "reproduced_exit_code": 0}]
+            gate = {"requested": True, "accepted": False, "validation_replay": commands}
+            receipt = json.dumps({"milestone_gate": gate}).encode()
+            fixture.receipt.write_bytes(receipt)
+            code, report = fixture.diagnose("--verify-pytest-repair", revision, timeout=25)
+            checks = report.get("checks", [])
+            outcomes = [sorted(case["outcome"] for case in row["cases"]) for row in checks]
+            bound = [row["command"] for row in checks] == [check["command"], second["command"]]
+            details = checks[1] if bound else {}
+            phases = [(case["repair"].get("nodeid"), case["phase"]) for case in details.get("cases", ())]
+            matched = ("unsupported" in details.get("error", "") if name == "unsupported"
+                       else phases == [(TARGET + "::test_invoice", "setup")])
+            observed[name] = [code, outcomes, bound and matched and fixture.receipt.read_bytes() == receipt]
         for name, revision in (("fixed", fixed), ("skipped", skipped), ("changed", changed), ("transient", fixed)):
             if name == "transient":
                 candidate = fixture.git("rev-parse", f"{fixed}^{{tree}}")
                 snapshot["candidate_tree"] = candidate
-                check.update(reproduced_exit_code=transient.returncode, stdout_tail=transient.stdout)
+                check.update(transient)
             code, report = replay("--verify-pytest-repair", revision)
             cases = report.get("cases", ())
             pinned = report.get("rejected", {}).get("tree") == candidate and report.get("repair", {}).get("commit") == revision
@@ -72,7 +94,10 @@ def fixture_run(root, *, quiet=False, collection=False, verify=False):
                               pinned, sorted((row["outcome"], row["repair"]["status"]) for row in cases)]
         observed["checkout_preserved"] = fixture.state() == before
         return {"observed": observed, "passed": observed == {
-            "original_exits": [1, 1], "checkout_preserved": True,
+            "original_exits": [1, 1, 1], "checkout_preserved": True,
+            "partial": [1, [["repaired", "repaired"], ["unverified"]], True],
+            "complete": [0, [["repaired", "repaired"], ["repaired"]], True],
+            "unsupported": [1, [["repaired", "repaired"], []], True],
             "fixed": [0, True, FILES, True, True, [("repaired", "passed")] * 2],
             "skipped": [1, False, FILES, True, True, [("repaired", "passed"), ("unverified", "skipped")]],
             "changed": [1, False, FILES, False, True, [("unverified", "passed")] * 2],
@@ -87,11 +112,11 @@ def fixture_run(root, *, quiet=False, collection=False, verify=False):
         expected.add(("call", "not_reproduced", TARGET + "::test_transient"))
     cases = {(row["phase"], row["outcome"], row["candidate"].get("nodeid")) for row in report.get("cases", ())}
     old, new = report.get("target", {}), report.get("candidate", {})
-    observed = {"replay": code, "cases": sorted(cases), "files": report.get("files"), "original": original.returncode}
+    observed = {"replay": code, "cases": sorted(cases), "files": report.get("files"), "original": check["reproduced_exit_code"]}
     passes = (code == 0 and report.get("ok") and report.get("files") == FILES and cases == expected
               and (old.get("exit_code"), new.get("exit_code")) == (0, 2 if collection else 1)
               and (old.get("commit"), new.get("tree")) == (baseline, candidate)
-              and ("short test summary info" not in original.stdout) == quiet)
+              and ("short test summary info" not in check["stdout_tail"]) == quiet)
     if not quiet:
         witness = [FILES[0], FILES[2], TARGET]
         for test, status, files in (("invoice", "cross_module", witness), ("local", "module_local", [TARGET]),

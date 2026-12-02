@@ -16,7 +16,6 @@ def observe(root):
     helper = Path(promotion_replay.__file__).resolve().parents[2] / "tests/acceptance/test_promotion_locked_dependencies.py"
     fixture = run_path(str(helper))["PromotionFixture"](root)
     seed, tariff = "invoice cases/test_z_seed.py", "invoice cases/test_a_tariff.py"
-    (fixture.repo / seed).parent.mkdir()
     files = {
         "pytest.ini": "[pytest]\nmarkers = smoke: invoice smoke test\naddopts = -rN\n",
         seed: """
@@ -50,10 +49,9 @@ def test_selected_seed_context():
     }
     for name, source in files.items():
         prefix = "import catalog, pytest\n" if name.endswith(".py") else ""
-        (fixture.repo / name).write_text(prefix + source, encoding="ascii")
+        fixture.write(name, prefix + source)
     state = "steps = []\nactive = False\nrate = "
-    catalog = fixture.repo / "catalog.py"
-    catalog.write_text(state + "7\n", encoding="ascii")
+    catalog = fixture.write("catalog.py", state + "7\n")
     baseline = fixture.commit("Publish tariff 7")
     catalog.write_text(state + "9\n", encoding="ascii")
     fixture.git("add", "catalog.py")
@@ -70,18 +68,13 @@ def test_selected_seed_context():
     promotion_replay.retain_rejected_pytest_snapshot(fixture.repo, snapshot, [check])
     dirty = fixture.dirty(catalog)
 
-    def diagnose(row, *options, **kwargs):
-        gate = dict(accepted=False, requested=True, validation_replay=[snapshot, row])
-        fixture.receipt.write_text(json.dumps({"milestone_gate": gate}), encoding="ascii")
-        return fixture.diagnose(*options, **kwargs)
-
-    exit_code, report = diagnose(check)
+    exit_code, report = fixture.rejected(snapshot, check)
     victim = tariff + "::test_selected_tariff"
     predecessor = tariff + "::test_selected_apply_rate[evening shift]"
-    order_exit, order = diagnose(check, "--isolate-pytest-order", victim, timeout=35)
+    order_exit, order = fixture.rejected(snapshot, check, "--isolate-pytest-order", victim, timeout=35)
     isolation = order.get("test_order_isolation", {})
     trials = {tuple(row["nodes"]): row for row in isolation.get("trials", ())}
-    refused, denial = diagnose({**check, "command": command + " -p no:terminal"})
+    refused, denial = fixture.rejected(snapshot, {**check, "command": command + " -p no:terminal"})
     failed = [row["nodeid"] for row in check.get("pytest_failures", ())]
     exits = [report.get(side, {}).get("exit_code") for side in ("target", "candidate")]
     attribution = [(row["reported"], row["phase"], row["outcome"]) for row in report["cases"]]
