@@ -316,11 +316,17 @@ class WebhookPlane:
         }
         path = self._runs / f"{run_id}.json"
         self._reserve(raw_body, dict(record, pending_input=provided_input), path)
+        return public_run_record(record)
+
+    def _queue_run(self, path: Path, record: dict[str, Any]) -> None:
+        run_id = record["run_id"]
+        with file_guard(path):
+            self._outbox.mark(run_id)
+            atomic_write_json(path, record)
         try:
             self._outbox.wake()
         except (RuntimeError, OSError) as exc:
             raise WebhookError(503, "webhook_worker_unavailable", {"run_id": run_id}) from exc
-        return public_run_record(record)
 
     def _eligible(self, run_id: str) -> bool:
         try:
@@ -398,10 +404,9 @@ class WebhookPlane:
         try:
             path.stat()
         except FileNotFoundError:
-            # The index guard excludes a live admission. A crash in the
-            # interval between its two writes cannot have dispatched a worker.
-            atomic_write_json(path, dict(original, schema_version=RUN_SCHEMA_VERSION,
-                                         status="interrupted", error=INTERRUPTED_DETAIL))
+            # The index guard excludes concurrent admission. Dispatch requires a saved run,
+            # so the signed redelivery can supply the input for this reservation.
+            self._queue_run(path, dict(attempt, run_id=run_id, created_at=original["created_at"]))
         return {"run_id": run_id}
 
     def _make_room(self, deliveries: dict[str, dict[str, str] | None]) -> None:
@@ -439,9 +444,7 @@ class WebhookPlane:
                     "schema_version": SCHEMA_VERSION, "fingerprints": list(deliveries),
                     "receipts": {key: receipt for key, receipt in deliveries.items() if receipt is not None},
                 })
-                with file_guard(run_path):
-                    self._outbox.mark(record["run_id"])
-                    atomic_write_json(run_path, record)
+                self._queue_run(run_path, record)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise WebhookError(500, "webhook_replay_store_unreadable") from exc
 

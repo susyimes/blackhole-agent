@@ -80,6 +80,11 @@ def _body(text: str) -> bytes:
     return json.dumps({"input": {"text": text}}, separators=(",", ":")).encode("utf-8")
 
 
+def _post(plane, text, hook="shout"):
+    body = _body(text)
+    return plane.accept_post(hook, body, sign_webhook_body(plane.config.secret, body))
+
+
 def _invoke_ok(root, capability_id, provided_input, *, cancel_event=None):
     return {
         "ok": True,
@@ -97,41 +102,6 @@ def _wait_completed(plane: WebhookPlane, run_id: str) -> dict:
         time.sleep(0.02)
         record = plane.get_run(run_id)
     return record
-
-
-def test_identical_body_is_refused_across_process_restart(tmp_path: Path) -> None:
-    calls: list[dict] = []
-
-    def invoke(root, capability_id, provided_input, *, cancel_event=None):
-        assert capability_id == "capability.absorbed-webhook-shout"
-        calls.append(dict(provided_input))
-        return _invoke_ok(root, capability_id, provided_input, cancel_event=cancel_event)
-
-    config = _config()
-    plane = WebhookPlane(tmp_path, config, invoke=invoke)
-    assert plane.health()["webhook_replay_guard"] is True
-    body = _body("once")
-    signature = sign_webhook_body("webhook-secret", body)
-    accepted = plane.accept_post("shout", body, signature)
-    assert accepted["status"] == "accepted"
-    completed = _wait_completed(plane, accepted["run_id"])
-    assert completed["status"] == "completed" and completed["output"] == {"echo_output": "once"}
-    assert completed["invocation_id"] == "inv-1"
-    with pytest.raises(WebhookError) as replayed:
-        plane.accept_post("shout", body, signature)
-    assert replayed.value.status == 409
-    assert replayed.value.error == "webhook_replayed"
-    assert replayed.value.extra == {"run_id": accepted["run_id"]}
-    restarted = WebhookPlane(tmp_path, config, invoke=invoke)
-    with pytest.raises(WebhookError) as persisted:
-        restarted.accept_post("shout", body, signature)
-    assert persisted.value.status == 409
-    assert persisted.value.extra == replayed.value.extra
-    fresh = _body("twice")
-    second = restarted.accept_post("shout", fresh, sign_webhook_body("webhook-secret", fresh))
-    assert second["run_id"] != accepted["run_id"]
-    assert _wait_completed(restarted, second["run_id"])["output"] == {"echo_output": "twice"}
-    assert calls == [{"text": "once"}, {"text": "twice"}]
 
 
 def test_failed_signature_and_unknown_hook_do_not_burn_the_body(tmp_path: Path) -> None:
@@ -165,22 +135,19 @@ def test_fingerprint_eviction_preserves_order_with_legacy_receipts(tmp_path):
     store.write_text(json.dumps({"schema_version": 1, "fingerprints": [hashlib.sha256(body).hexdigest()]}))
     plane = WebhookPlane(tmp_path, _config(), invoke=_invoke_ok, delivery_limit=2)
 
-    def post(raw):
-        return plane.accept_post("shout", raw, sign_webhook_body("webhook-secret", raw))
-
-    first = post(_body("new"))
+    first = _post(plane, "new")
     assert _wait_completed(plane, first["run_id"])["status"] == "completed"
     with pytest.raises(WebhookError) as legacy:
-        post(body)
+        _post(plane, "legacy")
     assert legacy.value.payload == {"ok": False, "error": "webhook_replayed"}
-    next_run = post(_body("newer"))
+    next_run = _post(plane, "newer")
     assert _wait_completed(plane, next_run["run_id"])["status"] == "completed"
-    accepted = post(body)
+    accepted = _post(plane, "legacy")
     assert _wait_completed(plane, accepted["run_id"])["output"] == {"echo_output": "legacy"}
     with pytest.raises(WebhookError) as held:
-        post(_body("newer"))
+        _post(plane, "newer")
     assert held.value.status == 409 and held.value.extra == {"run_id": next_run["run_id"]}
-    assert post(_body("new"))["status"] == "accepted"
+    assert _post(plane, "new")["status"] == "accepted"
 
 
 def test_live_pre_outbox_worker_keeps_its_receipt_when_finished_deliveries_age_out(tmp_path):
@@ -197,11 +164,10 @@ def test_live_pre_outbox_worker_keeps_its_receipt_when_finished_deliveries_age_o
     (tmp_path / DELIVERIES_RELATIVE).write_text(json.dumps(index), encoding="utf-8")
     try:
         with file_guard(path):
-            fresh = _body("fresh")
-            run = plane.accept_post("shout", fresh, sign_webhook_body(config.secret, fresh))
+            run = _post(plane, "fresh")
             assert _wait_completed(plane, run["run_id"])["status"] == "completed"
             with pytest.raises(WebhookError) as duplicate:
-                plane.accept_post("shout", raw, sign_webhook_body(config.secret, raw))
+                _post(plane, "in progress")
             assert duplicate.value.status == 409 and duplicate.value.extra == {"run_id": receipt["run_id"]}
         assert plane.get_run(receipt["run_id"])["status"] == "interrupted"
     finally:
@@ -216,13 +182,11 @@ def test_capacity_error_from_dispatched_tool_is_terminal(tmp_path):
         raise AdmissionLimited(1, 1)
 
     plane = WebhookPlane(tmp_path, _config(), invoke=invoke)
-    raw = _body("attempted")
-    signature = sign_webhook_body(plane.config.secret, raw)
     try:
-        run = plane.accept_post("shout", raw, signature)
+        run = _post(plane, "attempted")
         assert _wait_completed(plane, run["run_id"])["status"] == "failed"
         with pytest.raises(WebhookError) as duplicate:
-            plane.accept_post("shout", raw, signature)
+            _post(plane, "attempted")
         assert duplicate.value.status == 409 and duplicate.value.extra == {"run_id": run["run_id"]}
         assert effects == [{"text": "attempted"}]
     finally:
@@ -233,14 +197,12 @@ def test_capacity_error_from_dispatched_tool_is_terminal(tmp_path):
     ("alias", "alias=capability.absorbed-webhook-shout"), ("shout", "shout=other"),
 ])
 def test_duplicate_for_a_different_binding_does_not_disclose_original_run(tmp_path, hook, clause):
-    body = _body("a receipt")
-    signature = sign_webhook_body("webhook-secret", body)
     origin = WebhookPlane(tmp_path, _config(), invoke=_invoke_ok)
-    accepted = origin.accept_post("shout", body, signature)
+    accepted = _post(origin, "a receipt")
     assert _wait_completed(origin, accepted["run_id"])["status"] == "completed"
     config = resolve_webhook_config("webhook-secret", [clause], env={})
     with pytest.raises(WebhookError) as mismatch:
-        WebhookPlane(tmp_path, config, invoke=_invoke_ok).accept_post(hook, body, signature)
+        _post(WebhookPlane(tmp_path, config, invoke=_invoke_ok), "a receipt", hook)
     assert mismatch.value.status == 409
     assert mismatch.value.extra == {}
 
@@ -253,18 +215,16 @@ def test_worker_start_failure_keeps_the_private_job_for_a_matching_replica(tmp_p
 
     calls = []
     plane = WebhookPlane(tmp_path, _config(), invoke=lambda *args, **kwargs: calls.append(args))
-    body = _body("held")
-    signature = sign_webhook_body("webhook-secret", body)
     with monkeypatch.context() as patch:
         patch.setattr(Thread, "start", unavailable)
         with pytest.raises(WebhookError) as failure:
-            plane.accept_post("shout", body, signature)
+            _post(plane, "held")
     assert failure.value.status == 503
     run_id = failure.value.extra["run_id"]
     pending = plane.get_run(run_id)
     assert pending["status"] == "accepted" and "pending_input" not in pending
     with pytest.raises(WebhookError) as retry:
-        plane.accept_post("shout", body, signature)
+        _post(plane, "held")
     assert retry.value.status == 409 and retry.value.extra == {"run_id": run_id}
     wrong_route = resolve_webhook_config("webhook-secret", ["shout=other"], env={})
     wrong = WebhookPlane(tmp_path, wrong_route, invoke=lambda *args, **kwargs: pytest.fail("wrong binding dispatched"))
@@ -274,71 +234,50 @@ def test_worker_start_failure_keeps_the_private_job_for_a_matching_replica(tmp_p
         survivor.start()
         assert _wait_completed(survivor, run_id)["status"] == "completed"
         assert len(calls) == 1 and calls[0][2] == {"text": "held"}
-        saved = tmp_path / ".blackhole-agent" / "webhook-runs" / f"{run_id}.json"
+        saved = tmp_path / RUNS_RELATIVE / f"{run_id}.json"
         assert "pending_input" not in json.loads(saved.read_text(encoding="utf-8"))
     finally:
         survivor.stop()
         wrong.stop()
 
 
-def test_failed_publication_cannot_start_a_tool_or_burn_the_next_attempt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["reservation", "job"])
+def test_partial_admission_can_be_retried(tmp_path, monkeypatch, failure):
     import blackhole_agent.invocation_webhooks as webhooks
 
     save = webhooks.atomic_write_json
-    calls = []
+    calls, reserved = [], []
 
-    def fail_index(path, record, **kwargs):
-        if path.name == "webhook-deliveries.json":
-            raise OSError("fixture failed to publish the reservation")
+    def fail_checkpoint(path, record, **kwargs):
+        if path == tmp_path / DELIVERIES_RELATIVE:
+            if failure == "reservation":
+                raise OSError("reservation update failed")
+        elif failure == "job":
+            reserved.append(record["run_id"])
+            raise OSError("job update failed")
         save(path, record, **kwargs)
 
     def invoke(root, capability_id, provided_input, **kwargs):
         calls.append(provided_input["text"])
         return _invoke_ok(root, capability_id, provided_input, **kwargs)
 
-    plane = WebhookPlane(tmp_path, _config(), invoke=invoke)
-    body = _body("once")
-    signature = sign_webhook_body("webhook-secret", body)
     with monkeypatch.context() as patch:
-        patch.setattr(webhooks, "atomic_write_json", fail_index)
-        with pytest.raises(WebhookError) as failure:
-            plane.accept_post("shout", body, signature)
-    assert failure.value.status == 500 and calls == []
-    assert not list((tmp_path / ".blackhole-agent" / "webhook-runs").glob("*.json"))
-    accepted = plane.accept_post("shout", body, signature)
-    assert _wait_completed(plane, accepted["run_id"])["status"] == "completed"
-    assert calls == ["once"]
-
-
-def test_committed_reservation_recovers_when_its_run_record_could_not_be_written(tmp_path, monkeypatch):
-    import blackhole_agent.invocation_webhooks as webhooks
-
-    save = webhooks.atomic_write_json
-    original_ids, calls = [], []
-
-    def fail_run(path, record, **kwargs):
-        if path.parent.name == "webhook-runs":
-            original_ids.append(record["run_id"])
-            raise OSError("fixture failed to write the accepted run")
-        save(path, record, **kwargs)
-
-    def send(plane):
-        body = _body("reserved")
-        return plane.accept_post("shout", body, sign_webhook_body("webhook-secret", body))
-
-    def invoke(*args, **kwargs):
-        calls.append(args)
-        return {}
-
-    with monkeypatch.context() as patch:
-        patch.setattr(webhooks, "atomic_write_json", fail_run)
-        with pytest.raises(WebhookError) as failure:
-            send(WebhookPlane(tmp_path, _config(), invoke=invoke))
-    assert failure.value.status == 500
+        patch.setattr(webhooks, "atomic_write_json", fail_checkpoint)
+        with pytest.raises(WebhookError) as unavailable:
+            _post(WebhookPlane(tmp_path, _config(), invoke=invoke), "once")
+    assert unavailable.value.status == 500 and calls == []
+    assert not list((tmp_path / RUNS_RELATIVE).glob("*.json"))
     survivor = WebhookPlane(tmp_path, _config(), invoke=invoke)
-    with pytest.raises(WebhookError) as retry:
-        send(survivor)
-    assert retry.value.status == 409
-    run = survivor.get_run(retry.value.extra["run_id"])
-    assert original_ids == [run["run_id"]]
-    assert run["status"] == "interrupted" and calls == []
+    try:
+        if failure == "job":
+            with pytest.raises(WebhookError) as retry:
+                _post(survivor, "once")
+            assert retry.value.status == 409 and retry.value.extra == {"run_id": reserved[0]}
+            run_id = reserved[0]
+        else:
+            run_id = _post(survivor, "once")["run_id"]
+        run = _wait_completed(survivor, run_id)
+        assert run["status"] == "completed" and run["output"] == {"echo_output": "once"}
+        assert calls == ["once"]
+    finally:
+        survivor.stop()

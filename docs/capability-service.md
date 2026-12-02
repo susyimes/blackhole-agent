@@ -299,7 +299,9 @@
   the service forgets the oldest finished fingerprints. Their results remain available by run ID.
   If outstanding work fills the window, a new body receives HTTP 429
   with `Retry-After`. Resend the same signed bytes after that delay.
-  A retained duplicate returns HTTP 409. A matching hook and tool receive the original run ID when recorded.
+  A retained duplicate returns HTTP 409 with the original run ID when the hook
+  and tool match the reservation. If intake stopped after saving the reservation
+  but before saving the job, that signed retry also queues the job under the same ID.
 - Interval schedules are opt-in. `--schedule` (or `BLACKHOLE_SCHEDULE`)
   enables `POST /schedules`: the body names one invocable tool, its
   `input`, and `every_seconds`. The plane persists the cadence in
