@@ -1,4 +1,4 @@
-"""Locate a persistent regression or the onset of a recurring crash on the release line."""
+"""Locate the start of the current failure on the first-parent release line."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import os
 import subprocess
 import tempfile
 import time
-from pathlib import Path
+from contextlib import suppress
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from blackhole_agent.acceptance_sweep import run_probe
@@ -16,8 +17,8 @@ from blackhole_agent.behavior_acceptance import historical_snapshot, read_probe
 MAX_HISTORY_SAMPLES = 24
 
 
-def _git(repo: Path, *args: str) -> bytes:
-    return subprocess.check_output(["git", "--no-optional-locks", *args], cwd=repo, stderr=subprocess.PIPE, timeout=30)
+def _git(repo: Path, *args: str, timeout: float = 30) -> bytes:
+    return subprocess.check_output(["git", "--no-optional-locks", *args], cwd=repo, stderr=subprocess.PIPE, timeout=timeout)
 
 
 def checkout_state(repo: Path, output: Path) -> tuple[str, bool]:
@@ -51,11 +52,12 @@ def bisect_regression(
     repo: Path, probe: str | Path, good: str, bad: str, *, timeout: int = 120, deadline: float | None = None,
     crash: tuple[int, str] | None = None,
 ) -> dict[str, Any]:
-    """Locate a stable verdict regression or verify the newest consecutive crash run."""
+    """Find the newest green-to-failing transition, even if a fix went unsampled."""
     repo = repo.resolve()
     samples: dict[str, dict[str, Any]] = {}
     result: dict[str, Any] = {"samples": samples, "first_bad": None}
-    if deadline is not None and time.monotonic() >= deadline:
+    deadline = float("inf") if deadline is None else deadline
+    if time.monotonic() >= deadline:
         return {**result, "status": "budget_exhausted"}
     try:
         source, required, shared = read_probe(repo, probe)
@@ -86,7 +88,7 @@ def bisect_regression(
                     script = tree / "tests" / "acceptance" / Path(probe).name
                     script.parent.mkdir(parents=True, exist_ok=True)
                     script.write_bytes(source)
-                    budget = timeout if deadline is None else min(timeout, max(0, deadline - time.monotonic()))
+                    budget = min(timeout, max(0, deadline - time.monotonic()))
                     env = {**os.environ, "BLACKHOLE_DURABLE_ROOT": str(scratch / "durable")}
                     row = run_probe(script, timeout=budget, env=env)
                     if crash is not None and crash_signature(row) == crash:
@@ -101,25 +103,41 @@ def bisect_regression(
 
         lo, hi = 0, len(commits) - 1
         for endpoint, index, expected in (("bad", hi, False), ("good", lo, True)):
-            if deadline is not None and time.monotonic() >= deadline:
+            if time.monotonic() >= deadline:
                 return {**result, "status": "budget_exhausted"}
             passed = observe(index)
             if passed is not expected:
                 reason = {None: "untestable", True: "passed", False: "failed"}[passed]
                 return {**result, "status": f"{endpoint}_endpoint_{reason}"}
-        remaining = list(range(lo + 1, hi))
-        while remaining and len(samples) < MAX_HISTORY_SAMPLES and (deadline is None or time.monotonic() < deadline):
-            # A matching crash can recur after a successful release. Sample its entire suffix.
-            offset = len(remaining) - 1 if crash else len(remaining) // 2
-            index = remaining.pop(offset)
-            passed = observe(index)
+        # A path-limited first-parent walk identifies changes to the replayed bytes, including
+        # ancestor attributes that can change checkout bytes without changing a recorded blob.
+        attributes = {(parent / ".gitattributes").as_posix() for path in paths for parent in PurePosixPath(path).parents}
+        changed = set(commits)
+        if hi > 1:
+            with suppress(subprocess.SubprocessError):
+                changes = _git(repo, "--literal-pathspecs", "rev-list", "--first-parent", "--full-history",
+                               f"{good}..{bad}", "--", *sorted(set(paths) | attributes),
+                               timeout=min(30, max(0, deadline - time.monotonic())))
+                changed = set(changes.decode().splitlines())
+
+        status = "ambiguous"
+        sampled = bad_sample = bad
+        passed = False
+        for index in range(hi - 1, lo, -1):
+            needs_probe = commits[index + 1] in changed or passed is None
+            if time.monotonic() >= deadline or (needs_probe and len(samples) >= MAX_HISTORY_SAMPLES):
+                status = "budget_exhausted"
+                break
+            if needs_probe:
+                sampled, passed = commits[index], observe(index)
             if passed is True:
-                lo, remaining = index, remaining[offset:]
-            elif passed is False and (crash is None or index + 1 == hi):
-                hi, remaining = index, remaining[:offset]
+                lo = index
+                break
+            if passed is False and index + 1 == hi:
+                hi, bad_sample = index, sampled
         result.update(last_good=commits[lo], candidates=commits[lo + 1:hi + 1])
         if hi == lo + 1:
-            return {**result, "status": "located", "first_bad": commits[hi]}
-        return {**result, "status": "budget_exhausted" if remaining else "ambiguous"}
+            return {**result, "status": "located", "first_bad": commits[hi], "first_bad_replayed_at": bad_sample}
+        return {**result, "status": status}
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         return {**result, "status": "unavailable", "error": str(exc)}

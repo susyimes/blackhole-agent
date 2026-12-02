@@ -5,7 +5,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree
 
 APPLICATION = """from pathlib import Path
@@ -18,9 +18,9 @@ ORDER = """# replay-input: rates
 import json, os
 from invoice import total
 cents = total({region!r})
-if {region!r} == 'standard':
+if {region!r} in ('standard', 'relapse'):
     with open(os.environ['BLACKHOLE_TEST_ORDER_LOG'], 'a', encoding='ascii') as stream:
-        print(cents, file=stream)
+        print({region!r}, cents, file=stream)
 print(json.dumps({{'passed': cents == 1350, 'observed': {{'cents': cents}}}}))
 """
 
@@ -57,38 +57,33 @@ def observe(scratch):
     (repo / "src/invoice.py").write_text(APPLICATION, encoding="utf-8")
     rates = repo / "rates"
     rates.mkdir()
-    for region in ("standard", "reduced", "local", "crashing", "crashing_gap", "draft"):
+    regions = ("standard", "reduced", "local", "crashing", "crashing_gap", "draft", "relapse")
+    for region in regions:
         (rates / region).write_text("8")
         (probes / f"test_{region}.py").write_text(ORDER.format(region=region), encoding="utf-8")
     releases = [commit("open shop")]
-    calls = []
-
-    def scheduler(spec):
-        calls.append(spec["name"])
-        return {"backend": "fixture", "applied": True}
-
+    scheduler = Mock(return_value={"backend": "fixture", "applied": True})
     scheduled = schedule_acceptance_hygiene(repo, output, scheduler=scheduler)
     first = dispatch_acceptance_hygiene(repo, output)
+    changes = {
+        2: {"crashing": "release feed error", "relapse": "20"},
+        3: {"crashing": "8", "reduced": "temporarily unavailable", "crashing_gap": "temporary feed error"},
+        4: {"standard": "20", "crashing": "release feed error"},
+        5: {"reduced": "20", "crashing_gap": "release feed error", "relapse": "8"},
+        6: {"relapse": "20"},
+    }
     for edition in range(1, 9):
         (repo / "edition").write_text(str(edition))
-        if edition == 2:
-            (rates / "crashing").write_text("release feed error")
-        if edition == 3:
-            (rates / "crashing").write_text("8")
-            (rates / "reduced").write_text("temporarily unavailable")
-            (rates / "crashing_gap").write_text("temporary feed error")
         if edition == 4:
             git("switch", "-qc", "change-standard-rate")
-            (rates / "standard").write_text("20")
-            (rates / "crashing").write_text("release feed error")
+        for region, rate in changes.get(edition, {}).items():
+            (rates / region).write_text(rate)
+        if edition == 4:
             commit("change rate on topic branch")
             git("switch", "-q", "-")
             git("merge", "--no-ff", "-qm", "publish changed rate", "change-standard-rate")
             releases.append(git("rev-parse", "HEAD").decode().strip())
         else:
-            if edition == 5:
-                (rates / "reduced").write_text("20")
-                (rates / "crashing_gap").write_text("release feed error")
             releases.append(commit(f"publish catalog {edition}"))
     (rates / "local").write_text("12")
     git("add", "rates/local")
@@ -103,26 +98,31 @@ def observe(scratch):
     order_log = Path(os.environ["BLACKHOLE_TEST_ORDER_LOG"])
     order_log.write_text("", encoding="ascii")
     launched = subprocess.run(command, cwd=scratch, capture_output=True, timeout=60)
-    orders = order_log.read_text(encoding="ascii").splitlines()
+    orders = [line.split() for line in order_log.read_text(encoding="ascii").splitlines()]
+    standard_orders, relapse_orders = ([cents for region, cents in orders if region == name]
+                                       for name in ("standard", "relapse"))
     report = json.loads(durable_read_path(Path(first["report_path"])).read_text(encoding="utf-8"))
     origins = {row["name"]: row.get("history", {}) for row in report["regressions"]}
     totals = {Path(p["path"]).stem: p["observed"]["cents"] for p in report["probes"] if p["observed"]}
     exact, gap, dirty = (origins.get("test_" + name, {}) for name in ("standard", "reduced", "local"))
     crash, crash_gap, crash_draft = (origins.get("test_" + name, {}) for name in ("crashing", "crashing_gap", "draft"))
-    samples = exact.get("samples", {})
+    samples, relapse = exact.get("samples", {}), origins.get("test_relapse", {})
     checks = {
-        "schedules_recurring_sweep": scheduled["scheduled"] and not scheduled["ran"] and calls == [HYGIENE_TASK_NAME],
+        "schedules_recurring_sweep": scheduled["scheduled"] and not scheduled["ran"] and scheduler.call_count == 1
+        and scheduler.call_args.args[0]["name"] == HYGIENE_TASK_NAME,
         "green_pass_clean": first["ok"] and not first["regressions"],
         "registered_command": arguments == subprocess.list2cmdline(scheduled["command"][1:]) and launched.returncode == 1,
         "regression_surfaces_automatically": not report["ok"] and all(row["previously_green"] for row in report["regressions"]),
-        "durable_report_names_regression": set(origins) == {
-            "test_local", "test_reduced", "test_standard", "test_crashing", "test_crashing_gap", "test_draft",
-        },
-        "live_invoices": first["ok"] and totals == {"test_standard": 1500, "test_reduced": 1500, "test_local": 1550},
+        "durable_report_names_regression": set(origins) == {f"test_{name}" for name in regions},
+        "live_invoices": totals == {"test_standard": 1500, "test_reduced": 1500, "test_local": 1550, "test_relapse": 1500},
         "exact_release": exact.get("first_bad") == releases[4] and exact.get("last_good") == releases[3],
         "replayed_totals": [samples.get(releases[i], {}).get("observed") for i in (3, 4)] == [
             {"cents": 1350}, {"cents": 1500}],
-        "binary_search": orders[:1] == ["1500"] and len(orders) == 1 + len(samples) and 0 < len(samples) <= 5,
+        "standard_replay_bound": standard_orders[:1] == ["1500"] and len(standard_orders) == 1 + len(samples)
+        and 0 < len(samples) <= 5,
+        "relapse_release": relapse.get("first_bad") == releases[6] and relapse.get("last_good") == releases[5],
+        "identical_relapse_releases_share_a_replay": relapse_orders == ["1500", "1500", "1350", "1350"]
+        and relapse.get("first_bad_replayed_at") == releases[-1],
         "untestable_interval": gap.get("candidates") == releases[3:6] and gap.get("first_bad") is None
         and all(gap.get("samples", {}).get(sha, {}).get("error") for sha in releases[3:5]),
         "checkout_only": dirty.get("status") == "bad_endpoint_passed" and dirty.get("first_bad") is None
@@ -149,22 +149,17 @@ def observe(scratch):
     missing = json.loads(durable_read_path(Path(green["report_path"])).read_bytes())
     finding = next((row for row in missing["regressions"] if row["name"] == removed.stem), {})
     checks["missing_green_check_fails_scheduled_run"] = (
-        green["ok"] and lost.returncode == 1 and not missing["ok"] and missing["sweep"]["met"] == 5
+        green["ok"] and lost.returncode == 1 and not missing["ok"] and missing["sweep"]["met"] == len(regions) - 1
         and finding.get("verdict") == "missing" and finding.get("last_green_commit") == last_green
     )
     checks["missing_check_survives_next_dispatch"] = dispatch_acceptance_hygiene(repo, output)["regressions"] == [finding] and bool(finding)
     removed.write_bytes(script)
     commit("restore local invoice check")
     restored = dispatch_acceptance_hygiene(repo, output)
-    checks["restored_check_clears_finding"] = restored["ok"] and restored["sweep"]["met"] == 6 and not restored["regressions"]
-    observed = {"totals": totals, "checks": checks, "expected_first_bad": releases[4],
-                "reported_first_bad": exact.get("first_bad"), "possible_commits": gap.get("candidates", []),
-                "crash_release": crash.get("first_bad"), "crash_candidates": crash_gap.get("candidates", []),
-                "draft_crash_status": crash_draft.get("status"),
-                "standard_orders_in_execution_order": orders, "dirty_status": dirty.get("status"),
-                "launcher_exit": launched.returncode, "missing_check_exit": lost.returncode, "missing_check": finding,
-                "family": "acceptance-sweep-hygiene", "regressions": sorted(origins),
-                "sentinel": "BH-ACCEPTANCE-HYGIENE-OK" if all(checks.values()) else ""}
+    checks["restored_check_clears_finding"] = restored["ok"] and restored["sweep"]["met"] == len(regions) and not restored["regressions"]
+    observed = {"totals": totals, "checks": checks, "possible_commits": gap.get("candidates", []),
+                "expected_relapse": releases[6], "reported_relapse": relapse.get("first_bad"),
+                "relapse_orders": relapse_orders, "missing_check": finding}
     return {"passed": all(checks.values()), "observed": observed}
 
 
