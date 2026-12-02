@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+from collections.abc import Iterator
+from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
@@ -17,6 +19,79 @@ def next_digest_archive(output_dir: Path, timestamp: str) -> tuple[Path, str]:
         path = output_dir / f"github-growth-digest-{timestamp}{suffix}.json"
         if not os.path.lexists(path) and not os.path.lexists(path.with_suffix(".md")):
             return path, suffix
+
+
+def _read_digest(path: Path) -> dict:
+    try:
+        digest = json.loads(path.read_bytes())
+        if not isinstance(digest, dict) or not isinstance(digest.get("digest_id"), str) or not digest["digest_id"]:
+            raise ValueError("missing digest ID")
+        for key, element in (("repositories", str), ("items", dict), ("proposals", dict)):
+            if not isinstance(digest.get(key), list) or not all(isinstance(row, element) for row in digest[key]):
+                raise ValueError(f"invalid {key}")
+        stamp = digest.get("generated_at")
+        if not isinstance(stamp, str):
+            raise ValueError("missing publication time")
+        datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        return digest
+    except ValueError as exc:
+        raise ValueError(f"Invalid archived digest {path.name}: {exc}") from exc
+
+
+def published_memory_history(directory: Path) -> Iterator[dict]:
+    """Follow the last publication back to its memory reset. Older unlinked archives use UTC order."""
+    paths: dict[str, Path] = {}
+    parents: dict[str, str | None] = {}
+    legacy = []
+    for path in directory.glob("github-growth-digest-*.json"):
+        row = _read_digest(path)
+        ident = row["digest_id"]
+        if ident in paths:
+            if row != _read_digest(paths[ident]):
+                raise ValueError(f"Conflicting copies of digest {ident}")
+            continue
+        paths[ident] = path
+        if "memory_parent_digest_id" in row:
+            parent = row["memory_parent_digest_id"]
+            if parent is not None and (not isinstance(parent, str) or not parent):
+                raise ValueError(f"Invalid memory parent in {path.name}")
+            parents[ident] = parent
+        else:
+            stamp = datetime.fromisoformat(row["generated_at"].replace("Z", "+00:00"))
+            suffix = ident.rpartition("_")[2]
+            legacy.append((stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc),
+                           int(suffix) if suffix.isdecimal() else 0, ident))
+    if not paths:
+        raise ValueError("No published growth digests found")
+    ordered = [ident for _, _, ident in sorted(legacy)]
+    latest = directory / "latest.json"
+    if latest.exists():
+        row = _read_digest(latest)
+        tip = row["digest_id"]
+        if tip not in paths or _read_digest(paths[tip]) != row:
+            raise ValueError("latest.json does not match its archived digest")
+    elif parents:
+        tips = parents.keys() - set(parents.values())
+        if len(tips) != 1:
+            raise ValueError("Restore latest.json to identify the current memory history")
+        tip = tips.pop()
+    else:
+        tip = ordered[-1]
+
+    lineage = []
+    visited = set()
+    while tip in parents:
+        if tip in visited:
+            raise ValueError(f"Cycle in memory history at {tip}")
+        visited.add(tip)
+        lineage.append(tip)
+        tip = parents[tip]
+    if tip is not None:
+        if tip not in paths:
+            raise ValueError(f"Missing archived memory parent {tip}")
+        yield from (_read_digest(paths[ident]) for ident in ordered[:ordered.index(tip) + 1])
+    for ident in reversed(lineage):
+        yield _read_digest(paths[ident])
 
 
 def _journal(cursor: Path) -> Path:

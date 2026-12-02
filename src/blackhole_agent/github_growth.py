@@ -25,13 +25,15 @@ import typer
 from rich.console import Console
 
 from blackhole_agent.experience_fuel import harvest_experience, merge_experience_into_proposals
-from blackhole_agent.file_guard import atomic_write_text, file_guard, json_text
+from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, file_guard, json_text
 from blackhole_agent.github_event_pages import UnmatchedEventPage, discard_partial_page_writes, get_event_page
 from blackhole_agent.github_quota import FeedBacklog, GitHubQuota
 from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt
 from blackhole_agent.growth_feedback import promotion_bias, promotion_outcomes
 from blackhole_agent.growth_recovery import prepare_edit_recovery
-from blackhole_agent.intake_publication import next_digest_archive, publish_intake_batch, recover_intake_batch
+from blackhole_agent.intake_publication import (
+    next_digest_archive, publish_intake_batch, published_memory_history, recover_intake_batch,
+)
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel
 from blackhole_agent.kernels.kimi_cli import KimiCliConfig, KimiCliKernel, KimiCliRunResult
@@ -296,6 +298,7 @@ class GrowthMemory:
     lessons: list[dict[str, Any]] = field(default_factory=list)
     theme_window: dict[str, Any] = field(default_factory=dict)
     promotion_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
+    last_digest_id: str | None = ""  # An empty ID starts fresh. None denotes a pre-link memory file.
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrowthMemory":
@@ -306,6 +309,7 @@ class GrowthMemory:
             lessons=[dict(lesson) for lesson in data.get("lessons", []) if isinstance(lesson, dict)],
             theme_window=dict(data.get("theme_window") or {}),
             promotion_outcomes=dict(data.get("promotion_outcomes") or {}),
+            last_digest_id=data.get("last_digest_id"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -316,6 +320,7 @@ class GrowthMemory:
             "lessons": self.lessons,
             "theme_window": dict(self.theme_window),
             "promotion_outcomes": self.promotion_outcomes,
+            "last_digest_id": self.last_digest_id,
         }
 
 
@@ -801,13 +806,23 @@ def load_state(path: Path) -> GrowthState:
     return GrowthState.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
-def load_memory(path: Path) -> GrowthMemory:
+def load_memory(path: Path, *, latest: Path | None = None) -> GrowthMemory:
     if not path.exists():
         return GrowthMemory()
-    return GrowthMemory.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    memory = GrowthMemory.from_dict(json.loads(path.read_bytes()))
+    if memory.last_digest_id is None and latest is not None:
+        # On upgrade the previous publication already identifies the end of the legacy prefix.
+        try:
+            previous = json.loads(latest.read_bytes())
+        except (OSError, ValueError):
+            return memory
+        if isinstance(previous, dict) and isinstance(previous.get("digest_id"), str):
+            memory.last_digest_id = previous["digest_id"]
+    return memory
 
 
-def update_memory_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, lesson_limit: int = 200) -> None:
+def _learn_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, lesson_limit: int,
+                      legacy_trends: bool = False) -> None:
     generated_at = str(digest.get("generated_at") or "")
     source = digest.get("source") or {}
     failures = digest.get("event_fetch_errors", [])
@@ -819,7 +834,7 @@ def update_memory_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, l
             touch_memory_stats(memory.repositories, str(repo), generated_at=generated_at)
     trend_ids = set()
     for item in digest.get("items", []):
-        if item.get("event_kind") == "RepositoryTrend" and item.get("item_id"):
+        if not legacy_trends and item.get("event_kind") == "RepositoryTrend" and item.get("item_id"):
             trend_ids.add(item["item_id"])
         repo = repo_from_digest_summary(str(item.get("summary") or ""))
         if repo:
@@ -852,15 +867,64 @@ def update_memory_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, l
         learned[lesson_id] = digest_id
     if len(memory.lessons) > lesson_limit:
         memory.lessons = memory.lessons[-lesson_limit:]
+    memory.last_digest_id = digest_id
+
+
+def update_memory_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, lesson_limit: int = 200) -> None:
+    if memory.last_digest_id is not None:
+        digest["memory_parent_digest_id"] = memory.last_digest_id or None
+    _learn_from_digest(memory, digest, lesson_limit=lesson_limit)
     memory.theme_window = build_capability_theme_window(
         digest.get("proposals", []),
         previous_window=memory.theme_window,
-        generated_at=generated_at,
+        generated_at=str(digest.get("generated_at") or ""),
     )
     if memory.theme_window:
         digest["capability_theme_window"] = dict(memory.theme_window)
     attach_upstream_evidence_capability_step(digest)
     attach_evolution_route_surface(digest)
+
+
+def _refresh_promotion_feedback(memory: GrowthMemory, output: Path, history: Path | None) -> None:
+    archive = output.resolve()
+    if history is None and archive.name.casefold() == "growth" and any(archive.parent.glob("supervisor-pass-*.json")):
+        history = archive.parent
+    if history is not None:
+        if not history.is_dir():
+            raise ValueError(f"Supervisor history directory does not exist: {history}")
+        memory.promotion_outcomes = promotion_outcomes(history, output)
+
+
+def rebuild_growth_memory(output: Path, cursor: Path, destination: Path, history: Path | None = None) -> dict:
+    """Rebuild one intake's derived memory offline under the same lock as a live poll."""
+    if not output.is_dir():
+        raise ValueError(f"Growth archive directory does not exist: {output}")
+    target = destination.resolve()
+    reserved = (cursor, cursor.with_name(cursor.name + ".guard"), cursor.with_name(f".{cursor.name}.intake.json"),
+                cursor.with_name(f".{cursor.name}.deferred-feeds.json"), output / "state.json",
+                output / "latest.json", output / "latest.md")
+    entry = destination.parent.resolve() / destination.name
+    archives = output.glob("github-growth-digest-*")
+    if (target in {p.resolve() for p in reserved} or target.is_relative_to((output / BILLING_DIRECTORY).resolve())
+            or (entry.parent == output.resolve() and entry.match("github-growth-digest-*"))
+            or any(p.is_symlink() and p.resolve() == target for p in archives)):
+        raise ValueError(f"Memory destination overlaps intake storage: {destination}")
+    cursor.parent.mkdir(parents=True, exist_ok=True)
+    with file_guard(cursor):
+        recover_intake_batch(cursor)
+        memory = GrowthMemory()
+        count = 0
+        for digest in published_memory_history(output):
+            source = digest.get("source") or {}
+            # Pre-revision trend observations used bare proposal IDs as lesson IDs.
+            legacy = (source.get("kind") == "github_trending_repositories"
+                      and not any("changed_fields" in row for row in source["repositories"]))
+            _learn_from_digest(memory, digest, lesson_limit=200, legacy_trends=legacy)
+            memory.theme_window = dict(digest.get("capability_theme_window") or {})
+            count += 1
+        _refresh_promotion_feedback(memory, output, history)
+        atomic_write_json(destination, memory.to_dict())
+    return {"ok": True, "digests_replayed": count, "lessons": len(memory.lessons), "memory_path": str(destination)}
 
 
 def build_capability_theme_window(
@@ -3403,15 +3467,8 @@ def run_intake_once(
     with file_guard(state_file):
         recover_intake_batch(state_file)
         state = load_state(state_file)
-        memory = load_memory(memory_file)
-        archive = output_dir.resolve()
-        if promotion_history is None and archive.name.casefold() == "growth":
-            if any(archive.parent.glob("supervisor-pass-*.json")):
-                promotion_history = archive.parent
-        if promotion_history is not None:
-            if not promotion_history.is_dir():
-                raise ValueError(f"Supervisor history directory does not exist: {promotion_history}")
-            memory.promotion_outcomes = promotion_outcomes(promotion_history, output_dir)
+        memory = load_memory(memory_file, latest=output_dir / "latest.json")
+        _refresh_promotion_feedback(memory, output_dir, promotion_history)
         poll_started_at = datetime.now(timezone.utc)
         generated_at = poll_started_at.isoformat().replace("+00:00", "Z")
         if event_archives:
@@ -3672,6 +3729,7 @@ def main(
     output_dir: Path = typer.Option(Path(".blackhole-agent/github-growth"), "--output-dir", "-o", help="Directory for digest and state files."),
     state_path: Path | None = typer.Option(None, "--state", help="State file path. Defaults to <output-dir>/state.json."),
     memory_path: Path | None = typer.Option(None, "--memory", help="Memory file path. Defaults to <output-dir>/memory.json."),
+    rebuild_memory: bool = typer.Option(False, "--rebuild-memory", help="Restore learned memory offline from published digests, then exit."),
     promotion_history: Path | None = typer.Option(None, "--promotion-history", exists=True, file_okay=False, help="Supervisor pass archive for ranking. Automatically discovered for the supervisor's growth directory."),
     recover_proposal_review: Path | None = typer.Option(None, "--recover-proposal-review", help="Recover proposals offline from a review that failed JSON parsing."),
     token_env: str = typer.Option("GITHUB_TOKEN", "--token-env", help="Environment variable containing a GitHub token."),
@@ -3702,15 +3760,22 @@ def main(
     extra_instruction: str = typer.Option("", "--extra-instruction", help="Additional instruction appended to the self-evolution task."),
 ) -> None:
     # fmt: on
-    if recover_proposal_review is not None:
-        if event_archive:
-            raise typer.BadParameter("Choose either --event-archive or --recover-proposal-review")
-        from blackhole_agent.proposal_eval import recover_archived_proposals
-
+    if rebuild_memory or recover_proposal_review is not None:
+        if event_archive or (rebuild_memory and recover_proposal_review is not None):
+            raise typer.BadParameter("Choose one of --rebuild-memory, --recover-proposal-review or --event-archive")
         try:
-            recovered = recover_archived_proposals(recover_proposal_review)
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            typer.echo(json.dumps({"ok": False, "error": str(error), "proposals": []}))
+            if recover_proposal_review is None:
+                recovered = rebuild_growth_memory(output_dir, state_path or output_dir / "state.json",
+                                                  memory_path or output_dir / "memory.json", promotion_history)
+            else:
+                from blackhole_agent.proposal_eval import recover_archived_proposals
+
+                recovered = recover_archived_proposals(recover_proposal_review)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as error:
+            failure = {"ok": False, "error": str(error)}
+            if recover_proposal_review is not None:
+                failure["proposals"] = []
+            typer.echo(json.dumps(failure))
             raise typer.Exit(1) from None
         typer.echo(json.dumps(recovered))
         return

@@ -81,6 +81,7 @@
   "required": ["digest_id", "generated_at", "repositories", "items", "proposals"],
   "properties": {
     "digest_id": { "type": "string" },
+    "memory_parent_digest_id": { "type": ["string", "null"] },
     "generated_at": { "type": "string", "format": "date-time" },
     "repositories": {
       "type": "array",

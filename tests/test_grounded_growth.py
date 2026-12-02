@@ -10,27 +10,12 @@ import pytest
 from blackhole_agent import grounded_growth as gg
 from blackhole_agent.github_growth import TrendingRepository
 
-FIXTURE = Path(__file__).parent / "fixtures" / "grounded_scan_payload.json"
-
-
-def _repo(full_name: str, *, stars: int, description: str = "", topics: list[str] | None = None) -> TrendingRepository:
-    return TrendingRepository(
-        full_name=full_name,
-        html_url=f"https://github.com/{full_name}",
-        description=description,
-        language="Python",
-        stargazers_count=stars,
-        forks_count=0,
-        open_issues_count=0,
-        created_at="2026-07-20T00:00:00Z",
-        updated_at="2026-07-30T00:00:00Z",
-        pushed_at="2026-07-30T00:00:00Z",
-        topics=topics or [],
-    )
+FIXTURE = gg.REPO_ROOT / gg.DEFAULT_FIXTURE
 
 
 def test_matched_terms_and_primary_surface() -> None:
-    repo = _repo("a/mcp-tool-agent", stars=10, description="MCP tool router for agents", topics=["mcp", "agents"])
+    repo = TrendingRepository.from_search_item({"full_name": "a/mcp-tool-agent", "topics": ["mcp", "agents"],
+                                                "description": "MCP tool router for agents"})
     terms = gg.repository_matched_terms(repo)
     assert "mcp" in terms and "tool" in terms and "agent" in terms
     surface, pattern = gg.repository_primary_surface(terms)
@@ -39,7 +24,7 @@ def test_matched_terms_and_primary_surface() -> None:
 
 
 def test_fallback_surface_for_unmatched_repo() -> None:
-    repo = _repo("a/boring-lib", stars=3, description="a csv pretty printer")
+    repo = TrendingRepository.from_search_item({"full_name": "a/boring-lib", "description": "a csv pretty printer"})
     surface, _ = gg.repository_primary_surface(gg.repository_matched_terms(repo))
     assert surface == gg.FALLBACK_SURFACE[0]
 
@@ -79,7 +64,8 @@ def test_builtin_proof_passes() -> None:
     result = gg.builtin_grounded_scan_proof()
     assert result["ok"], result
     assert result["tamper_detected"] is True
-    assert result["hypothesis_count"] > 0
+    assert result["repository_count"] == 8 and result["hypothesis_count"] == 3
+    assert result["scan_digest"] == "e206c1ecefe448048bb7995a53a95c29ea07ad96649226537b7db60c4fa24268"
 
 
 def test_cli_replay(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

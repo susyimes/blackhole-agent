@@ -640,6 +640,23 @@ The memory layer records:
 
 Deleting `memory.json` clears learned activity and lessons while preserving the event cursor.
 
+To restore learned rankings before the next poll, run the offline rebuild against
+the directory that holds the published digests.
+
+```sh
+uv run blackhole --rebuild-memory --output-dir .blackhole-agent/github-growth
+```
+
+Use the poller's `--state` path if you set one. The rebuild takes the same lock as
+a poll and writes the recovered memory to `--memory`, which defaults to
+`<output-dir>/memory.json`. New digests record which publication they learned
+from. This preserves lesson order through clock changes and identifies the start
+of fresh memory after a reset. Keep the timestamped JSON digests and `latest.json`
+together. Digests written before publication links are replayed by their recorded
+UTC times. Recovering those older counters requires retaining the full history.
+For supervised runs, use the same promotion history directory on rebuild and on
+the next poll to restore the health outcomes used to break ranking ties.
+
 During supervised intake, the agent rebuilds `promotion_outcomes` from archived
 supervisor passes and plans. Each pass contributes one result when its candidate branch
 and checkout match a plan whose proposals all cite the same GitHub repository.

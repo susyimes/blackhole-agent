@@ -1,24 +1,9 @@
-"""Grounded growth scout: live GitHub trends distilled into repo improvement hypotheses.
+"""Distill GitHub trends into ranked improvement hypotheses for this repository.
 
-The Unbound capability stack grew inward for five milestones (planes over
-planes). This module re-anchors growth to external reality: it runs the live
-GitHub trend intake, distills the discovered repositories into ranked,
-surface-targeted improvement hypotheses for *this* repository, and records the
-whole chain (query -> raw result -> hypotheses) as a digest-sealed artifact
-under ``artifacts/grounded-growth/``.
-
-Two invocation modes:
-
-- live:   fetch from api.github.com, record the canonical payload so the run
-          is replayable, then distill.
-- replay: distill from a recorded payload only (hermetic; used by the
-          registered capability proof and by tests).
-
-Determinism contract: ``distill_hypotheses`` is a pure function of the
-recorded payload. Replaying the same payload must reproduce the same
-hypotheses and the same ``hypotheses_digest``; ``verify_grounded_scan``
-recomputes every digest and re-distills from the recorded payload, so any
-tamper or nondeterminism fails verification.
+Live scans retain the query, repository observations and hypotheses under
+``artifacts/grounded-growth/``. Offline replay and the registered proof read
+those published observations. Verification recomputes the hypotheses and
+their digests from the recorded payload.
 """
 
 from __future__ import annotations
@@ -42,7 +27,7 @@ SCHEMA_VERSION = 1
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ARTIFACT_DIR = "artifacts/grounded-growth"
-DEFAULT_FIXTURE = "tests/fixtures/grounded_scan_payload.json"
+DEFAULT_FIXTURE = "artifacts/grounded-growth/20260731T193506.712152Z/payload.json"
 
 # Ordered keyword -> (target surface in this repository, pattern label).
 # The first keyword that matches a repository decides its primary surface;
@@ -267,18 +252,14 @@ def run_replay_scan(
 ) -> dict[str, Any]:
     """Hermetically distill from a recorded payload and seal a replay artifact."""
 
-    payload = json.loads(payload_path.read_text(encoding="utf-8"))
-    repositories = payload_to_repositories(payload)
-    hypotheses = distill_hypotheses(repositories, limit=limit)
-    summary = write_scan_artifact(
-        payload=payload,
-        hypotheses=hypotheses,
-        output_dir=output_dir,
-        fetched_at="replay",
-        mode="replay",
-    )
-    summary["payload_path"] = str(payload_path)
-    return summary
+    payload = json.loads(payload_path.read_bytes())
+    return {**_replay_payload(payload, output_dir, limit), "payload_path": str(payload_path)}
+
+
+def _replay_payload(payload: dict, output: Path, limit: int = 5) -> dict:
+    hypotheses = distill_hypotheses(payload_to_repositories(payload), limit=limit)
+    return write_scan_artifact(payload=payload, hypotheses=hypotheses, output_dir=output,
+                               fetched_at="replay", mode="replay")
 
 
 def verify_grounded_scan(scan_dir: Path) -> dict[str, Any]:
@@ -311,34 +292,26 @@ def verify_grounded_scan(scan_dir: Path) -> dict[str, Any]:
 
 
 def builtin_grounded_scan_proof() -> dict[str, Any]:
-    """Registered proof for ``capability.grounded-scan``.
-
-    Replays the committed fixture payload, verifies the sealed artifact, and
-    proves falsifiability: a tampered payload copy must fail verification.
-    """
+    """Reproduce the registered eight-repository sample from the original published scan."""
 
     import tempfile
 
     fixture = REPO_ROOT / DEFAULT_FIXTURE
     if not fixture.exists():
         return {"ok": False, "error": f"missing fixture {fixture}"}
+    payload = json.loads(fixture.read_bytes())
+    payload["items"] = payload["items"][:8]
     with tempfile.TemporaryDirectory(prefix="grounded-scan-proof-") as tmp:
         out = Path(tmp) / "scan"
-        summary = run_replay_scan(fixture, output_dir=out)
+        summary = _replay_payload(payload, out)
         verified = verify_grounded_scan(out)
         if not verified["ok"]:
             return {"ok": False, "stage": "verify", "checks": verified.get("checks")}
 
-        # Falsifiability: overwrite the recorded payload with a tampered copy
-        # while keeping the original sealed scan; verification must fail.
-        tampered = json.loads(fixture.read_text(encoding="utf-8"))
-        items = list(tampered.get("items") or [])
-        if items:
-            first = dict(items[0])
+        if payload["items"]:
+            first = payload["items"][0]
             first["stargazers_count"] = int(first.get("stargazers_count") or 0) + 1
-            items[0] = first
-        tampered["items"] = items
-        atomic_write_json(out / "payload.json", tampered)
+        atomic_write_json(out / "payload.json", payload)
         tamper_check = verify_grounded_scan(out)
         if tamper_check["ok"]:
             return {"ok": False, "stage": "tamper-falsification", "detail": "tampered payload passed verification"}
