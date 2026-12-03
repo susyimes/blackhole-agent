@@ -32,7 +32,6 @@ from blackhole_agent.capability_compounder import (
     rank_growth_opportunities,
     register_capability,
     save_ledger,
-    utc_now_iso,
 )
 from blackhole_agent.kernel_compound_loop import (
     COMPOUND_LOOP_HORIZON,
@@ -49,7 +48,7 @@ from blackhole_agent.kernel_compound_loop import (
     is_compound_loop_leaf_id,
     primitive_unique_coverage_is_saturated,
 )
-from blackhole_agent.kernel_consumed_growth import is_cheap_inventory_id
+from blackhole_agent.kernel_consumed_growth import _stamp_proved, is_cheap_inventory_id
 from blackhole_agent.kernel_genesis_bind import (
     COMPOSED_PROGRAM_GOAL,
     COMPOSED_PROGRAM_ID,
@@ -330,29 +329,6 @@ def _compose_spec(ledger: CapabilityLedger, compose_id: str, members: tuple[str,
         ),
         tags=(PRIMITIVE_COMPOSE_TAG, "composed", "promoted", "growth", "kernel"),
     )
-
-
-def _stamp_proved(ledger: CapabilityLedger, capability: Capability, *, exit_code: int) -> None:
-    now = utc_now_iso()
-    ledger.capabilities[capability.id] = Capability(
-        id=capability.id,
-        name=capability.name,
-        description=capability.description,
-        kind=capability.kind,
-        entry=capability.entry,
-        proof_command=capability.proof_command,
-        dependencies=capability.dependencies,
-        behavior_paths=capability.behavior_paths,
-        capability_delta=capability.capability_delta,
-        tags=capability.tags,
-        created_at=capability.created_at or now,
-        updated_at=now,
-        source_mission_id=capability.source_mission_id,
-        source_milestone=capability.source_milestone,
-        last_proved_at=now,
-        last_proof_exit_code=int(exit_code),
-    )
-    ledger.updated_at = now
 
 
 def promote_and_prove_primitive_composition(

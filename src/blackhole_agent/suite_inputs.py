@@ -63,6 +63,10 @@ def inputs_digest(entries: Iterable[tuple[bytes, bytes]], *, ordered: bool = Fal
     return digest.hexdigest()
 
 
+def shard_claim_directory(ledger: Path) -> Path:
+    return ledger.with_name(f".{ledger.name}.claims")
+
+
 def suite_inputs(root: Path, ledger: Path) -> tuple[str, dict[Path, bytes]]:
     test_dir = root / "tests"
     if test_dir.exists():
@@ -71,9 +75,12 @@ def suite_inputs(root: Path, ledger: Path) -> tuple[str, dict[Path, bytes]]:
     if not tests:
         return inputs_digest(()), tests
     excluded = {ledger, ledger.with_name(ledger.name + ".guard"), *tests}
+    claims = shard_claim_directory(ledger)
     paths = set()
     for path in _project_files(root):
         if path.suffix in {".pyc", ".pyo"} or _CACHE_DIRS.intersection(path.parts) or root / path in excluded:
+            continue
+        if root / path.parent == claims and path.suffix == ".guard" and path.stem.isdecimal():
             continue
         if root / path.parent == ledger.parent and path.suffix == ".tmp" and path.name.startswith(f".{ledger.name}-"):
             continue

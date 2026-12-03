@@ -10,6 +10,7 @@ __pycache__/
 .env.*
 .symphony-handoff.md
 .blackhole-agent/
+artifacts/.suite-shards-ledger.json.claims/
 
 # regenerable campaign work trees (extracted sdists); sealed reports stay tracked
 artifacts/upstream-repair/*/work/

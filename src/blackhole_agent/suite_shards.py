@@ -21,13 +21,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing, nullcontext
 from functools import cached_property
 from pathlib import Path
-from typing import Any, BinaryIO, Mapping, Sequence
+from typing import Any, BinaryIO, Iterator, Mapping, Sequence
+from uuid import uuid4
 
-from blackhole_agent.file_guard import atomic_write_json, file_guard
+from blackhole_agent.file_guard import atomic_write_json, file_guard, try_file_guard
 from blackhole_agent.process_capture import ProcessCancelled, run_captured_process
-from blackhole_agent.suite_inputs import file_digest, inputs_digest, suite_inputs
+from blackhole_agent.suite_inputs import file_digest, inputs_digest, shard_claim_directory, suite_inputs
 from blackhole_agent.validation_env import interpreter_fingerprint
 
 DEFAULT_SHARD_COUNT = 8
@@ -135,6 +137,54 @@ def _save_shard(path: Path, key: str, record: dict[str, Any]) -> None:
         ledger = _load_ledger(path)
         ledger["shards"][key] = record
         atomic_write_json(path, ledger)
+
+
+def _claimed_shards(
+    shards: list[list[Path]], files: list[Path], ledger: Path | None,
+) -> Iterator[tuple[int, list[Path], bool]]:
+    """Keep the OS claim across result lookup, pytest and publication. Skip busy work until other shards finish."""
+    pending = dict(enumerate(shards))
+    # The first module's position is unique per partition and stable for matching input inventories.
+    # Revisions and rebalancing can reuse the same bounded set of permanent guard files.
+    positions = {path: str(index) for index, path in enumerate(files)}
+    directory = shard_claim_directory(ledger) if ledger else None
+    if directory is not None and pending:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            directory = None  # An unwritable ledger must still permit a local test run.
+    while pending:
+        for index, group in pending.items():
+            try:
+                lease = try_file_guard(directory / positions[group[0]]) if directory else nullcontext()
+            except OSError:
+                lease = nullcontext()
+            if lease is not None:
+                break
+        else:
+            time.sleep(0.1)
+            continue
+        with lease:
+            pending.pop(index)
+            yield index, group, not pending
+
+
+def _reusable_result(
+    current: dict, at_start: dict, context: str, execution_context: str, test_hashes: dict[str, str],
+) -> dict | None:
+    dependencies = current.get("test_dependencies")
+    verified_pass = (current.get("context") == context and current.get("status") == "passed"
+                     and current.get("exit_code") == current.get("pytest_exit_code") == 0
+                     and isinstance(dependencies, dict) and dependencies.items() <= test_hashes.items())
+    shared = (current.get("run_id") and current["run_id"] != at_start.get("run_id")
+              and current.get("execution_context") == execution_context)
+    if shared and (verified_pass or current.get("status") in {"failed", "timed_out", "error"}):
+        internal = {"context", "test_dependencies", "execution_context", "run_id"}
+        return {**{key: value for key, value in current.items() if key not in internal},
+                "resumed": verified_pass, "shared": True}
+    if verified_pass:
+        return {"status": "passed", "exit_code": 0, "resumed": True, "duration_seconds": current.get("duration_seconds")}
+    return None
 
 
 def _test_dependencies(directory: Path, hashes: dict[str, str]) -> dict[str, str]:
@@ -403,12 +453,15 @@ def run_suite_shards(
     if collection_timeout is not None:
         identity.append({"collection_timeout": collection_timeout})
     context = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    execution_context = hashlib.sha256(json.dumps([context, shard_timeout, test_hashes], sort_keys=True).encode()).hexdigest()
+    run_id = uuid4().hex
     records: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="blackhole-suite-shards-") as overlay:
+    jobs = _claimed_shards(shards, files, ledger_file if initial else None)
+    with tempfile.TemporaryDirectory(prefix="blackhole-suite-shards-") as overlay, closing(jobs):
         env["BLACKHOLE_DURABLE_ROOT"] = overlay
         # Equal-length edits inside a bytecode timestamp tick must reach the interpreter.
         env["PYTHONPYCACHEPREFIX"] = str(Path(overlay) / "pycache")
-        for index, group in enumerate(shards):
+        for index, group, last in jobs:
             key = shard_digest(root, group, contents=initial[1]) if initial else ""
             entry: dict[str, Any] = {
                 "index": index, "files": len(group), "digest": key, "resumed": False, "pytest_runner": pytest_runner,
@@ -416,18 +469,18 @@ def run_suite_shards(
             records.append(entry)
             if weights:
                 entry["estimated_seconds"] = round(sum(weights.get(path.name, 0.0) for path in group), 3)
-            previous = ledger["shards"].get(key)
-            dependencies = previous.get("test_dependencies") if isinstance(previous, dict) else None
+            reusable = None
+            if resume and initial is not None:
+                previous = _load_ledger(ledger_file)["shards"].get(key)
+                original = ledger["shards"].get(key)
+                if isinstance(previous, dict):
+                    reusable = _reusable_result(previous, original if isinstance(original, dict) else {},
+                                                context, execution_context, test_hashes)
             result = None
             directory = Path(overlay) / f"shard-{index}"
-            if (
-                resume and initial is not None and isinstance(dependencies, dict)
-                and dependencies.items() <= test_hashes.items() and previous.get("context") == context
-                and previous.get("status") == "passed" and previous.get("exit_code") == previous.get("pytest_exit_code") == 0
-            ):
-                entry.update(status="passed", exit_code=0, resumed=True)
-                entry["duration_seconds"] = previous.get("duration_seconds")
-                if index + 1 < len(shards):
+            if reusable is not None:
+                entry.update(reusable)
+                if not last:
                     continue
             else:
                 result = _run_shard(root, group, timeout=shard_timeout, env=env, pytest_command=pytest_command,
@@ -440,10 +493,10 @@ def run_suite_shards(
                 errors.append("checkout or pytest environment changed during the suite run")
                 break
             if result is not None:
-                saved = dict(result, context=context)
+                saved = dict(result, context=context, run_id=run_id, execution_context=execution_context)
                 if result["status"] == "passed":
                     saved["test_dependencies"] = _test_dependencies(directory, test_hashes)
-                del saved["output_tail"]
+                    del saved["output_tail"]
                 try:
                     _save_shard(ledger_file, key, saved)
                 except OSError:
@@ -458,7 +511,8 @@ def run_suite_shards(
         "pytest_runner": pytest_runner,
         "duration_seconds": round(sum(float(record.get("duration_seconds") or 0) for record in records), 3),
         "ledger_path": str(ledger_file),
-        "shards": records,
+        "shards": sorted(records, key=lambda row: row["index"]),
+        "shards_shared": sum(1 for row in records if row.get("shared")),
     }
     if errors:
         report["input_errors"] = errors

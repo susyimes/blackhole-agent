@@ -30,10 +30,10 @@ from blackhole_agent.capability_compounder import (
     rank_growth_opportunities,
     register_capability,
     save_ledger,
-    utc_now_iso,
 )
 from blackhole_agent.kernel_consumed_growth import (
     CONSUMED_GROWTH_LEAF_ID,
+    _stamp_proved,
     is_cheap_inventory_id,
 )
 from blackhole_agent.kernel_genesis_bind import (
@@ -362,29 +362,6 @@ def _leaf_spec(ledger: CapabilityLedger, leaf_id: str) -> Capability:
         ),
         tags=(COMPOUND_LOOP_LEAF_TAG, "growth", "kernel", "primitive", "novelty"),
     )
-
-
-def _stamp_proved(ledger: CapabilityLedger, capability: Capability, *, exit_code: int) -> None:
-    now = utc_now_iso()
-    ledger.capabilities[capability.id] = Capability(
-        id=capability.id,
-        name=capability.name,
-        description=capability.description,
-        kind=capability.kind,
-        entry=capability.entry,
-        proof_command=capability.proof_command,
-        dependencies=capability.dependencies,
-        behavior_paths=capability.behavior_paths,
-        capability_delta=capability.capability_delta,
-        tags=capability.tags,
-        created_at=capability.created_at or now,
-        updated_at=now,
-        source_mission_id=capability.source_mission_id,
-        source_milestone=capability.source_milestone,
-        last_proved_at=now,
-        last_proof_exit_code=int(exit_code),
-    )
-    ledger.updated_at = now
 
 
 def absorb_and_prove_compound_leaf(

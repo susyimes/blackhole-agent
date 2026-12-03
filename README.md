@@ -812,6 +812,14 @@ modules collected by another shard. A worker that launches a subprocess checks a
 top-level tests on its next run. A cached pass from an older runner runs once to confirm
 pytest completed.
 
+Overlapping suite runs on the same checkout and ledger can work on different
+shards. Each caller receives the results in its planned order. The ledger keeps
+the final 400 characters of pytest output for unsuccessful shards. A shard result
+published during the run has `shared: true` when both callers used the same
+ordered group, inputs and deadlines. A later run retries failures, and
+`--no-resume` executes every shard. If a caller exits before publishing its
+result, a surviving caller can take over and execute that shard again.
+
 To investigate a rejected promotion after its worktree has been removed, replay its failed health check.
 
 ```bash
