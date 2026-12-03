@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -51,19 +52,23 @@ def _native_path(path: Path) -> Path:
     return Path(absolute)
 
 
-def _tree_entries(listing: BinaryIO) -> Iterator[tuple[bytes, bytes, str]]:
+def _nul_records(listing: BinaryIO) -> Iterator[bytes]:
     tail = b""
     while chunk := listing.read(65536):
         *entries, tail = (tail + chunk).split(b"\0")
-        for entry in entries:
-            meta, raw = entry.split(b"\t", 1)
-            mode, _, oid = meta.split()
-            name = os.fsdecode(raw)
-            if "\\" in name or ":" in name or any(p in {"", ".", ".."} for p in name.split("/")):
-                raise ValueError(f"unsupported snapshot path: {name!r}")
-            yield mode, oid, name
+        yield from entries
     if tail:
         raise ValueError("incomplete Git tree listing")
+
+
+def _tree_entries(listing: BinaryIO) -> Iterator[tuple[bytes, bytes, str]]:
+    for entry in _nul_records(listing):
+        meta, raw = entry.split(b"\t", 1)
+        mode, _, oid = meta.split()
+        name = os.fsdecode(raw)
+        if "\\" in name or ":" in name or any(p in {"", ".", ".."} for p in name.split("/")):
+            raise ValueError(f"unsupported snapshot path: {name!r}")
+        yield mode, oid, name
 
 
 def _write_blob(stream: BinaryIO, oid: bytes, path: Path) -> None:
@@ -117,8 +122,70 @@ def _export_tree(stage: Path, git: list[str], env: dict[str, str], commit: str) 
     return count
 
 
-def checkout_pristine_source(dest: Path, *, repo: Path | None = None, revision: str = "HEAD") -> dict[str, Any]:
-    """Install raw blobs from one immutable commit, including archive-excluded inputs."""
+_LFS_VERSIONS = {b"version https://git-lfs.github.com/spec/v1", b"version https://hawser.github.com/spec/v1",
+                 b"version http://git-media.io/v/2"}
+
+
+def _materialize_pointer(target: Path, name: str, objects: Path) -> bool:
+    with target.open("rb") as pointer:
+        data = pointer.read(1024)
+    version, _, fields = data.replace(b"\r\n", b"\n").partition(b"\n")
+    if version not in _LFS_VERSIONS:
+        if version.startswith(b"version https://git-lfs.github.com/spec/"):
+            raise ValueError(f"Unsupported Git LFS version for {name!r}")
+        return False  # Empty assets and files already stored as ordinary Git blobs are ready to use.
+    match = re.fullmatch(rb"oid sha256:([a-f0-9]{64})\nsize (0|[1-9][0-9]*)\n", fields)
+    if len(data) == 1024 or not match:
+        raise ValueError(f"Unsupported or malformed Git LFS pointer for {name!r}")
+    oid, remaining = match[1].decode("ascii"), int(match[2])
+    obj = objects / oid[:2] / oid[2:4] / oid
+    label = f"Git LFS object {oid} for {name!r}"
+    if not obj.is_file():
+        raise ValueError(f"Missing {label}")
+    digest = hashlib.sha256()
+    with obj.open("rb") as source, target.open("wb") as out:
+        while remaining and (block := source.read(min(remaining, 1024 * 1024))):
+            digest.update(block)
+            out.write(block)
+            remaining -= len(block)
+        if remaining or source.read(1) or digest.hexdigest() != oid:
+            raise ValueError(f"Size or SHA-256 mismatch in {label}")
+    return True
+
+
+def _materialize_lfs(stage: Path, git: list[str], env: dict[str, str], commit: str) -> int:
+    def query(*args: str) -> str:
+        return os.fsdecode(subprocess.check_output([*git, *args], env=env).removesuffix(b"\n"))
+
+    common = Path(query("rev-parse", "--path-format=absolute", "--git-common-dir"))
+    storage = query("config", "--default", "lfs", "--get", "lfs.storage") or "lfs"
+    objects = common / storage / "objects"
+    # An empty Git directory excludes uncommitted info/attributes, which outranks even --attr-source.
+    view = stage.parent / "attributes.git"
+    view.mkdir()
+    isolated = dict(env, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
+    object_format = query("rev-parse", "--show-object-format")
+    subprocess.run(["git", "init", "--bare", "-q", "--template=", f"--object-format={object_format}"],
+                   cwd=view, env=isolated, check=True)
+    filters = [f":(top,attr:filter=lfs){path}" for path in ARCHIVE_PATHS]
+    command = ["git", "-c", f"core.attributesFile={os.devnull}", "--attr-source=" + commit,
+               "ls-files", "--with-tree=" + commit, "-z", "--", *filters]
+    count = 0
+    with tempfile.TemporaryFile() as listing:
+        subprocess.run(command, cwd=view, env=dict(isolated, GIT_OBJECT_DIRECTORY=str(common / "objects")),
+                       stdout=listing, check=True)
+        listing.seek(0)
+        for raw in _nul_records(listing):
+            name = os.fsdecode(raw)
+            target = stage / name
+            if target.is_file() and _materialize_pointer(target, name, objects):
+                count += 1
+    return count
+
+
+def checkout_pristine_source(dest: Path, *, repo: Path | None = None, revision: str = "HEAD",
+                             materialize_lfs: bool = False) -> dict[str, Any]:
+    """Export a pinned release, optionally resolving its LFS assets from verified local content."""
     root = _native_path(dest.parent) / dest.name
     if os.path.lexists(root):
         info = root.lstat()
@@ -134,10 +201,11 @@ def checkout_pristine_source(dest: Path, *, repo: Path | None = None, revision: 
         stage = Path(work) / "tree"
         stage.mkdir()
         count = _export_tree(stage, git, env, commit)
+        details = {"lfs_files": _materialize_lfs(stage, git, env, commit)} if materialize_lfs else {}
         if root.exists():
             root.rmdir()
         stage.rename(root)
-    return {"dest": str(dest), "file_count": count, "commit": commit}
+    return {"dest": str(dest), "file_count": count, "commit": commit, **details}
 
 
 def _module_summary(checkout: Path, plane: str, fields: tuple[str, ...], grade_fields: tuple[str, ...] = ()) -> dict:
@@ -188,7 +256,8 @@ def _stamp_capability_red(checkout: Path, capability_id: str) -> None:
     ledger_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def run_portability_plane(*, repo: Path | None = None, revision: str = "HEAD") -> dict[str, Any]:
+def run_portability_plane(*, repo: Path | None = None, revision: str = "HEAD",
+                          materialize_lfs: bool = False) -> dict[str, Any]:
     """Run both clean trials and the drift control on one resolved release."""
 
     with tempfile.TemporaryDirectory(
@@ -199,7 +268,7 @@ def run_portability_plane(*, repo: Path | None = None, revision: str = "HEAD") -
         checkout_b = base / "checkout-b"
         checkout_c = base / "checkout-c"
 
-        snapshot = checkout_pristine_source(checkout_a, repo=repo, revision=revision)
+        snapshot = checkout_pristine_source(checkout_a, repo=repo, revision=revision, materialize_lfs=materialize_lfs)
         shutil.copytree(checkout_a, checkout_b)
         shutil.copytree(checkout_a, checkout_c)
         checkouts = {
@@ -338,14 +407,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--verify", type=Path, help="verify a sealed report directory")
     parser.add_argument("--repo", type=Path, default=REPO_ROOT, help="source Git repository for export or run")
     parser.add_argument("--revision", default="HEAD", help="commit, tag or branch to export or run (default: HEAD)")
+    parser.add_argument("--materialize-lfs", action="store_true",
+                        help="verify and export binary assets from local Git LFS storage")
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args(argv)
+    if args.materialize_lfs and args.verify:
+        parser.error("--materialize-lfs requires --export or --run")
 
     try:
+        release = dict(repo=args.repo, revision=args.revision, materialize_lfs=args.materialize_lfs)
         if args.export is not None:
-            summary = {"ok": True, **checkout_pristine_source(args.export, repo=args.repo, revision=args.revision)}
+            summary = {"ok": True, **checkout_pristine_source(args.export, **release)}
         elif args.run:
-            report = run_portability_plane(repo=args.repo, revision=args.revision)
+            report = run_portability_plane(**release)
             stamp = report["run_at"].replace(":", "").replace("-", "")
             out = args.output_dir or (args.repo / DEFAULT_ARTIFACT_DIR / stamp)
             summary = write_portability_report(report, out, repo=args.repo)

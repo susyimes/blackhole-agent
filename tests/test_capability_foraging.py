@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 
 from blackhole_agent.capability_foraging import (
@@ -231,39 +232,33 @@ def test_import_unclosed_sdist_closes_runtime_deps(tmp_path: Path, monkeypatch) 
     assert invocation["fragment"] == {"slugify_output": "creme-brulee"}
 
 
-def test_import_unclosed_npm_tarball_closes_runtime_deps(tmp_path: Path) -> None:
-    from blackhole_agent.capability_acquisition import stage_acquisition_source
+def _registry_archive(registry: str, name: str, version: str) -> Path:
     from blackhole_agent.capability_forage_targets import live_registry_archive
 
-    fetched = live_registry_archive(
-        {"name": "snake-case", "slug": "snake-case", "registry": "npm", "version": "4.0.0"}
-    )
-    assert fetched and fetched["ok"], fetched
-    source = Path(str(fetched["path"]))
+    fetched = live_registry_archive({"name": name, "slug": name, "registry": registry, "version": version})
+    assert fetched and fetched.get("ok"), fetched
+    return Path(str(fetched["path"]))
+
+
+def _npm_release(name: str, version: str):
+    source = _registry_archive("npm", name, version)
+    infer = partial(infer_acquisition_spec, slug=name, name=name, source=source, hint=name,
+                    runtime="node", close_deps=True)
+    return source, infer
+
+
+def test_import_unclosed_npm_tarball_closes_runtime_deps(tmp_path: Path) -> None:
+    from blackhole_agent.capability_acquisition import stage_acquisition_source
+
+    source, infer = _npm_release("snake-case", "4.0.0")
     staged = tmp_path / "staged"
     stage_acquisition_source(source, staged)
     requires = parse_node_runtime_requires(staged)
     assert any(name.lower() == "no-case" for name in requires)
-    opened = infer_acquisition_spec(
-        slug="snake-case",
-        name="snake-case",
-        source=source,
-        staging_root=tmp_path / "open",
-        hint="snake-case",
-        runtime="node",
-        close_deps=False,
-    )
+    opened = infer(staging_root=tmp_path / "open", close_deps=False)
     assert not opened["ok"]
     assert "import failed" in str(opened.get("error") or "")
-    closed = infer_acquisition_spec(
-        slug="snake-case",
-        name="snake-case",
-        source=source,
-        staging_root=tmp_path / "closed",
-        hint="snake-case",
-        runtime="node",
-        close_deps=True,
-    )
+    closed = infer(staging_root=tmp_path / "closed")
     assert closed["ok"], closed
     assert closed["record"]["winner"] == "snakeCase"
     assert closed["spec"].provides == "snake_case_output"
@@ -478,204 +473,65 @@ def test_node_introspection_reflects_nested_namespace_class_static(tmp_path: Pat
     assert default_nested["nested_namespace_class_static"] is True
 
 
-def test_default_export_only_npm_tarball_closes_runtime_deps(tmp_path: Path) -> None:
+def _infer_default_npm_export(tmp_path: Path, name: str, version: str, dependency: str):
     from blackhole_agent.capability_acquisition import stage_acquisition_source
-    from blackhole_agent.capability_forage_targets import live_registry_archive
 
-    fetched = live_registry_archive(
-        {"name": "humanize-string", "slug": "humanize-string", "registry": "npm", "version": "3.1.0"}
-    )
-    assert fetched and fetched["ok"], fetched
-    source = Path(str(fetched["path"]))
+    source, infer = _npm_release(name, version)
     staged = tmp_path / "staged"
     stage_acquisition_source(source, staged)
     requires = parse_node_runtime_requires(staged)
-    assert any(name.lower() == "decamelize" for name in requires)
-    opened = infer_acquisition_spec(
-        slug="humanize-string",
-        name="humanize-string",
-        source=source,
-        staging_root=tmp_path / "open",
-        hint="humanize-string",
-        runtime="node",
-        close_deps=False,
-    )
+    assert any(item.lower() == dependency for item in requires)
+    opened = infer(staging_root=tmp_path / "open", close_deps=False)
     assert not opened["ok"]
     assert "import failed" in str(opened.get("error") or "")
-    named_only = infer_acquisition_spec(
-        slug="humanize-string",
-        name="humanize-string",
-        source=source,
-        staging_root=tmp_path / "named",
-        hint="humanize-string",
-        runtime="node",
-        close_deps=True,
-        include_default=False,
-    )
+    named_only = infer(staging_root=tmp_path / "named", include_default=False)
     assert not named_only["ok"]
     assert named_only.get("stage") == "select"
-    closed = infer_acquisition_spec(
-        slug="humanize-string",
-        name="humanize-string",
-        source=source,
-        staging_root=tmp_path / "closed",
-        hint="humanize-string",
-        runtime="node",
-        close_deps=True,
-    )
+    closed = infer(staging_root=tmp_path / "closed")
     assert closed["ok"], closed
+    assert any(item.get("name") == dependency for item in closed["record"]["runtime_deps"])
+    assert closed["spec"].extra_paths
+    return closed
+
+
+def test_default_export_only_npm_tarball_closes_runtime_deps(tmp_path: Path) -> None:
+    closed = _infer_default_npm_export(tmp_path, "humanize-string", "3.1.0", "decamelize")
     assert closed["record"]["winner"] == "humanizeString"
     assert closed["record"]["default_export"] is True
     assert closed["record"]["default_export_object"] is False
     assert closed["record"]["default_export_class"] is False
     assert closed["spec"].provides == "humanize_string_output"
-    assert any(item.get("name") == "decamelize" for item in closed["record"]["runtime_deps"])
-    assert closed["spec"].extra_paths
 
 
 def test_default_export_object_npm_tarball_closes_runtime_deps(tmp_path: Path) -> None:
-    from blackhole_agent.capability_acquisition import stage_acquisition_source
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "query-string", "slug": "query-string", "registry": "npm", "version": "9.5.0"}
-    )
-    assert fetched and fetched["ok"], fetched
-    source = Path(str(fetched["path"]))
-    staged = tmp_path / "staged"
-    stage_acquisition_source(source, staged)
-    requires = parse_node_runtime_requires(staged)
-    assert any(name.lower() == "decode-uri-component" for name in requires)
-    opened = infer_acquisition_spec(
-        slug="query-string",
-        name="query-string",
-        source=source,
-        staging_root=tmp_path / "open",
-        hint="query-string",
-        runtime="node",
-        close_deps=False,
-    )
-    assert not opened["ok"]
-    assert "import failed" in str(opened.get("error") or "")
-    named_only = infer_acquisition_spec(
-        slug="query-string",
-        name="query-string",
-        source=source,
-        staging_root=tmp_path / "named",
-        hint="query-string",
-        runtime="node",
-        close_deps=True,
-        include_default=False,
-    )
-    assert not named_only["ok"]
-    assert named_only.get("stage") == "select"
-    closed = infer_acquisition_spec(
-        slug="query-string",
-        name="query-string",
-        source=source,
-        staging_root=tmp_path / "closed",
-        hint="query-string",
-        runtime="node",
-        close_deps=True,
-    )
-    assert closed["ok"], closed
+    closed = _infer_default_npm_export(tmp_path, "query-string", "9.5.0", "decode-uri-component")
     assert closed["record"]["winner"] == "extract"
     assert closed["record"]["default_export"] is True
     assert closed["record"]["default_export_object"] is True
     assert closed["record"]["default_export_class"] is False
     assert closed["spec"].provides == "extract_output"
-    assert any(item.get("name") == "decode-uri-component" for item in closed["record"]["runtime_deps"])
-    assert closed["spec"].extra_paths
 
 
 def test_default_export_class_npm_tarball_closes_runtime_deps(tmp_path: Path) -> None:
-    from blackhole_agent.capability_acquisition import stage_acquisition_source
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "markdown-it", "slug": "markdown-it", "registry": "npm", "version": "14.1.0"}
-    )
-    assert fetched and fetched["ok"], fetched
-    source = Path(str(fetched["path"]))
-    staged = tmp_path / "staged"
-    stage_acquisition_source(source, staged)
-    requires = parse_node_runtime_requires(staged)
-    assert any(name.lower() == "argparse" for name in requires)
-    opened = infer_acquisition_spec(
-        slug="markdown-it",
-        name="markdown-it",
-        source=source,
-        staging_root=tmp_path / "open",
-        hint="markdown-it",
-        runtime="node",
-        close_deps=False,
-    )
-    assert not opened["ok"]
-    assert "import failed" in str(opened.get("error") or "")
-    named_only = infer_acquisition_spec(
-        slug="markdown-it",
-        name="markdown-it",
-        source=source,
-        staging_root=tmp_path / "named",
-        hint="markdown-it",
-        runtime="node",
-        close_deps=True,
-        include_default=False,
-    )
-    assert not named_only["ok"]
-    assert named_only.get("stage") == "select"
-    closed = infer_acquisition_spec(
-        slug="markdown-it",
-        name="markdown-it",
-        source=source,
-        staging_root=tmp_path / "closed",
-        hint="markdown-it",
-        runtime="node",
-        close_deps=True,
-    )
-    assert closed["ok"], closed
+    closed = _infer_default_npm_export(tmp_path, "markdown-it", "14.1.0", "argparse")
     assert closed["record"]["winner"] == "render"
     assert closed["record"]["default_export"] is True
     assert closed["record"]["default_export_object"] is False
     assert closed["record"]["default_export_class"] is True
     assert closed["record"].get("default_export_class_static") is False
     assert closed["spec"].provides == "render_output"
-    assert any(item.get("name") == "argparse" for item in closed["record"]["runtime_deps"])
-    assert closed["spec"].extra_paths
 
 
 def test_default_export_class_static_npm_tarball_forages_spark_md5(tmp_path: Path) -> None:
     from blackhole_agent.capability_acquisition import stage_acquisition_source
-    from blackhole_agent.capability_forage_targets import live_registry_archive
 
-    fetched = live_registry_archive(
-        {"name": "spark-md5", "slug": "spark-md5", "registry": "npm", "version": "3.0.2"}
-    )
-    assert fetched and fetched["ok"], fetched
-    source = Path(str(fetched["path"]))
+    source, infer = _npm_release("spark-md5", "3.0.2")
     staged = tmp_path / "staged"
     stage_acquisition_source(source, staged)
-    named_only = infer_acquisition_spec(
-        slug="spark-md5",
-        name="spark-md5",
-        source=source,
-        staging_root=tmp_path / "named",
-        hint="spark-md5",
-        runtime="node",
-        close_deps=True,
-        include_default=False,
-    )
+    named_only = infer(staging_root=tmp_path / "named", include_default=False)
     assert not named_only["ok"]
     assert named_only.get("stage") == "select"
-    closed = infer_acquisition_spec(
-        slug="spark-md5",
-        name="spark-md5",
-        source=source,
-        staging_root=tmp_path / "closed",
-        hint="spark-md5",
-        runtime="node",
-        close_deps=True,
-    )
+    closed = infer(staging_root=tmp_path / "closed")
     assert closed["ok"], closed
     assert closed["record"]["winner"] == "hash"
     assert closed["record"]["default_export"] is True
@@ -686,36 +542,13 @@ def test_default_export_class_static_npm_tarball_forages_spark_md5(tmp_path: Pat
 
 
 def test_named_class_static_npm_tarball_forages_ip_address(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "ip-address", "slug": "ip-address", "registry": "npm", "version": "10.5.0"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    named_only = infer_acquisition_spec(
-        slug="ip-address",
-        name="ip-address",
-        source=source,
-        staging_root=tmp_path / "named",
-        hint="ip-address",
-        runtime="node",
-        close_deps=True,
-        include_default=False,
-    )
+    _, infer = _npm_release("ip-address", "10.5.0")
+    named_only = infer(staging_root=tmp_path / "named", include_default=False)
     assert named_only["ok"], named_only
     assert named_only["record"]["winner"] == "Address4.isValid"
     assert named_only["record"]["named_export_class_static"] is True
     assert named_only["record"]["default_export"] is False
-    closed = infer_acquisition_spec(
-        slug="ip-address",
-        name="ip-address",
-        source=source,
-        staging_root=tmp_path / "closed",
-        hint="ip-address",
-        runtime="node",
-        close_deps=True,
-    )
+    closed = infer(staging_root=tmp_path / "closed")
     assert closed["ok"], closed
     assert closed["record"]["winner"] == "Address4.isValid"
     assert closed["record"]["default_export"] is False
@@ -728,37 +561,14 @@ def test_named_class_static_npm_tarball_forages_ip_address(tmp_path: Path) -> No
 
 
 def test_named_class_instance_npm_tarball_forages_fast_xml_parser(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive(
-        {"name": "fast-xml-parser", "slug": "fast-xml-parser", "registry": "npm", "version": "5.2.5"}
-    )
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    named_only = infer_acquisition_spec(
-        slug="fast-xml-parser",
-        name="fast-xml-parser",
-        source=source,
-        staging_root=tmp_path / "named",
-        hint="fast-xml-parser",
-        runtime="node",
-        close_deps=True,
-        include_default=False,
-    )
+    _, infer = _npm_release("fast-xml-parser", "5.2.5")
+    named_only = infer(staging_root=tmp_path / "named", include_default=False)
     assert named_only["ok"], named_only
     assert named_only["record"]["winner"] == "XMLBuilder.build"
     assert named_only["record"]["named_export_class"] is True
     assert named_only["record"]["named_export_class_static"] is False
     assert named_only["record"]["default_export"] is False
-    closed = infer_acquisition_spec(
-        slug="fast-xml-parser",
-        name="fast-xml-parser",
-        source=source,
-        staging_root=tmp_path / "closed",
-        hint="fast-xml-parser",
-        runtime="node",
-        close_deps=True,
-    )
+    closed = infer(staging_root=tmp_path / "closed")
     assert closed["ok"], closed
     assert closed["record"]["winner"] == "XMLBuilder.build"
     assert closed["record"]["default_export"] is False
@@ -835,35 +645,14 @@ def test_node_introspection_reflects_instance_own_methods_after_construct(tmp_pa
 
 
 def test_named_class_construct_npm_tarball_forages_eta(tmp_path: Path) -> None:
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive({"name": "eta", "slug": "eta", "registry": "npm", "version": "4.6.0"})
-    assert fetched and fetched.get("ok"), fetched
-    source = Path(str(fetched["path"]))
-    named_only = infer_acquisition_spec(
-        slug="eta",
-        name="eta",
-        source=source,
-        staging_root=tmp_path / "named",
-        hint="eta",
-        runtime="node",
-        close_deps=True,
-        include_default=False,
-    )
+    _, infer = _npm_release("eta", "4.6.0")
+    named_only = infer(staging_root=tmp_path / "named", include_default=False)
     assert named_only["ok"], named_only
     assert named_only["record"]["winner"] == "Eta.compileBody"
     assert named_only["record"]["named_export_class"] is True
     assert named_only["record"]["named_export_class_static"] is False
     assert named_only["record"]["default_export"] is False
-    closed = infer_acquisition_spec(
-        slug="eta",
-        name="eta",
-        source=source,
-        staging_root=tmp_path / "closed",
-        hint="eta",
-        runtime="node",
-        close_deps=True,
-    )
+    closed = infer(staging_root=tmp_path / "closed")
     assert closed["ok"], closed
     assert closed["record"]["winner"] == "Eta.compileBody"
     assert closed["record"]["default_export"] is False
@@ -1713,12 +1502,9 @@ def test_python_introspection_reflects_nested_namespace_class_static(tmp_path: P
 
 
 def _infer_registry_release(tmp_path, name, version, *, hint="", runtime=""):
-    from blackhole_agent.capability_forage_targets import live_registry_archive
-
-    fetched = live_registry_archive({"name": name, "slug": name, "registry": "pypi", "version": version})
-    assert fetched and fetched.get("ok"), fetched
+    source = _registry_archive("pypi", name, version)
     result = infer_acquisition_spec(
-        slug=name, name=name, source=Path(str(fetched["path"])), staging_root=tmp_path / "infer",
+        slug=name, name=name, source=source, staging_root=tmp_path / "infer",
         hint=hint or name, runtime=runtime, close_deps=True,
     )
     assert result["ok"], result

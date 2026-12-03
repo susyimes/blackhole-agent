@@ -823,6 +823,13 @@ committed bytes under `src`, `tests`, `capabilities`, `schemas` and `pyproject.t
 including inputs marked `export-ignore` or `export-subst`. Use `--run` with the same
 revision to run the goal-stack portability check. Its sealed report records that commit.
 
+Add `--materialize-lfs` to `--export` or `--run` when the release needs binary
+assets. The exporter reads the selected commit's `filter=lfs` attributes and
+copies the objects from local LFS storage, including a configured `lfs.storage`.
+It checks the byte length and SHA-256 before publishing the directory. The
+export receipt counts materialized files in `lfs_files`. A missing object, damaged
+object or pointer requiring an extension stops the export. [Git LFS pointer format](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md)
+
 Run tests:
 
 ```bash
