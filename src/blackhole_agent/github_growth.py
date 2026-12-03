@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import zlib
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -24,16 +25,19 @@ import requests
 import typer
 from rich.console import Console
 
+from blackhole_agent.deferred_growth import (
+    DeferredPlan, claim_growth_checkout, clean_plan_base, resume_deferred_plan, save_deferred_plan,
+)
 from blackhole_agent.experience_fuel import harvest_experience, merge_experience_into_proposals
 from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, json_text
 from blackhole_agent.github_event_pages import UnmatchedEventPage, discard_partial_page_writes, get_event_page
 from blackhole_agent.github_quota import FeedBacklog, GitHubQuota
-from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt
+from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt, growth_route
 from blackhole_agent.growth_feedback import promotion_bias, promotion_outcomes
 from blackhole_agent.growth_recovery import prepare_edit_recovery
 from blackhole_agent.intake_publication import PublishBatch, intake_writer, next_digest_archive, published_memory_history
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
-from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel
+from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel, normalize_grok_sandbox
 from blackhole_agent.kernels.kimi_cli import KimiCliConfig, KimiCliKernel, KimiCliRunResult
 from blackhole_agent.persona import render_persona_layer
 from blackhole_agent.soul import SoulSnapshot, read_soul_snapshot, render_soul_layer
@@ -2992,7 +2996,7 @@ def render_self_evolution_task(
             "",
             soul_text,
             "",
-            f"Repository path: {repo_path}",
+            "Repository path: . (the kernel working directory)",
             f"Working branch prepared by controller: {branch_name}",
             f"Source digest: {digest_id}",
             f"Digest generated at: {digest_generated_at}",
@@ -3186,10 +3190,15 @@ def prepare_self_evolution_branch(
     output_dir: Path | None = None,
     allow_dirty: bool = False,
     command_runner: Any = subprocess.run,
+    expected_head: str = "",
 ) -> RollbackPoint | None:
     repo_path = Path(plan.repo_path)
-    status = run_controller_command(["git", "status", "--porcelain", "--untracked-files=all"],
-                                    cwd=repo_path, command_runner=command_runner, check=True)
+    git = partial(run_controller_command, cwd=repo_path, command_runner=command_runner, check=True)
+    if expected_head and git(["git", "rev-parse", "--verify", "HEAD"]).stdout.strip() != expected_head:
+        raise ValueError(f"Deferred plan requires checkout at {expected_head}")
+    status = git(["git", "status", "--porcelain", "--untracked-files=all"])
+    if status.stdout.strip() and expected_head:
+        raise ValueError("Deferred plan requires a clean checkout")
     if status.stdout.strip() and not allow_dirty:
         raise RuntimeError("Refusing self-evolution on a dirty worktree. Commit/stash changes or pass --allow-dirty.")
     rollback_point: RollbackPoint | None = None
@@ -3199,9 +3208,11 @@ def prepare_self_evolution_branch(
             status_porcelain=status.stdout,
             command_runner=command_runner,
         )
+        if expected_head and rollback_point.original_head != expected_head:
+            raise ValueError(f"Checkout moved while preparing deferred plan at {expected_head}")
         if output_dir is not None:
             write_rollback_point(output_dir, rollback_point)
-    run_controller_command(["git", "switch", "-c", plan.branch_name], cwd=repo_path, command_runner=command_runner, check=True)
+    git(["git", "switch", "-c", plan.branch_name, *([expected_head] if expected_head else [])])
     return rollback_point
 
 
@@ -3221,6 +3232,7 @@ def run_self_evolution_codex(
     timeout_seconds: int = 3600,
     command_runner: Any = subprocess.run,
     allow_dirty: bool | None = None,
+    deferred: DeferredPlan | None = None,
 ) -> SelfEvolutionRunResult:
     options = dict(
         model=model, profile=profile, require_explicit_route=require_codex_route,
@@ -3234,7 +3246,7 @@ def run_self_evolution_codex(
         "allow_claude_sdk_auto_permission_mode": allow_claude_sdk_auto_permission_mode,
     }
     return _run_evolution_kernel(
-        plan, output_dir, kernel, "codex", codex_metadata, timeout_seconds, command_runner, allow_dirty,
+        plan, output_dir, kernel, "codex", codex_metadata, timeout_seconds, command_runner, allow_dirty, deferred,
     )
 
 
@@ -3249,6 +3261,7 @@ def run_self_evolution_grok(
     timeout_seconds: int = 3600,
     command_runner: Any = subprocess.run,
     allow_dirty: bool | None = None,
+    deferred: DeferredPlan | None = None,
 ) -> SelfEvolutionRunResult:
     """Run one self-evolution task through Grok CLI and preserve controller artifacts."""
 
@@ -3271,7 +3284,7 @@ def run_self_evolution_grok(
         "controller_owned_git_actions_denied": ["commit", "push"],
     }
     return _run_evolution_kernel(
-        plan, output_dir, kernel, "grok", grok_metadata, timeout_seconds, command_runner, allow_dirty,
+        plan, output_dir, kernel, "grok", grok_metadata, timeout_seconds, command_runner, allow_dirty, deferred,
     )
 
 
@@ -3284,6 +3297,7 @@ def run_self_evolution_kimi(
     timeout_seconds: int = 3600,
     command_runner: Any = subprocess.run,
     allow_dirty: bool | None = None,
+    deferred: DeferredPlan | None = None,
 ) -> SelfEvolutionRunResult:
     """Run one self-evolution task through Kimi CLI and preserve controller artifacts."""
 
@@ -3301,7 +3315,7 @@ def run_self_evolution_kimi(
         "native_session_persistence": True,
     }
     return _run_evolution_kernel(
-        plan, output_dir, kernel, "kimi", kimi_metadata, timeout_seconds, command_runner, allow_dirty,
+        plan, output_dir, kernel, "kimi", kimi_metadata, timeout_seconds, command_runner, allow_dirty, deferred,
     )
 
 
@@ -3314,85 +3328,98 @@ def _run_evolution_kernel(
     timeout_seconds: int,
     command_runner: Any,
     allow_dirty: bool | None,
+    deferred: DeferredPlan | None,
 ) -> SelfEvolutionRunResult:
-    with growth_provider_attempt(output_dir, name, metadata["model"], metadata.get("profile")):
-        # Direct API callers supply a prepared branch. The CLI supplies its checkout policy.
-        if allow_dirty is not None:
-            prepare_self_evolution_branch(
-                plan, output_dir=output_dir, allow_dirty=allow_dirty, command_runner=command_runner,
-            )
-            console.print(f"Wrote rollback point to [bold green]{output_dir / 'latest-rollback-point.md'}[/bold green]")
-        started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        monotonic_started = time.monotonic()
-        checkout = Path(plan.repo_path)
-        result = kernel.run(plan.task, cwd=checkout, output_dir=output_dir, timeout_seconds=timeout_seconds,
-                            on_failure=prepare_edit_recovery(checkout, output_dir, name))
-    finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    elapsed_seconds = round(time.monotonic() - monotonic_started, 3)
-    run_result = SelfEvolutionRunResult(
-        command=result.command,
-        returncode=result.returncode,
-        task_path=result.task_path,
-        last_message_path=result.last_message_path,
-        result_path=result.result_path,
-        branch_name=plan.branch_name,
-        stdout_tail=result.stdout_tail,
-        stderr_tail=result.stderr_tail,
-        last_message=result.last_message,
-    )
-    provider_fields: dict[str, Any] = {f"{name}_cli": metadata, "provider_preflight": result.provider_preflight}
-    if name != "codex":
-        provider_fields["kernel"] = name
-    if isinstance(result, KimiCliRunResult):
-        provider_fields["session_id"] = result.session_id
-    receipt = {**asdict(run_result), **provider_fields}
-    for key in ("task_path", "last_message_path", "result_path"):
-        receipt[key] = str(receipt[key])
-    atomic_write_text(output_dir / "latest-self-evolution-run.json", json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-    current_head = run_controller_command(
-        ["git", "rev-parse", "--verify", "HEAD"],
-        cwd=Path(plan.repo_path),
-        command_runner=command_runner,
-    ).stdout.strip()
-    proposal_controls = [
-        proposal_manifest_control(proposal)
-        for proposal in plan.proposals
-        if str(proposal.get("proposal_id") or "").strip()
-    ]
-    report = build_replayable_validation_report(plan, proposal_controls)
-    manifest = {
-        "schema_version": 1,
-        "started_at": started_at,
-        "finished_at": finished_at,
-        "elapsed_seconds": elapsed_seconds,
-        "source_digest_id": plan.source_digest_id,
-        "source_digest_generated_at": plan.source_digest_generated_at,
-        "capability_theme_window": dict(plan.capability_theme_window),
-        "upstream_evidence_capability_step": dict(plan.upstream_evidence_capability_step),
-        "repo_path": plan.repo_path,
-        "branch_name": plan.branch_name,
-        "target_head": current_head,
-        "self_model_path": plan.self_model_path,
-        "returncode": run_result.returncode,
-        **provider_fields,
-        "task_path": str(run_result.task_path),
-        "last_message_path": str(run_result.last_message_path),
-        f"{name}_result_path": str(run_result.result_path),
-        "proposal_controls": proposal_controls,
-        "replayable_validation_report": report,
-        "validation_gates": _proposal_values(plan, "validation_gate"),
-        "proposal_ids": [control["proposal_id"] for control in proposal_controls],
-        "evidence_urls": report["evidence_urls"],
-    }
-    atomic_write_text(
-        output_dir / "latest-self-evolution-manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-    )
-    write_self_model_snapshot(
-        output_dir,
-        read_self_model_snapshot(Path(plan.repo_path), Path(plan.self_model_path)),
-        phase="after",
-    )
-    return run_result
+    with ExitStack() as owner:
+        with growth_provider_attempt(output_dir, name, metadata["model"], metadata.get("profile")):
+            if allow_dirty is not None or deferred is not None:
+                admin = run_controller_command(["git", "rev-parse", "--absolute-git-dir"], cwd=Path(plan.repo_path),
+                                               command_runner=command_runner, check=True)
+                owner.enter_context(claim_growth_checkout(Path(admin.stdout.rstrip("\r\n"))))
+            # Direct API callers supply a prepared branch. The CLI supplies its checkout policy.
+            def prepare_branch(receipt: Path | None = None) -> None:
+                prepare_self_evolution_branch(
+                    plan, output_dir=output_dir, allow_dirty=bool(allow_dirty), command_runner=command_runner,
+                    expected_head=deferred.request["base_head"] if deferred else "",
+                )
+                console.print(f"Wrote rollback point to [bold green]{output_dir / 'latest-rollback-point.md'}[/bold green]")
+                if deferred is not None and receipt is not None:
+                    deferred.record("started", checkout=plan.repo_path, branch=plan.branch_name, result_path=str(receipt.resolve()))
+
+            if allow_dirty is not None and deferred is None:
+                prepare_branch()
+            started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            monotonic_started = time.monotonic()
+            checkout = Path(plan.repo_path)
+            result = kernel.run(plan.task, cwd=checkout, output_dir=output_dir, timeout_seconds=timeout_seconds,
+                                on_failure=prepare_edit_recovery(checkout, output_dir, name),
+                                before_launch=prepare_branch if deferred else None)
+        finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        elapsed_seconds = round(time.monotonic() - monotonic_started, 3)
+        run_result = SelfEvolutionRunResult(
+            command=result.command,
+            returncode=result.returncode,
+            task_path=result.task_path,
+            last_message_path=result.last_message_path,
+            result_path=result.result_path,
+            branch_name=plan.branch_name,
+            stdout_tail=result.stdout_tail,
+            stderr_tail=result.stderr_tail,
+            last_message=result.last_message,
+        )
+        provider_fields: dict[str, Any] = {f"{name}_cli": metadata, "provider_preflight": result.provider_preflight}
+        if name != "codex":
+            provider_fields["kernel"] = name
+        if isinstance(result, KimiCliRunResult):
+            provider_fields["session_id"] = result.session_id
+        receipt = {**asdict(run_result), **provider_fields}
+        for key in ("task_path", "last_message_path", "result_path"):
+            receipt[key] = str(receipt[key])
+        atomic_write_text(output_dir / "latest-self-evolution-run.json", json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        current_head = run_controller_command(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=Path(plan.repo_path),
+            command_runner=command_runner,
+        ).stdout.strip()
+        proposal_controls = [
+            proposal_manifest_control(proposal)
+            for proposal in plan.proposals
+            if str(proposal.get("proposal_id") or "").strip()
+        ]
+        report = build_replayable_validation_report(plan, proposal_controls)
+        manifest = {
+            "schema_version": 1,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "elapsed_seconds": elapsed_seconds,
+            "source_digest_id": plan.source_digest_id,
+            "source_digest_generated_at": plan.source_digest_generated_at,
+            "capability_theme_window": dict(plan.capability_theme_window),
+            "upstream_evidence_capability_step": dict(plan.upstream_evidence_capability_step),
+            "repo_path": plan.repo_path,
+            "branch_name": plan.branch_name,
+            "target_head": current_head,
+            "self_model_path": plan.self_model_path,
+            "returncode": run_result.returncode,
+            **provider_fields,
+            "task_path": str(run_result.task_path),
+            "last_message_path": str(run_result.last_message_path),
+            f"{name}_result_path": str(run_result.result_path),
+            "proposal_controls": proposal_controls,
+            "replayable_validation_report": report,
+            "validation_gates": _proposal_values(plan, "validation_gate"),
+            "proposal_ids": [control["proposal_id"] for control in proposal_controls],
+            "evidence_urls": report["evidence_urls"],
+        }
+        atomic_write_text(
+            output_dir / "latest-self-evolution-manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        )
+        write_self_model_snapshot(
+            output_dir,
+            read_self_model_snapshot(Path(plan.repo_path), Path(plan.self_model_path)),
+            phase="after",
+        )
+        return run_result
 
 
 def run_controller_command(
@@ -3724,6 +3751,7 @@ def main(
     rebuild_memory: bool = typer.Option(False, "--rebuild-memory", help="Restore learned memory offline from published digests, then exit."),
     promotion_history: Path | None = typer.Option(None, "--promotion-history", exists=True, file_okay=False, help="Supervisor pass archive for ranking. Automatically discovered for the supervisor's growth directory."),
     recover_proposal_review: Path | None = typer.Option(None, "--recover-proposal-review", help="Recover proposals offline from a review that failed JSON parsing."),
+    resume_deferred: str | None = typer.Option(None, "--resume-deferred-plan", help="Run a saved billing-deferred plan by ID in mutation mode, using its original provider route."),
     token_env: str = typer.Option("GITHUB_TOKEN", "--token-env", help="Environment variable containing a GitHub token."),
     topics: str = typer.Option("", "--topics", help="Comma-separated relevance terms. Defaults to agent/workflow/test/security topics."),
     lookback_hours: int = typer.Option(24, "--lookback-hours", min=1, help="Hours to look back from each repository's last successful poll, or from now on its first poll."),
@@ -3752,6 +3780,10 @@ def main(
     extra_instruction: str = typer.Option("", "--extra-instruction", help="Additional instruction appended to the self-evolution task."),
 ) -> None:
     # fmt: on
+    if resume_deferred is not None and (
+        evolution_mode != "codex" or event_archive or rebuild_memory or recover_proposal_review is not None
+    ):
+        raise typer.BadParameter("--resume-deferred-plan requires --evolution-mode codex and a separate run from imports or recovery")
     if rebuild_memory or recover_proposal_review is not None:
         if event_archive or (rebuild_memory and recover_proposal_review is not None):
             raise typer.BadParameter("Choose one of --rebuild-memory, --recover-proposal-review or --event-archive")
@@ -3786,6 +3818,35 @@ def main(
         raise typer.BadParameter("--trend-order must be one of: asc, desc")
     if evolution_mode == "codex" and interval_seconds > 0:
         raise typer.BadParameter("--evolution-mode codex is one-shot; use a scheduler to launch separate runs")
+
+    options = dict(output_dir=output_dir, model=model, timeout_seconds=codex_timeout_seconds, allow_dirty=allow_dirty)
+    permissions = {}
+    if kernel == "grok":
+        permissions = dict(sandbox=normalize_grok_sandbox(sandbox),
+                           permission_mode="bypassPermissions" if bypass_approvals_and_sandbox else "dontAsk")
+        dispatch = partial(run_self_evolution_grok, **options, require_explicit_route=require_codex_route,
+                           sandbox=sandbox, permission_mode=permissions["permission_mode"])
+    elif kernel == "kimi":
+        dispatch = partial(run_self_evolution_kimi, **options, require_explicit_route=require_codex_route)
+    else:
+        permissions = dict(sandbox=sandbox, ignore_user_config=ignore_user_config,
+                           bypass_approvals_and_sandbox=bypass_approvals_and_sandbox)
+        dispatch = partial(run_self_evolution_codex, **options, require_codex_route=require_codex_route, profile=profile,
+                           approval_policy=approval_policy, **permissions,
+                           claude_sdk_permission_mode=claude_sdk_permission_mode,
+                           allow_claude_sdk_auto_permission_mode=allow_claude_sdk_auto_permission_mode)
+    route = {**growth_route(kernel, model, profile), "permissions": permissions}
+    if resume_deferred is not None:
+        try:
+            receipt = resume_deferred_plan(output_dir, resume_deferred, repo_path, route, dispatch)
+        except GrowthProviderDeferred as error:
+            typer.echo(str(error))
+            raise typer.Exit(75) from None
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(1) from None
+        typer.echo(f"Completed deferred plan {resume_deferred}. Run receipt {receipt}")
+        return
     topic_list = parse_comma_separated(topics) or list(DEFAULT_TOPICS)
     token = os.getenv(token_env)
     trend_config = None
@@ -3822,6 +3883,7 @@ def main(
         console.print(f"Updated memory at [bold green]{result.memory_path}[/bold green]")
         if evolution_mode == "digest":
             continue
+        base = clean_plan_base(repo_path) if evolution_mode == "codex" else None
         plan = build_self_evolution_plan(
             result.digest, repo_path=repo_path.resolve(), branch_prefix=branch_prefix, force=force_evolve,
             extra_instructions=extra_instruction, self_model_path=self_model_path,
@@ -3833,25 +3895,15 @@ def main(
         console.print(f"Wrote self-evolution plan to [bold green]{markdown_path}[/bold green]")
         if evolution_mode == "plan":
             continue
-        options = dict(output_dir=output_dir, model=model, timeout_seconds=codex_timeout_seconds, allow_dirty=allow_dirty)
         try:
-            if kernel == "grok":
-                run_result = run_self_evolution_grok(
-                    plan, **options, require_explicit_route=require_codex_route, sandbox=sandbox,
-                    permission_mode="bypassPermissions" if bypass_approvals_and_sandbox else "dontAsk",
-                )
-            elif kernel == "kimi":
-                run_result = run_self_evolution_kimi(plan, **options, require_explicit_route=require_codex_route)
-            else:
-                run_result = run_self_evolution_codex(
-                    plan, **options, require_codex_route=require_codex_route, profile=profile, sandbox=sandbox,
-                    claude_sdk_permission_mode=claude_sdk_permission_mode,
-                    allow_claude_sdk_auto_permission_mode=allow_claude_sdk_auto_permission_mode,
-                    approval_policy=approval_policy, ignore_user_config=ignore_user_config,
-                    bypass_approvals_and_sandbox=bypass_approvals_and_sandbox,
-                )
+            run_result = dispatch(plan)
         except GrowthProviderDeferred as error:
-            console.print(str(error), markup=False)
+            typer.echo(str(error))
+            try:
+                identifier = save_deferred_plan(output_dir, plan, route, base)
+                typer.echo(f"Resume this plan with --resume-deferred-plan {identifier}")
+            except (OSError, ValueError, subprocess.SubprocessError) as save_error:
+                typer.echo(f"Could not save a portable deferred plan. {save_error}", err=True)
             raise typer.Exit(75) from None
         console.print(
             f"{kernel.title()} kernel exited with {run_result.returncode}; last message: "

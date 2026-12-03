@@ -14,7 +14,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 from blackhole_agent.kernels.run_receipt import (
-    CliRunResult, FailureRecovery, capture_cli_exit, record_preflight, reserve_run_paths, tail_text,
+    BeforeLaunch, CliRunResult, FailureRecovery, capture_cli_exit, record_preflight, reserve_run_paths, tail_text,
 )
 from blackhole_agent.process_capture import run_captured_process
 
@@ -64,6 +64,7 @@ class GrokCliKernel:
         output_dir: Path,
         timeout_seconds: int = 3600,
         on_failure: FailureRecovery | None = None,
+        before_launch: BeforeLaunch | None = None,
     ) -> GrokCliRunResult:
         output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -74,6 +75,8 @@ class GrokCliKernel:
         record_preflight("grok", result_path, provider_preflight)
 
         command = build_grok_command(self.config, cwd=cwd, prompt_file=task_path)
+        if before_launch:
+            before_launch(result_path)
         returncode, timed_out, stdout, stderr = capture_cli_exit(
             command, self._command_runner, run_captured_process, cwd=cwd, timeout=timeout_seconds,
             utf8_runner=True, env=grok_launch_environment(),

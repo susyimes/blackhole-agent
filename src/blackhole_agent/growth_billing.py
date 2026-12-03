@@ -39,10 +39,13 @@ def _billing_refusal(result: CliRunResult) -> bool:
     return False
 
 
+def growth_route(kernel: str, model: str | None, profile: str | None) -> dict[str, str]:
+    return {"kernel": kernel, "model": model or "", "profile": (profile or "") if kernel == "codex" else ""}
+
+
 @contextmanager
 def growth_provider_attempt(output: Path, kernel: str, model: str | None, profile: str | None) -> Iterator[None]:
-    scope = {"kernel": kernel, "model": model or "", "profile": (profile or "") if kernel == "codex" else ""}
-    path = output / BILLING_DIRECTORY / (stable_hash(scope) + ".json")
+    path = output / BILLING_DIRECTORY / (stable_hash(growth_route(kernel, model, profile)) + ".json")
     with ExitStack() as stack:
         health = load_health_file(path)
         breaker = health.kernels.get(kernel)

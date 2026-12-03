@@ -8,6 +8,7 @@ from typing import Any, Callable
 from blackhole_agent.file_guard import atomic_write_text, json_text
 
 FailureRecovery = Callable[[Path], dict[str, str]]
+BeforeLaunch = Callable[[Path], None]
 # An injected runner may replace subprocess.run after the kernel was constructed.
 _DEFAULT_RUNNER = subprocess.run
 

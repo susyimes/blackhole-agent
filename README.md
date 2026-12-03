@@ -634,6 +634,24 @@ until then. A billing refusal without a recognized reset time starts with a
 six-hour cooldown and backs off to 24 hours on repeated refusals. At expiry one
 caller can try the route. Overlapping growth mutation requests receive code 75.
 
+When billing defers a mutation planned from a clean checkout, the command prints
+a deferred plan ID. Keep the growth output directory. A later poll can advance
+the cursor and replace the latest plan while the deferred task remains available.
+Use the printed ID, the same output directory and the original kernel, model,
+profile and permission settings to resume. For example, a Grok run can resume in a replacement
+checkout at the saved commit with this command.
+
+```powershell
+uv run blackhole --evolution-mode codex --kernel grok --model $model --resume-deferred-plan $id --output-dir $reports --repo-path $checkout
+```
+
+Resume uses the saved task and evidence. It skips GitHub polling and proposal generation. The record under
+`.provider-billing/plans/<id>.json` identifies the required commit and working
+directory within the repository. An open cooldown or a competing resume returns
+75. A completed retry prints the original run receipt. If the process stops
+during dispatch, the record identifies the checkout, branch and expected run
+receipt so the operator can inspect the work before deciding how to proceed.
+
 After a growth kernel times out or exits nonzero, open its timestamped run JSON
 in the growth output directory. If `edit_recovery.status` is `saved`, check out
 `edit_recovery.base_head` in a clean copy and run `git apply --index <patch-path>`

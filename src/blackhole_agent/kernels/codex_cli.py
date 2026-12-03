@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from blackhole_agent.kernels.run_receipt import (
-    CliRunResult, FailureRecovery, capture_cli_exit, record_preflight, reserve_run_paths, tail_text,
+    BeforeLaunch, CliRunResult, FailureRecovery, capture_cli_exit, record_preflight, reserve_run_paths, tail_text,
 )
 from blackhole_agent.process_capture import run_captured_process
 
@@ -173,6 +173,7 @@ class CodexCliKernel:
         output_dir: Path,
         timeout_seconds: int = 3600,
         on_failure: FailureRecovery | None = None,
+        before_launch: BeforeLaunch | None = None,
     ) -> CodexCliRunResult:
         output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -186,6 +187,8 @@ class CodexCliKernel:
             cwd=cwd,
             output_last_message=last_message_path,
         )
+        if before_launch:
+            before_launch(result_path)
         returncode, timed_out, stdout, stderr = capture_cli_exit(
             command, self._command_runner, run_captured_process, cwd=cwd, timeout=timeout_seconds, input=task,
         )
