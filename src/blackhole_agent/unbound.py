@@ -3314,17 +3314,36 @@ def storage_budget(
     console.print_json(data={key: result[key] for key in fields})
 
 
-@app.command("repair-checkout", help="Rebuild missing directory trees and files for a pinned Git checkout offline.")
-@app.command(help="Recover missing Git objects for a revision from registered local worktrees.")
-def repair_checkout_blobs(revision: str, repo_path: Path = typer.Option(Path("."), "--repo-path")) -> None:
+def _print_command_result(result: dict[str, Any], *, allow_skill_route: bool = True) -> None:
+    console.print_json(data=result)
+    if not result.get("ok") or (not allow_skill_route and result.get("used_skill_route_discovery")):
+        raise typer.Exit(1)
+
+
+def _report_git_repair(repair: Callable, *args: Any) -> None:
     try:
-        from blackhole_agent.checkout_repair import repair_checkout_blobs as repair
-        result = repair(repo_path, revision)
+        result = repair(*args)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         detail = (getattr(error, "stderr", None) or b"").decode(errors="replace").strip()
         result = {"ok": False, "error": detail or str(error)}
-    console.print_json(data=result)
-    raise typer.Exit(0 if result["ok"] else 1)
+    _print_command_result(result)
+    raise typer.Exit(0)
+
+
+@app.command("repair-checkout", help="Rebuild missing directory trees and files for a pinned Git checkout offline.")
+@app.command(help="Recover missing Git objects for a revision from registered local worktrees.")
+def repair_checkout_blobs(revision: str, repo_path: Path = typer.Option(Path("."), "--repo-path")) -> None:
+    from blackhole_agent.checkout_repair import repair_checkout_blobs as repair
+
+    _report_git_repair(repair, repo_path, revision)
+
+
+@app.command(help="Restore the full history of a pinned commit from a local Git backup.")
+def repair_history(commit: str, from_repo: Path = typer.Option(..., "--from-repo"),
+                   repo_path: Path = typer.Option(Path("."), "--repo-path")) -> None:
+    from blackhole_agent.checkout_repair import repair_history as repair
+
+    _report_git_repair(repair, repo_path, commit, from_repo)
 
 
 @app.command(help="Restore a reaped orphaned continuous loop after login or reboot.")
@@ -3630,6 +3649,27 @@ def stop(
     console.print(f"{state.status} {state.mission_id}")
 
 
+_ORIGIN_LINEAGE = typer.Option(None, "--lineage-path", help="Where to read/write origin-A lineage log JSON.")
+_LINEAGE_LOG = typer.Option(None, "--lineage-path", help="Where to read/write the append-only lineage log JSON.")
+_ORIGIN_BUNDLE = typer.Option(None, "--bundle-path", help="Where to write origin-A continuity bundle JSON.")
+_SOURCE_QUORUM = typer.Option(None, "--quorum-path", help="Where to write the source quorum bundle JSON.")
+_ASSURANCE_CAPABILITY = typer.Option("repo.import-health", "--id", help="Capability id for assurance ablation phase.")
+_WITH_CONTINUITY = typer.Option(False, "--with-continuity", help="Run full continuity inside the source quorum plane.")
+_NO_BYZANTINE = typer.Option(False, "--no-byzantine",
+                             help="Do not inject a Byzantine minority origin (honest-only quorum).")
+_NO_SYNTHETIC = typer.Option(False, "--no-synthetic",
+                             help="Do not inject synthetic drift when natural drift is absent.")
+
+
+@contextmanager
+def _report_command_errors(action: str) -> Iterator[None]:
+    try:
+        yield
+    except Exception as error:
+        console.print(f"{action} failed: {error}", style="red")
+        raise typer.Exit(1) from error
+
+
 @capability_app.command("seed", help="Install bootstrap capabilities into the durable ledger.")
 def capability_seed(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
@@ -3848,14 +3888,9 @@ def capability_demo(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(120, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Demo"):
         result = run_end_to_end_demo(repo_path.resolve(), timeout=timeout_seconds)
-    except Exception as error:
-        console.print(f"Demo failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -3869,9 +3904,7 @@ def capability_scout(
     path, ledger = ensure_seeded_ledger(root)
     result = scout_capability_gaps(ledger, repo_path=root)
     result["ledger_path"] = str(path)
-    console.print_json(data=result)
-    if not result.get("ok"):
-        raise typer.Exit(1)
+    _print_command_result(result)
 
 
 @capability_app.command(
@@ -4002,7 +4035,7 @@ def capability_grow(
     ),
     timeout_seconds: int = typer.Option(180, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Grow"):
         if budget > 1 and recipe_id:
             console.print(
                 "Grow with --budget>1 ignores --recipe-id and adapts across the frontier.",
@@ -4020,12 +4053,7 @@ def capability_grow(
                 timeout=timeout_seconds,
                 recipe_id=recipe_id or None,
             )
-    except Exception as error:
-        console.print(f"Grow failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4042,18 +4070,13 @@ def capability_integrity(
     ),
     timeout_seconds: int = typer.Option(120, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Integrity"):
         result = prove_ledger_integrity(
             repo_path.resolve(),
             timeout=timeout_seconds,
             limit=None if limit == 0 else limit,
         )
-    except Exception as error:
-        console.print(f"Integrity failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4066,16 +4089,11 @@ def capability_integrity(
 def capability_novelty(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
 ) -> None:
-    try:
+    with _report_command_errors("Novelty scout"):
         path, ledger = ensure_seeded_ledger(repo_path.resolve())
         result = scout_frontier_novelty(ledger, repo_path=repo_path.resolve())
         result["ledger_path"] = str(path)
-    except Exception as error:
-        console.print(f"Novelty scout failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4120,7 +4138,7 @@ def capability_benchmark(
     )
 
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Fitness benchmark"):
         if verify_only is not None:
             if (verify_only / "sweep-report.json").exists():
                 result = verify_sweep_report(verify_only)
@@ -4137,12 +4155,7 @@ def capability_benchmark(
             out = output_dir or (root / DEFAULT_ARTIFACT_DIR / stamp)
             result = write_benchmark_report(report, out)
             result["fitness"] = report["fitness"]
-    except Exception as error:
-        console.print(f"Fitness benchmark failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok"):
-        raise typer.Exit(1)
+    _print_command_result(result)
 
 
 @capability_app.command(
@@ -4174,7 +4187,7 @@ def capability_utility(
     )
 
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Utility plane"):
         if verify_only is not None:
             result = verify_utility_report(verify_only)
         else:
@@ -4184,12 +4197,7 @@ def capability_utility(
             result = write_utility_report(report, out)
             result["utility"] = report["utility"]
             result["used_skill_route_discovery"] = report["used_skill_route_discovery"]
-    except Exception as error:
-        console.print(f"Utility plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4248,9 +4256,7 @@ def capability_apply(
     ledger = load_ledger(default_ledger_path(root))
     registry = build_application_registry(ledger)
     result = run_application_task(task, registry)
-    console.print_json(data=result)
-    if not result.get("ok"):
-        raise typer.Exit(1)
+    _print_command_result(result)
 
 
 @capability_app.command(
@@ -4268,14 +4274,9 @@ def capability_distill(
         help="Hard-remove redundant synthesized stacks instead of only tagging them.",
     ),
 ) -> None:
-    try:
+    with _report_command_errors("Distill"):
         result = run_distill_ledger(repo_path.resolve(), remove=remove, only_synthesized=True)
-    except Exception as error:
-        console.print(f"Distill failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4301,7 +4302,7 @@ def capability_autonomic(
     ),
     timeout_seconds: int = typer.Option(180, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Autonomic cycle"):
         result = run_autonomic_cycle(
             repo_path.resolve(),
             budget=budget,
@@ -4309,12 +4310,7 @@ def capability_autonomic(
             integrity_limit=integrity_limit,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Autonomic cycle failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4326,17 +4322,12 @@ def capability_plan(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     max_steps: int = typer.Option(6, "--max-steps", min=1, help="Maximum program length."),
 ) -> None:
-    try:
+    with _report_command_errors("Plan"):
         path, ledger = ensure_seeded_ledger(repo_path.resolve())
         result = plan_capability_program(ledger, goal, max_steps=max_steps, prefer_primitives=True)
         result["ledger_path"] = str(path)
         result["used_skill_route_discovery"] = False
-    except Exception as error:
-        console.print(f"Plan failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok"):
-        raise typer.Exit(1)
+    _print_command_result(result)
 
 
 @capability_app.command(
@@ -4352,7 +4343,7 @@ def capability_program(
     prove_first: bool = typer.Option(False, "--prove-first", help="Prove each step before run."),
     timeout_seconds: int = typer.Option(120, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Program run"):
         ordered = [part.strip() for part in steps.split(",") if part.strip()] if steps.strip() else [
             "repo.import-health",
             "capability.ledger-inventory",
@@ -4364,12 +4355,7 @@ def capability_program(
             timeout=timeout_seconds,
             prove_first=prove_first,
         )
-    except Exception as error:
-        console.print(f"Program run failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4381,19 +4367,14 @@ def capability_second_wave(
     limit: int = typer.Option(8, "--limit", min=1, help="Max surfaces to absorb."),
     timeout_seconds: int = typer.Option(120, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Second-wave absorb"):
         result = absorb_second_wave_domains(
             repo_path.resolve(),
             prove=True,
             limit=limit,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Second-wave absorb failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4415,7 +4396,7 @@ def capability_mission_plane(
     no_absorb: bool = typer.Option(False, "--no-absorb", help="Skip second-wave absorption."),
     timeout_seconds: int = typer.Option(180, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Mission plane"):
         result = run_mission_plane(
             repo_path.resolve(),
             goal,
@@ -4424,12 +4405,7 @@ def capability_mission_plane(
             grow_budget=grow_budget,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Mission plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4452,19 +4428,14 @@ def capability_contract(
     ),
     timeout_seconds: int = typer.Option(120, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Outcome contract"):
         result = evaluate_outcome_contract(
             repo_path.resolve(),
             done_when,
             run_programs=run_programs,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Outcome contract failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
     if result.get("machine_checkable") and result.get("met") is not True:
         raise typer.Exit(2)
 
@@ -4498,7 +4469,7 @@ def capability_contract_plane(
     no_mission: bool = typer.Option(False, "--no-mission", help="Only evaluate contract (skip mission plane)."),
     timeout_seconds: int = typer.Option(180, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Contract plane"):
         result = run_contract_plane(
             repo_path.resolve(),
             goal,
@@ -4509,12 +4480,7 @@ def capability_contract_plane(
             run_mission=not no_mission,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Contract plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
     if result.get("machine_checkable") and result.get("met") is not True:
         raise typer.Exit(2)
 
@@ -4540,19 +4506,14 @@ def capability_ablate(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(90, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Ablation proof"):
         result = run_ablation_proof(
             repo_path.resolve(),
             capability_id=capability_id,
             dependent_id=dependent_id,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Ablation proof failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4577,7 +4538,7 @@ def capability_transfer(
     timeout_seconds: int = typer.Option(120, "--timeout-seconds", min=1),
     prove: bool = typer.Option(True, "--prove/--no-prove", help="Re-prove imported members."),
 ) -> None:
-    try:
+    with _report_command_errors("Transfer plane"):
         ordered = [part.strip() for part in roots.split(",") if part.strip()]
         result = run_transfer_plane(
             repo_path.resolve(),
@@ -4586,12 +4547,7 @@ def capability_transfer(
             timeout=timeout_seconds,
             prove_imported=prove,
         )
-    except Exception as error:
-        console.print(f"Transfer plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4612,19 +4568,14 @@ def capability_adversarial(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(90, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Adversarial contract"):
         result = run_adversarial_contract(
             repo_path.resolve(),
             positive_done_when=positive,
             timeout=timeout_seconds,
             run_programs=False,
         )
-    except Exception as error:
-        console.print(f"Adversarial contract failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4643,18 +4594,13 @@ def capability_assurance(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(120, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Assurance plane"):
         result = run_assurance_plane(
             repo_path.resolve(),
             capability_id=capability_id,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Assurance plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4680,7 +4626,7 @@ def capability_repair(
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(180, "--timeout-seconds", min=1),
 ) -> None:
-    try:
+    with _report_command_errors("Repair plane"):
         result = run_repair_plane(
             repo_path.resolve(),
             target_id=target_id,
@@ -4688,12 +4634,7 @@ def capability_repair(
             persist=True,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Repair plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4715,21 +4656,9 @@ def capability_actuate(
         "--done-when",
         help="Contract done_when predicates for inner execution phases.",
     ),
-    lineage_path: Path | None = typer.Option(
-        None,
-        "--lineage-path",
-        help="Where to read/write origin-A lineage log JSON.",
-    ),
-    bundle_path: Path | None = typer.Option(
-        None,
-        "--bundle-path",
-        help="Where to write origin-A continuity bundle JSON.",
-    ),
-    quorum_path: Path | None = typer.Option(
-        None,
-        "--quorum-path",
-        help="Where to write the source quorum bundle JSON.",
-    ),
+    lineage_path: Path | None = _ORIGIN_LINEAGE,
+    bundle_path: Path | None = _ORIGIN_BUNDLE,
+    quorum_path: Path | None = _SOURCE_QUORUM,
     finality_path: Path | None = typer.Option(
         None,
         "--finality-path",
@@ -4767,21 +4696,13 @@ def capability_actuate(
         "--no-finality",
         help="Reuse existing finality inside execution instead of running a fresh finality plane.",
     ),
-    with_continuity: bool = typer.Option(
-        False,
-        "--with-continuity",
-        help="Run full continuity inside the source quorum plane.",
-    ),
-    no_byzantine: bool = typer.Option(
-        False,
-        "--no-byzantine",
-        help="Do not inject a Byzantine minority origin (honest-only quorum).",
-    ),
+    with_continuity: bool = _WITH_CONTINUITY,
+    no_byzantine: bool = _NO_BYZANTINE,
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(600, "--timeout-seconds", min=1),
 ) -> None:
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Actuation plane"):
         result = run_actuation_plane(
             root,
             goal,
@@ -4802,12 +4723,7 @@ def capability_actuate(
             inject_byzantine=not no_byzantine,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Actuation plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4829,21 +4745,9 @@ def capability_execution(
         "--done-when",
         help="Contract done_when predicates for inner finality phases.",
     ),
-    lineage_path: Path | None = typer.Option(
-        None,
-        "--lineage-path",
-        help="Where to read/write origin-A lineage log JSON.",
-    ),
-    bundle_path: Path | None = typer.Option(
-        None,
-        "--bundle-path",
-        help="Where to write origin-A continuity bundle JSON.",
-    ),
-    quorum_path: Path | None = typer.Option(
-        None,
-        "--quorum-path",
-        help="Where to write the source quorum bundle JSON.",
-    ),
+    lineage_path: Path | None = _ORIGIN_LINEAGE,
+    bundle_path: Path | None = _ORIGIN_BUNDLE,
+    quorum_path: Path | None = _SOURCE_QUORUM,
     finality_path: Path | None = typer.Option(
         None,
         "--finality-path",
@@ -4865,21 +4769,13 @@ def capability_execution(
         "--no-finality",
         help="Reuse existing finality bundle path instead of running a fresh finality plane.",
     ),
-    with_continuity: bool = typer.Option(
-        False,
-        "--with-continuity",
-        help="Run full continuity inside the source quorum plane.",
-    ),
-    no_byzantine: bool = typer.Option(
-        False,
-        "--no-byzantine",
-        help="Do not inject a Byzantine minority origin (honest-only quorum).",
-    ),
+    with_continuity: bool = _WITH_CONTINUITY,
+    no_byzantine: bool = _NO_BYZANTINE,
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(560, "--timeout-seconds", min=1),
 ) -> None:
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Execution plane"):
         result = run_execution_plane(
             root,
             goal,
@@ -4897,12 +4793,7 @@ def capability_execution(
             inject_byzantine=not no_byzantine,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Execution plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -4924,21 +4815,9 @@ def capability_finality(
         "--done-when",
         help="Contract done_when predicates for inner quorum phases.",
     ),
-    lineage_path: Path | None = typer.Option(
-        None,
-        "--lineage-path",
-        help="Where to read/write origin-A lineage log JSON.",
-    ),
-    bundle_path: Path | None = typer.Option(
-        None,
-        "--bundle-path",
-        help="Where to write origin-A continuity bundle JSON.",
-    ),
-    quorum_path: Path | None = typer.Option(
-        None,
-        "--quorum-path",
-        help="Where to write the source quorum bundle JSON.",
-    ),
+    lineage_path: Path | None = _ORIGIN_LINEAGE,
+    bundle_path: Path | None = _ORIGIN_BUNDLE,
+    quorum_path: Path | None = _SOURCE_QUORUM,
     finality_path: Path | None = typer.Option(
         None,
         "--finality-path",
@@ -4955,21 +4834,13 @@ def capability_finality(
         "--no-quorum",
         help="Reuse existing quorum bundle path instead of running a fresh quorum plane.",
     ),
-    with_continuity: bool = typer.Option(
-        False,
-        "--with-continuity",
-        help="Run full continuity inside the source quorum plane.",
-    ),
-    no_byzantine: bool = typer.Option(
-        False,
-        "--no-byzantine",
-        help="Do not inject a Byzantine minority origin (honest-only quorum).",
-    ),
+    with_continuity: bool = _WITH_CONTINUITY,
+    no_byzantine: bool = _NO_BYZANTINE,
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(520, "--timeout-seconds", min=1),
 ) -> None:
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Finality plane"):
         result = run_finality_plane(
             root,
             goal,
@@ -4985,12 +4856,7 @@ def capability_finality(
             inject_byzantine=not no_byzantine,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Finality plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -5012,16 +4878,8 @@ def capability_quorum(
         "--done-when",
         help="Contract done_when predicates for inner continuity phases.",
     ),
-    lineage_path: Path | None = typer.Option(
-        None,
-        "--lineage-path",
-        help="Where to read/write origin-A lineage log JSON.",
-    ),
-    bundle_path: Path | None = typer.Option(
-        None,
-        "--bundle-path",
-        help="Where to write origin-A continuity bundle JSON.",
-    ),
+    lineage_path: Path | None = _ORIGIN_LINEAGE,
+    bundle_path: Path | None = _ORIGIN_BUNDLE,
     quorum_path: Path | None = typer.Option(
         None,
         "--quorum-path",
@@ -5037,21 +4895,13 @@ def capability_quorum(
         "--no-recon",
         help="Skip reconciliation inside continuity when continuity is enabled.",
     ),
-    no_synthetic: bool = typer.Option(
-        False,
-        "--no-synthetic",
-        help="Do not inject synthetic drift when natural drift is absent.",
-    ),
-    no_byzantine: bool = typer.Option(
-        False,
-        "--no-byzantine",
-        help="Do not inject a Byzantine minority origin (honest-only quorum).",
-    ),
+    no_synthetic: bool = _NO_SYNTHETIC,
+    no_byzantine: bool = _NO_BYZANTINE,
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(480, "--timeout-seconds", min=1),
 ) -> None:
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Quorum plane"):
         result = run_quorum_plane(
             root,
             goal,
@@ -5065,12 +4915,7 @@ def capability_quorum(
             inject_byzantine=not no_byzantine,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Quorum plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -5092,16 +4937,8 @@ def capability_federate(
         "--done-when",
         help="Contract done_when predicates for inner continuity phases.",
     ),
-    lineage_path: Path | None = typer.Option(
-        None,
-        "--lineage-path",
-        help="Where to read/write origin-A lineage log JSON.",
-    ),
-    bundle_path: Path | None = typer.Option(
-        None,
-        "--bundle-path",
-        help="Where to write origin-A continuity bundle JSON.",
-    ),
+    lineage_path: Path | None = _ORIGIN_LINEAGE,
+    bundle_path: Path | None = _ORIGIN_BUNDLE,
     federation_path: Path | None = typer.Option(
         None,
         "--federation-path",
@@ -5117,16 +4954,12 @@ def capability_federate(
         "--no-recon",
         help="Skip reconciliation inside continuity when continuity is enabled.",
     ),
-    no_synthetic: bool = typer.Option(
-        False,
-        "--no-synthetic",
-        help="Do not inject synthetic drift when natural drift is absent.",
-    ),
+    no_synthetic: bool = _NO_SYNTHETIC,
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(420, "--timeout-seconds", min=1),
 ) -> None:
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Federation plane"):
         result = run_federation_plane(
             root,
             goal,
@@ -5139,12 +4972,7 @@ def capability_federate(
             force_synthetic_drift=not no_synthetic,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Federation plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -5165,16 +4993,8 @@ def capability_continuity(
         "--done-when",
         help="Contract done_when predicates for inner reconciliation phases.",
     ),
-    capability_id: str = typer.Option(
-        "repo.import-health",
-        "--id",
-        help="Capability id for assurance ablation phase.",
-    ),
-    lineage_path: Path | None = typer.Option(
-        None,
-        "--lineage-path",
-        help="Where to read/write the append-only lineage log JSON.",
-    ),
+    capability_id: str = _ASSURANCE_CAPABILITY,
+    lineage_path: Path | None = _LINEAGE_LOG,
     certificate_path: Path | None = typer.Option(
         None,
         "--certificate-path",
@@ -5195,16 +5015,12 @@ def capability_continuity(
         "--no-recon",
         help="Reuse existing lineage without running reconciliation first.",
     ),
-    no_synthetic: bool = typer.Option(
-        False,
-        "--no-synthetic",
-        help="Do not inject synthetic drift when natural drift is absent.",
-    ),
+    no_synthetic: bool = _NO_SYNTHETIC,
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(360, "--timeout-seconds", min=1),
 ) -> None:
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Continuity plane"):
         result = run_continuity_plane(
             root,
             goal,
@@ -5220,12 +5036,7 @@ def capability_continuity(
             grow_budget=0,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Continuity plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -5246,16 +5057,8 @@ def capability_reconcile(
         "--done-when",
         help="Contract done_when predicates for inner sovereignty/lineage phases.",
     ),
-    capability_id: str = typer.Option(
-        "repo.import-health",
-        "--id",
-        help="Capability id for assurance ablation phase.",
-    ),
-    lineage_path: Path | None = typer.Option(
-        None,
-        "--lineage-path",
-        help="Where to read/write the append-only lineage log JSON.",
-    ),
+    capability_id: str = _ASSURANCE_CAPABILITY,
+    lineage_path: Path | None = _LINEAGE_LOG,
     certificate_path: Path | None = typer.Option(
         None,
         "--certificate-path",
@@ -5266,16 +5069,12 @@ def capability_reconcile(
         "--no-mission",
         help="Skip mission plane inside lineage/sovereignty phase.",
     ),
-    no_synthetic: bool = typer.Option(
-        False,
-        "--no-synthetic",
-        help="Do not inject synthetic drift when natural drift is absent.",
-    ),
+    no_synthetic: bool = _NO_SYNTHETIC,
     repo_path: Path = typer.Option(Path("."), "--repo-path", help="Repository root."),
     timeout_seconds: int = typer.Option(300, "--timeout-seconds", min=1),
 ) -> None:
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Reconciliation plane"):
         result = run_reconciliation_plane(
             root,
             goal,
@@ -5289,12 +5088,7 @@ def capability_reconcile(
             grow_budget=0,
             timeout=timeout_seconds,
         )
-    except Exception as error:
-        console.print(f"Reconciliation plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -5315,16 +5109,8 @@ def capability_lineage(
         "--done-when",
         help="Contract done_when predicates for the sovereignty phase.",
     ),
-    capability_id: str = typer.Option(
-        "repo.import-health",
-        "--id",
-        help="Capability id for assurance ablation phase.",
-    ),
-    lineage_path: Path | None = typer.Option(
-        None,
-        "--lineage-path",
-        help="Where to read/write the append-only lineage log JSON.",
-    ),
+    capability_id: str = _ASSURANCE_CAPABILITY,
+    lineage_path: Path | None = _LINEAGE_LOG,
     certificate_path: Path | None = typer.Option(
         None,
         "--certificate-path",
@@ -5344,7 +5130,7 @@ def capability_lineage(
     timeout_seconds: int = typer.Option(240, "--timeout-seconds", min=1),
 ) -> None:
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Lineage plane"):
         if verify_only is not None:
             log = load_lineage_log(verify_only.resolve())
             chain = verify_lineage_chain(log)
@@ -5382,12 +5168,7 @@ def capability_lineage(
                 grow_budget=0,
                 timeout=timeout_seconds,
             )
-    except Exception as error:
-        console.print(f"Lineage plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 @capability_app.command(
@@ -5408,11 +5189,7 @@ def capability_sovereignty(
         "--done-when",
         help="Contract done_when predicates (defaults to a lean health contract).",
     ),
-    capability_id: str = typer.Option(
-        "repo.import-health",
-        "--id",
-        help="Capability id for assurance ablation phase.",
-    ),
+    capability_id: str = _ASSURANCE_CAPABILITY,
     certificate_path: Path | None = typer.Option(
         None,
         "--certificate-path",
@@ -5432,7 +5209,7 @@ def capability_sovereignty(
     timeout_seconds: int = typer.Option(180, "--timeout-seconds", min=1),
 ) -> None:
     root = repo_path.resolve()
-    try:
+    with _report_command_errors("Sovereignty plane"):
         if verify_only is not None:
             result = verify_sovereignty_certificate(
                 verify_only.resolve(),
@@ -5452,12 +5229,7 @@ def capability_sovereignty(
                 grow_budget=0,
                 timeout=timeout_seconds,
             )
-    except Exception as error:
-        console.print(f"Sovereignty plane failed: {error}", style="red")
-        raise typer.Exit(1) from error
-    console.print_json(data=result)
-    if not result.get("ok") or result.get("used_skill_route_discovery"):
-        raise typer.Exit(1)
+    _print_command_result(result, allow_skill_route=False)
 
 
 if __name__ == "__main__":

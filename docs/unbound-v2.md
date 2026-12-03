@@ -443,6 +443,22 @@ and `ident` conversions. The command disables external filters and supports the
 a retry and reports outstanding tree IDs or blob paths. After exit code 0,
 retry mission creation at the same commit.
 
+To recover a release and its ancestry from a local backup, give the full commit
+ID and the path to a Git repository. A bare mirror or a working clone can serve
+as the backup.
+
+```bash
+blackhole-unbound repair-history <full-commit-id> --from-repo /backups/project.git --repo-path .
+```
+
+The command follows every merge parent and restores the missing commits, trees
+and file versions as one verified pack. An incomplete backup returns exit 1
+before installation. Repeating a completed repair reports `restored_objects: 0`. A shared
+clone also receives local copies of the objects it borrowed for this history.
+The operator's refs, index and working files stay in place. The backup can then
+be disconnected. The pack receives Git's strict object and link checks.
+[Git pack verification](https://git-scm.com/docs/git-index-pack)
+
 Worktree creation uses a dedicated 15-minute setup timeout. If Git reports a
 timeout after leaving the expected branch, commit, and clean tracked checkout,
 the mission continues from that verified worktree. Any genuine creation failure

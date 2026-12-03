@@ -1,6 +1,7 @@
-"""Recover a pinned Git checkout from registered indexes and working files."""
+"""Recover pinned Git objects from registered worktrees or an independent local repository."""
 
 import os
+import re
 import subprocess
 import tempfile
 from collections.abc import Iterator
@@ -41,13 +42,85 @@ def _indexes(repo: Path, objects: Path, env: dict[str, str]) -> Iterator[IndexEn
             continue  # A removed or unreadable donor does not preclude another one.
 
 
-def _install(repo: Path, oids: list[str], quarantine: dict[str, str], env: dict[str, str]) -> None:
-    if oids:
-        with tempfile.TemporaryFile() as pack:
-            _git(repo, "pack-objects", "--stdout", env=quarantine, stdout=pack,
-                 input="".join(f"{oid}\n" for oid in oids).encode("ascii"))
+def _alternates(*paths: Path) -> str:
+    # Git's C-quoted paths can represent non-ASCII bytes and literal path-list separators.
+    return os.pathsep.join('"' + "".join(f"\\{byte:03o}" for byte in os.fsencode(path)) + '"' for path in paths)
+
+
+def _missing_objects(repo: Path, env: dict[str, str], *, input: bytes | None = None,
+                     stdin: BinaryIO | None = None) -> list[str]:
+    with tempfile.TemporaryFile() as checked:
+        _git(repo, "cat-file", "--batch-check=%(objectname)", input=input, stdin=stdin, stdout=checked, env=env)
+        checked.seek(0)
+        return sorted(row.split()[0].decode("ascii") for row in checked if row.endswith(b" missing\n"))
+
+
+def _missing_history(repo: Path, objects: Path, inventory: BinaryIO, env: dict[str, str]) -> list[str]:
+    inventory.seek(0)
+    if not (objects / "info/alternates").is_file():
+        return _missing_objects(repo, env, stdin=inventory)
+    # A shared clone can read borrowed objects today and lose them when the backup disconnects.
+    needed = {row.rstrip() for row in inventory}
+    for fan in objects.iterdir():
+        if re.fullmatch("[0-9a-f]{2}", fan.name) and fan.is_dir():
+            needed.difference_update(os.fsencode(fan.name + entry.name) for entry in fan.iterdir() if entry.is_file())
+    for index in (objects / "pack").glob("*.idx"):
+        if index.with_suffix(".pack").is_file():
+            with index.open("rb") as stream, tempfile.TemporaryFile() as listing:
+                _git(repo, "show-index", stdin=stream, stdout=listing, env=env)
+                listing.seek(0)
+                needed.difference_update(row.split()[1] for row in listing)
+    return sorted(oid.decode("ascii") for oid in needed)
+
+
+def _install(repo: Path, oids: list[str], source: dict[str, str], env: dict[str, str], *, strict: bool = False) -> None:
+    if not oids:
+        return
+    with tempfile.TemporaryDirectory(prefix="blackhole-repair-pack-") as directory:
+        path = Path(directory) / "objects.pack"
+        with path.open("w+b") as pack:
+            _git(repo, "pack-objects", "--stdout", input="".join(f"{oid}\n" for oid in oids).encode("ascii"),
+                 stdout=pack, env=source)
+            # Compute the IDs from the pack bytes before publishing anything to the recipient.
+            checks = ["--strict"] if strict else []  # A worktree repair may legitimately restore only part of a tree.
+            _git(repo, "index-pack", *checks, str(path), env=env)
+            with path.with_suffix(".idx").open("rb") as index:
+                listing = _git(repo, "show-index", stdin=index, env=env)
+            if {row.split()[1].decode("ascii") for row in listing.splitlines()} != set(oids):
+                raise ValueError("Recovered pack does not contain exactly the requested object IDs")
             pack.seek(0)
-            _git(repo, "unpack-objects", "-q", stdin=pack, env=env)
+            _git(repo, "index-pack", "--stdin", *checks, stdin=pack, env=env)
+
+
+def repair_history(repo: Path, pin: str, donor: Path) -> dict:
+    """Install only the missing objects reachable from an exact commit, including all parents."""
+    env = local_object_env()
+    object_format = _git(repo, "rev-parse", "--show-object-format", env=env).decode().strip()
+    if _git(donor, "rev-parse", "--show-object-format", env=env).decode().strip() != object_format:
+        raise ValueError("Backup and destination use different Git object formats")
+    width = {"sha1": 40, "sha256": 64}[object_format]
+    if len(pin) != width or not re.fullmatch("[0-9a-fA-F]+", pin):
+        raise ValueError(f"Supply the full {width}-digit Git commit ID")
+    pin = pin.lower()
+    objects, backup = _object_dir(repo, env), _object_dir(donor, env)
+    with tempfile.TemporaryDirectory(prefix="blackhole-history-") as directory, tempfile.TemporaryFile() as inventory:
+        # Walk objects without either repository's refs, shallow boundaries, grafts or commit-graph caches.
+        view = Path(directory)
+        walk = {**env, "GIT_ALTERNATE_OBJECT_DIRECTORIES": _alternates(objects, backup)}
+        for key in ("GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"):
+            walk.pop(key, None)
+        _git(view, "init", "--quiet", "--bare", "--template=", f"--object-format={object_format}", env=env)
+        if _git(view, "cat-file", "-t", pin, env=walk).strip() != b"commit":
+            raise ValueError("The supplied object is not a commit")
+        _git(view, "-c", "core.commitGraph=false", "rev-list", "--objects", "--no-object-names",
+             "--missing=print", pin, "--", env=walk, stdout=inventory)
+        inventory.seek(0)
+        gaps = [row[1:].strip().decode("ascii") for row in inventory if row.startswith(b"?")]
+        if gaps:
+            return {"ok": False, "commit": pin, "unavailable_objects": gaps, "restored_objects": 0}
+        missing = _missing_history(repo, objects, inventory, env)
+    _install(repo, missing, dict(env, GIT_ALTERNATE_OBJECT_DIRECTORIES=_alternates(backup)), env, strict=True)
+    return {"ok": True, "commit": pin, "restored_objects": len(missing)}
 
 
 def _rebuild_trees(repo: Path, commit: str, indexes: Iterator[IndexEntries], scratch: Path, quarantine: dict[str, str],
@@ -65,11 +138,7 @@ def _rebuild_trees(repo: Path, commit: str, indexes: Iterator[IndexEntries], scr
                 continue
     # Quarantine can contain unrelated staged trees. Export only missing IDs reachable from the pinned commit.
     reachable, _ = checkout_tree_inventory(repo, commit, quarantine)
-    original_objects = _git(repo, "cat-file", "--batch-check=%(objecttype)", env=env,
-                            input="".join(f"{oid}\n" for oid in reachable).encode("ascii")).decode("ascii")
-    restored = sorted(row.split()[0] for row in original_objects.splitlines() if row.endswith(" missing"))
-    _install(repo, restored, quarantine, env)
-    return restored
+    return _missing_objects(repo, env, input="".join(f"{oid}\n" for oid in reachable).encode("ascii"))
 
 
 def _recover_worktree(worktree: Path, entries: list[bytes], wanted: set[str], recovered: dict[str, dict[str, str]],
@@ -118,14 +187,11 @@ def repair_checkout_blobs(repo: Path, revision: str) -> dict:
         with tempfile.TemporaryDirectory(prefix="blackhole-blob-repair-") as directory:
             scratch = Path(directory)
             (scratch / "objects").mkdir()
-            # Git's C-quoted search path accepts octal bytes, including literal path-list separators.
-            alternate = '"' + "".join(f"\\{byte:03o}" for byte in os.fsencode(objects)) + '"'
             quarantine = {**env, "GIT_OBJECT_DIRECTORY": str(scratch / "objects"),
-                          "GIT_ALTERNATE_OBJECT_DIRECTORIES": alternate}
+                          "GIT_ALTERNATE_OBJECT_DIRECTORIES": _alternates(objects)}
             if trees:
                 restored = _rebuild_trees(repo, commit, _indexes(repo, objects, env), scratch, quarantine, env)
-                if restored:
-                    trees, missing = checkout_gaps(repo, commit, env)
+                _, missing = checkout_gaps(repo, commit, quarantine)
             if missing:
                 wanted = set(missing.values())
                 for worktree, entries in _indexes(repo, objects, env):
@@ -135,8 +201,8 @@ def repair_checkout_blobs(repo: Path, revision: str) -> dict:
                         continue
                     if wanted == recovered.keys():
                         break
-                _install(repo, list(recovered), quarantine, env)
-                trees, missing = checkout_gaps(repo, commit, env)
+            _install(repo, [*restored, *recovered], quarantine, env)
+            trees, missing = checkout_gaps(repo, commit, env)
         for oid in missing.values():
             recovered.pop(oid, None)
     return {"ok": not (trees or missing), "commit": commit, "recovered": recovered, "unavailable_blobs": missing,
