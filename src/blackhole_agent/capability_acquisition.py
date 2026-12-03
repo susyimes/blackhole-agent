@@ -435,6 +435,7 @@ _NODE_ADAPTER_TEMPLATE = '''// Synthesized acquisition adapter: JSON state in, J
 // Do not hand-edit: the vendored tree digest seals this file.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {{ fileURLToPath, pathToFileURL }} from "node:url";
 
@@ -442,25 +443,27 @@ const CONFIG = {config};
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const extras = CONFIG.extra_paths || [];
-const nmDir = path.join(ROOT, "node_modules");
-const created = [];
-const nmExisted = fs.existsSync(nmDir);
-function destFor(extra) {{
+let work = null;
+function modulePath(root, extra) {{
   const parts = String(extra).split(/[\\\\/]/).filter(Boolean);
   const idx = parts.indexOf(".forage-deps");
   const rest = idx >= 0 ? parts.slice(idx + 1) : parts.slice(-1);
-  return path.join(nmDir, ...rest);
+  return path.join(root, "node_modules", ...rest);
 }}
 try {{
-  for (const extra of extras) {{
-    const src = path.join(ROOT, extra);
-    const dest = destFor(extra);
-    if (!fs.existsSync(src) || fs.existsSync(dest)) {{
-      continue;
+  if (extras.some(extra => !fs.existsSync(modulePath(ROOT, extra)))) {{
+    // Build the Node import tree in private scratch. The installed package is read-only.
+    work = fs.mkdtempSync(path.join(os.tmpdir(), "bh-node-"));
+    fs.cpSync(ROOT, work, {{
+      recursive: true, filter: src => src !== path.join(ROOT, ".forage-deps")
+    }});
+    for (const extra of extras) {{
+      const dest = modulePath(work, extra);
+      if (!fs.existsSync(dest)) {{
+        fs.mkdirSync(path.dirname(dest), {{ recursive: true }});
+        fs.cpSync(path.join(ROOT, extra), dest, {{ recursive: true }});
+      }}
     }}
-    fs.mkdirSync(path.dirname(dest), {{ recursive: true }});
-    fs.cpSync(src, dest, {{ recursive: true }});
-    created.push(dest);
   }}
   function resolvePath(root, dotted) {{
     let current = root;
@@ -502,7 +505,7 @@ try {{
     }}
     return null;
   }}
-  const moduleUrl = pathToFileURL(path.join(ROOT, CONFIG.entry));
+  const moduleUrl = pathToFileURL(path.join(work || ROOT, CONFIG.entry));
   const mod = await import(moduleUrl);
   const dotted = String(CONFIG.callable_name).includes(".");
   let target = resolvePath(mod, CONFIG.callable_name);
@@ -580,19 +583,8 @@ try {{
     process.stdout.write(JSON.stringify({{ [CONFIG.provides]: result }}));
   }}
 }} finally {{
-  for (const dest of created.reverse()) {{
-    try {{
-      fs.rmSync(dest, {{ recursive: true, force: true }});
-    }} catch {{
-      /* ignore */
-    }}
-  }}
-  if (!nmExisted && fs.existsSync(nmDir)) {{
-    try {{
-      fs.rmSync(nmDir, {{ recursive: true, force: true }});
-    }} catch {{
-      /* ignore */
-    }}
+  if (work) {{
+    fs.rmSync(work, {{ recursive: true, force: true }});
   }}
 }}
 '''
@@ -791,7 +783,9 @@ def _run_probe(
     return {"ok": True, "fragment": fragment}
 
 
-def synthesize_acquisition(spec: AcquisitionSpec, staging_root: Path) -> dict[str, Any]:
+def synthesize_acquisition(
+    spec: AcquisitionSpec, staging_root: Path, *, repo_root: Path | None = None,
+) -> dict[str, Any]:
     """Synthesize a cooperative tool tree from an uncooperative package.
 
     Stages the source, writes the generic adapter, executes every probe to
@@ -812,7 +806,7 @@ def synthesize_acquisition(spec: AcquisitionSpec, staging_root: Path) -> dict[st
     if spec.extra_paths:
         from blackhole_agent.capability_foraging import close_runtime_dependencies
 
-        closed = close_runtime_dependencies(staged_dir, runtime=spec.runtime)
+        closed = close_runtime_dependencies(staged_dir, runtime=spec.runtime, repo_root=repo_root)
         missing = [path for path in spec.extra_paths if not (staged_dir / path).exists()]
         if missing:
             return {
@@ -902,7 +896,7 @@ def acquire_capability(
 
     repo_root = resolve_repo_root(repo_root)
     with tempfile.TemporaryDirectory(prefix="bh-acq-", ignore_cleanup_errors=True) as tmp:
-        synthesis = synthesize_acquisition(spec, Path(tmp))
+        synthesis = synthesize_acquisition(spec, Path(tmp), repo_root=repo_root)
         if not synthesis["ok"]:
             return synthesis
         absorption = absorb_external_capability(

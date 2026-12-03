@@ -419,7 +419,7 @@ def _terminate_owned_tree(process: subprocess.Popen, job=None) -> str:
 
 
 def _resolve_sandbox_command(command: list[str] | str) -> list[str] | str:
-    """Prefer the base interpreter so the sandbox does not need venv trampolines."""
+    """Select the interpreter before starting the tool in its restricted working directory."""
 
     if isinstance(command, str):
         return command
@@ -434,6 +434,13 @@ def _resolve_sandbox_command(command: list[str] | str) -> list[str] | str:
         same_exe = False
     if name in aliases or same_exe:
         parts[0] = getattr(sys, "_base_executable", None) or sys.executable
+    elif os.name == "nt" and parts[0].lower() in {"node", "node.exe"}:
+        # Resolve in the controller before entering the tool directory. Keep Node's
+        # module loader on its granted paths instead of realpath-walking the drive.
+        executable = shutil.which("node.exe")
+        if executable is None:
+            raise FileNotFoundError("node.exe is missing from PATH")
+        parts[:1] = [executable, "--preserve-symlinks-main", "--preserve-symlinks"]
     return parts
 
 
@@ -675,7 +682,8 @@ def run_captured_process(
                 Path(scratch),
                 rw_roots=sandbox_rw_roots,
             )
-            if isinstance(spawn_command, list) and spawn_command:
+            # Only an explicitly located executable contributes a filesystem grant.
+            if isinstance(spawn_command, list) and spawn_command and Path(command[0]).is_absolute():
                 exe_parent = Path(spawn_command[0]).resolve().parent
                 exe_key = str(exe_parent).lower() if os.name == "nt" else str(exe_parent)
                 existing_rx = {p.lower() if os.name == "nt" else p for p in sandbox_payload["rx_paths"]}

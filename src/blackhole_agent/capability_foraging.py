@@ -30,7 +30,7 @@ import sysconfig
 import tarfile
 import tempfile
 import zlib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote
 
@@ -232,166 +232,8 @@ PYTHON_NESTED_CLASS_DEPTH_PREFIXES: tuple[str, ...] = (
     "python_octoquinquaginticentuple_nested_namespace_class",
     "python_novemquinquaginticentuple_nested_namespace_class",
 )
-PYTHON_NESTED_FUNCTION_DEPTH_PREFIXES: tuple[str, ...] = (
-    "python_nested_namespace_function",
-    "python_deep_nested_namespace_function",
-    "python_triple_nested_namespace_function",
-    "python_quadruple_nested_namespace_function",
-    "python_quintuple_nested_namespace_function",
-    "python_sextuple_nested_namespace_function",
-    "python_septuple_nested_namespace_function",
-    "python_octuple_nested_namespace_function",
-    "python_nonuple_nested_namespace_function",
-    "python_decuple_nested_namespace_function",
-    "python_undecuple_nested_namespace_function",
-    "python_duodecuple_nested_namespace_function",
-    "python_tredecuple_nested_namespace_function",
-    "python_quattuordecuple_nested_namespace_function",
-    "python_quindecuple_nested_namespace_function",
-    "python_sexdecuple_nested_namespace_function",
-    "python_septendecuple_nested_namespace_function",
-    "python_octodecuple_nested_namespace_function",
-    "python_novemdecuple_nested_namespace_function",
-    "python_vigintuple_nested_namespace_function",
-    "python_unvigintuple_nested_namespace_function",
-    "python_duovigintuple_nested_namespace_function",
-    "python_trevigintuple_nested_namespace_function",
-    "python_quattuorvigintuple_nested_namespace_function",
-    "python_quinvigintuple_nested_namespace_function",
-    "python_sexvigintuple_nested_namespace_function",
-    "python_septemvigintuple_nested_namespace_function",
-    "python_octovigintuple_nested_namespace_function",
-    "python_novemvigintuple_nested_namespace_function",
-    "python_trigintuple_nested_namespace_function",
-    "python_untrigintuple_nested_namespace_function",
-    "python_duotrigintuple_nested_namespace_function",
-    "python_tretrigintuple_nested_namespace_function",
-    "python_quattuortrigintuple_nested_namespace_function",
-    "python_quintrigintuple_nested_namespace_function",
-    "python_sextrigintuple_nested_namespace_function",
-    "python_septemtrigintuple_nested_namespace_function",
-    "python_octotrigintuple_nested_namespace_function",
-    "python_novemtrigintuple_nested_namespace_function",
-    "python_quadragintuple_nested_namespace_function",
-    "python_unquadragintuple_nested_namespace_function",
-    "python_duoquadragintuple_nested_namespace_function",
-    "python_trequadragintuple_nested_namespace_function",
-    "python_quattuorquadragintuple_nested_namespace_function",
-    "python_quinquadragintuple_nested_namespace_function",
-    "python_sexquadragintuple_nested_namespace_function",
-    "python_septemquadragintuple_nested_namespace_function",
-    "python_octoquadragintuple_nested_namespace_function",
-    "python_novemquadragintuple_nested_namespace_function",
-    "python_quinquagintuple_nested_namespace_function",
-    "python_unquinquagintuple_nested_namespace_function",
-    "python_duoquinquagintuple_nested_namespace_function",
-    "python_trequinquagintuple_nested_namespace_function",
-    "python_quattuorquinquagintuple_nested_namespace_function",
-    "python_quinquinquagintuple_nested_namespace_function",
-    "python_sexquinquagintuple_nested_namespace_function",
-    "python_septemquinquagintuple_nested_namespace_function",
-    "python_octoquinquagintuple_nested_namespace_function",
-    "python_novemquinquagintuple_nested_namespace_function",
-    "python_sexagintuple_nested_namespace_function",
-    "python_unsexagintuple_nested_namespace_function",
-    "python_duosexagintuple_nested_namespace_function",
-    "python_tresexagintuple_nested_namespace_function",
-    "python_quattuorsexagintuple_nested_namespace_function",
-    "python_quinsexagintuple_nested_namespace_function",
-    "python_sexsexagintuple_nested_namespace_function",
-    "python_septemsexagintuple_nested_namespace_function",
-    "python_octosexagintuple_nested_namespace_function",
-    "python_novemsexagintuple_nested_namespace_function",
-    "python_septuagintuple_nested_namespace_function",
-    "python_unseptuagintuple_nested_namespace_function",
-    "python_duoseptuagintuple_nested_namespace_function",
-    "python_treseptuagintuple_nested_namespace_function",
-    "python_quattuorseptuagintuple_nested_namespace_function",
-    "python_quinseptuagintuple_nested_namespace_function",
-    "python_sexseptuagintuple_nested_namespace_function",
-    "python_septenseptuagintuple_nested_namespace_function",
-    "python_octoseptuagintuple_nested_namespace_function",
-    "python_novemseptuagintuple_nested_namespace_function",
-    "python_octogintuple_nested_namespace_function",
-    "python_unoctogintuple_nested_namespace_function",
-    "python_duooctogintuple_nested_namespace_function",
-    "python_treoctogintuple_nested_namespace_function",
-    "python_quattuoroctogintuple_nested_namespace_function",
-    "python_quinoctogintuple_nested_namespace_function",
-    "python_sexoctogintuple_nested_namespace_function",
-    "python_septemoctogintuple_nested_namespace_function",
-    "python_octooctogintuple_nested_namespace_function",
-    "python_novemoctogintuple_nested_namespace_function",
-    "python_nonagintuple_nested_namespace_function",
-    "python_unnonagintuple_nested_namespace_function",
-    "python_duononagintuple_nested_namespace_function",
-    "python_trenonagintuple_nested_namespace_function",
-    "python_quattuornonagintuple_nested_namespace_function",
-    "python_quinnonagintuple_nested_namespace_function",
-    "python_sexnonagintuple_nested_namespace_function",
-    "python_septemnonagintuple_nested_namespace_function",
-    "python_octononagintuple_nested_namespace_function",
-    "python_novemnonagintuple_nested_namespace_function",
-    "python_centuple_nested_namespace_function",
-    "python_uncentuple_nested_namespace_function",
-    "python_duocentuple_nested_namespace_function",
-    "python_trecentuple_nested_namespace_function",
-    "python_quattuorcentuple_nested_namespace_function",
-    "python_quincentuple_nested_namespace_function",
-    "python_sexcentuple_nested_namespace_function",
-    "python_septencentuple_nested_namespace_function",
-    "python_octocentuple_nested_namespace_function",
-    "python_novemcentuple_nested_namespace_function",
-    "python_decicentuple_nested_namespace_function",
-    "python_undecicentuple_nested_namespace_function",
-    "python_duodecicentuple_nested_namespace_function",
-    "python_tredecicentuple_nested_namespace_function",
-    "python_quattuordecicentuple_nested_namespace_function",
-    "python_quindecicentuple_nested_namespace_function",
-    "python_sexdecicentuple_nested_namespace_function",
-    "python_septendecicentuple_nested_namespace_function",
-    "python_octodecicentuple_nested_namespace_function",
-    "python_novemdecicentuple_nested_namespace_function",
-    "python_viginticentuple_nested_namespace_function",
-    "python_unviginticentuple_nested_namespace_function",
-    "python_duoviginticentuple_nested_namespace_function",
-    "python_treviginticentuple_nested_namespace_function",
-    "python_quattuorviginticentuple_nested_namespace_function",
-    "python_quinviginticentuple_nested_namespace_function",
-    "python_sexviginticentuple_nested_namespace_function",
-    "python_septemviginticentuple_nested_namespace_function",
-    "python_octoviginticentuple_nested_namespace_function",
-    "python_novemviginticentuple_nested_namespace_function",
-    "python_triginticentuple_nested_namespace_function",
-    "python_untriginticentuple_nested_namespace_function",
-    "python_duotriginticentuple_nested_namespace_function",
-    "python_tretriginticentuple_nested_namespace_function",
-    "python_quattuortriginticentuple_nested_namespace_function",
-    "python_quintriginticentuple_nested_namespace_function",
-    "python_sextriginticentuple_nested_namespace_function",
-    "python_septemtriginticentuple_nested_namespace_function",
-    "python_octotriginticentuple_nested_namespace_function",
-    "python_novemtriginticentuple_nested_namespace_function",
-    "python_quadraginticentuple_nested_namespace_function",
-    "python_unquadraginticentuple_nested_namespace_function",
-    "python_duoquadraginticentuple_nested_namespace_function",
-    "python_trequadraginticentuple_nested_namespace_function",
-    "python_quattuorquadraginticentuple_nested_namespace_function",
-    "python_quinquadraginticentuple_nested_namespace_function",
-    "python_sexquadraginticentuple_nested_namespace_function",
-    "python_septemquadraginticentuple_nested_namespace_function",
-    "python_octoquadraginticentuple_nested_namespace_function",
-    "python_novemquadraginticentuple_nested_namespace_function",
-    "python_quinquaginticentuple_nested_namespace_function",
-    "python_unquinquaginticentuple_nested_namespace_function",
-    "python_duoquinquaginticentuple_nested_namespace_function",
-    "python_trequinquaginticentuple_nested_namespace_function",
-    "python_quattuorquinquaginticentuple_nested_namespace_function",
-    "python_quinquinquaginticentuple_nested_namespace_function",
-    "python_sexquinquaginticentuple_nested_namespace_function",
-    "python_septemquinquaginticentuple_nested_namespace_function",
-    "python_octoquinquaginticentuple_nested_namespace_function",
-    "python_novemquinquaginticentuple_nested_namespace_function",
+PYTHON_NESTED_FUNCTION_DEPTH_PREFIXES = tuple(
+    prefix.removesuffix("_class") + "_function" for prefix in PYTHON_NESTED_CLASS_DEPTH_PREFIXES[1:]
 )
 
 
@@ -2198,13 +2040,17 @@ def parse_runtime_requires(staged_dir: Path) -> list[str]:
     return names
 
 
-def parse_node_runtime_requires(staged_dir: Path) -> list[str]:
-    """Declared package.json dependencies, skipping dev/optional extras."""
+_NPM_NAME = re.compile(r"(?:@[\w.!~'()-]+/)?(?!\.{1,2}\Z)[\w.!~'()-]+", re.ASCII)
+_NPM_VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]*")
 
-    names: list[str] = []
-    seen: set[str] = set()
-    if not staged_dir.is_dir():
-        return names
+
+def _exact_npm_version(requirement: str) -> str | None:
+    match = re.fullmatch(r"[=v]?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)", requirement.strip())
+    return match[1] if match else None
+
+
+def _node_runtime_requirements(staged_dir: Path) -> dict[str, str | None]:
+    pins: dict[str, str | None] = {}
     for path in staged_dir.rglob("package.json"):
         if not path.is_file() or _skip_node_dir(path.parent, staged_dir):
             continue
@@ -2212,21 +2058,18 @@ def parse_node_runtime_requires(staged_dir: Path) -> list[str]:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if not isinstance(payload, Mapping):
-            continue
-        deps = payload.get("dependencies")
+        deps = payload.get("dependencies") if isinstance(payload, dict) else None
         if not isinstance(deps, Mapping):
             continue
-        for raw in deps:
-            name = str(raw or "").strip()
-            if not name or name.startswith(("node:", ".", "/")):
-                continue
-            key = name.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            names.append(name)
-    return names
+        for name, requirement in deps.items():
+            if _NPM_NAME.fullmatch(name):
+                pins.setdefault(name, _exact_npm_version(str(requirement)))
+    return pins
+
+
+def parse_node_runtime_requires(staged_dir: Path) -> list[str]:
+    """Declared package.json dependencies, skipping dev/optional extras."""
+    return list(_node_runtime_requirements(staged_dir))
 
 
 def _archive_matches_project(path: Path, prefix: str) -> bool:
@@ -2278,29 +2121,45 @@ def _wheel_compatible(filename: str) -> bool:
     return (interpreter in python_tags and abi in abis) or (not threaded and "abi3" in abis and bool(python_tags & stable))
 
 
-def _cached_npm_archive(name: str, dest: Path) -> Path | None:
-    basename = name.rsplit("/", 1)[-1]
-    files = [path for path in dest.glob(f"{basename}-*.tgz") if path.is_file()]
-    if not files:
+def _npm_cache_dir(dest: Path, name: str) -> Path:
+    scope, separator, _ = name.partition("/")
+    return dest / "npm" / (scope if separator else "_unscoped")
+
+
+def npm_archive_matches(path: Path, name: str, version: str) -> bool:
+    """Read the install-root manifest, including older tarballs with a custom wrapper."""
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            manifests = [(PurePosixPath(member.name), member) for member in archive
+                         if member.isfile() and member.name.endswith("package.json")]
+            roots = [member for p, member in manifests if p.as_posix() == "package.json"]
+            if not roots:
+                roots = [member for p, member in manifests if len(p.parts) == 2 and p.name == "package.json"]
+            if len(roots) != 1:
+                return False
+            with archive.extractfile(roots[0]) as stream:
+                data = json.load(stream)
+        return isinstance(data, dict) and (data.get("name"), data.get("version")) == (name, version)
+    except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error):
+        return False
+
+
+def cached_npm_archive(name: str, dest: Path, version: str | None = None) -> Path | None:
+    """Find the requested release in the scoped cache or the original flat cache."""
+    if not _NPM_NAME.fullmatch(name) or (version is not None and not _NPM_VERSION.fullmatch(version)):
         return None
-    files.sort(key=lambda path: path.name)
-    return files[-1]
-
-
-def _flatten_npm_stage(root: Path) -> None:
-    children = [path for path in root.iterdir()]
-    if len(children) != 1 or not children[0].is_dir() or children[0].name != "package":
-        return
-    inner = children[0]
-    for item in list(inner.iterdir()):
-        dest = root / item.name
-        if dest.exists():
-            if dest.is_dir():
-                shutil.rmtree(dest)
-            else:
-                dest.unlink()
-        shutil.move(str(item), str(dest))
-    shutil.rmtree(inner, ignore_errors=True)
+    prefix = name.rsplit("/", 1)[-1] + "-"
+    folders = (_npm_cache_dir(dest, name), dest)
+    if version is not None:
+        candidates = [folder / f"{prefix}{version}.tgz" for folder in folders]
+    else:
+        candidates = sorted((p for folder in folders for p in folder.glob(f"{prefix}*.tgz")),
+                            key=lambda p: p.name, reverse=True)
+    for path in candidates:
+        release = path.name[len(prefix):-4]
+        if _NPM_VERSION.fullmatch(release) and path.is_file() and npm_archive_matches(path, name, release):
+            return path
+    return None
 
 
 def _archive_version(archive: Path) -> str:
@@ -2324,17 +2183,17 @@ def _extracted_cache_dir(pep: str, version: str, archive: Path) -> Path:
     return EXTRACT_CACHE_DIR / pep / (token[:40] or "pkg")
 
 
-def _materialize_python_archive(archive: Path, expected_digest: str) -> tuple[Path, str]:
+def _materialize_archive(archive: Path, expected_digest: str, *, cache_dir: Path | None = None) -> tuple[Path, str]:
     """Pin the selected bytes and publish the complete tree in one directory rename."""
     digest = _file_digest(archive)
     if digest is None:
         raise OSError(f"cannot read dependency archive: {archive}")
     if expected_digest and expected_digest != digest:
         raise ValueError(f"download changed before staging: {archive.name}")
-    suffix = archive.suffix.lower() if archive.suffix.lower() in {".whl", ".zip"} else ".tar.gz"
+    suffix = archive.suffix.lower() if archive.suffix.lower() in {".whl", ".zip", ".tgz"} else ".tar.gz"
     # A fresh namespace keeps existing consumers of old version directories readable.
-    namespace = {".whl": ".wheel-v1", ".zip": ".zip-v1", ".tar.gz": ".tar-v1"}
-    entry = EXTRACT_CACHE_DIR / namespace[suffix] / digest
+    namespace = {".whl": ".wheel-v1", ".zip": ".zip-v1", ".tar.gz": ".tar-v1", ".tgz": ".npm-v1"}
+    entry = (cache_dir or EXTRACT_CACHE_DIR) / namespace[suffix] / digest
     ready = entry / "tree"
     if ready.is_dir():
         return ready, digest
@@ -2354,6 +2213,11 @@ def _materialize_python_archive(archive: Path, expected_digest: str) -> tuple[Pa
             tree = pending / "tree"
             stage_acquisition_source(snapshot, tree)
             snapshot.unlink()
+            if suffix == ".tgz" and not (tree / "package.json").is_file():
+                roots = list(tree.glob("*/package.json"))
+                if len(roots) != 1:
+                    raise ValueError(f"missing or ambiguous npm package root: {archive.name}")
+                tree = roots[0].parent
             tree.rename(ready)
         finally:
             shutil.rmtree(os_fs_path(pending))
@@ -2435,7 +2299,7 @@ def _close_python_runtime_dependencies(
         dep_root = staged_dir / FORAGE_DEPS_DIR / pep
         try:
             archive, version, cache_hit, expected = _select_python_archive(name, download_dir)
-            cache_root, digest = _materialize_python_archive(archive, expected)
+            cache_root, digest = _materialize_archive(archive, expected)
             _install_extracted_dep(cache_root, dep_root)
         except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error) as exc:
             errors.append(f"{name}: {exc}")
@@ -2482,37 +2346,35 @@ def _close_node_runtime_dependencies(
     download_dir = dest_dir or DEFAULT_DOWNLOAD_DIR
     extra_paths: list[str] = []
     closed: list[dict[str, Any]] = []
-    pending = [(name, 0) for name in parse_node_runtime_requires(staged_dir)]
+    pending = [(name, pin, 0) for name, pin in _node_runtime_requirements(staged_dir).items()]
     seen: set[str] = set()
     errors: list[str] = []
     while pending:
-        name, depth = pending.pop(0)
+        name, pin, depth = pending.pop(0)
         key = name.strip().lower()
         if not key or key in seen or depth > max(0, int(max_depth)):
             continue
         seen.add(key)
-        cached = _cached_npm_archive(name, download_dir)
-        archive: Path | None = cached
-        version = ""
-        cache_hit = cached is not None
+        archive = cached_npm_archive(name, download_dir, pin)
+        cached = archive is not None
+        expected = ""
         if archive is None:
-            fetched = fetch_npm_tarball(name, None, dest_dir=download_dir)
+            fetched = fetch_npm_tarball(name, pin, dest_dir=download_dir)
             if not fetched.get("ok"):
                 errors.append(str(fetched.get("error") or f"fetch failed: {name}"))
                 continue
             archive = Path(str(fetched["path"]))
-            version = str(fetched.get("version") or "")
-        else:
-            version = _archive_version(archive)
+            expected = fetched["sha256"]
+        version = archive.name.removeprefix(name.rsplit("/", 1)[-1] + "-").removesuffix(".tgz")
         relative = Path(FORAGE_DEPS_DIR, *name.split("/"))
         dep_root = staged_dir / relative
-        if dep_root.exists():
-            shutil.rmtree(dep_root)
-        dep_root.parent.mkdir(parents=True, exist_ok=True)
         try:
-            stage_acquisition_source(archive, dep_root)
-            _flatten_npm_stage(dep_root)
-        except (ValueError, OSError) as exc:
+            tree, digest = _materialize_archive(archive, expected, cache_dir=download_dir / ".extracted")
+            manifest = json.loads((tree / "package.json").read_bytes())
+            if not isinstance(manifest, dict) or (manifest.get("name"), manifest.get("version")) != (name, version):
+                raise ValueError(f"staged package.json does not match {name}@{version}")
+            _install_extracted_dep(tree, dep_root)
+        except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error) as exc:
             errors.append(f"{name}: {exc}")
             continue
         extra = relative.as_posix()
@@ -2522,12 +2384,13 @@ def _close_node_runtime_dependencies(
                 "name": key,
                 "requested": name,
                 "version": version,
+                "sha256": digest,
                 "path_root": extra,
-                "cache_hit": cache_hit,
+                "cache_hit": cached,
             }
         )
         if depth < max(0, int(max_depth)):
-            pending.extend((child, depth + 1) for child in parse_node_runtime_requires(dep_root))
+            pending.extend((child, pin, depth + 1) for child, pin in _node_runtime_requirements(dep_root).items())
     return {
         "ok": not errors,
         "error": "; ".join(errors),
@@ -2543,6 +2406,7 @@ def close_runtime_dependencies(
     dest_dir: Path | None = None,
     max_depth: int = 3,
     runtime: str = "",
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Fetch and vendor declared runtime deps next to an import-unclosed package."""
 
@@ -2550,6 +2414,8 @@ def close_runtime_dependencies(
     if detected not in RUNTIMES:
         detected = detect_package_runtime(staged_dir)
     if detected == "node":
+        if dest_dir is None and repo_root is not None:
+            dest_dir = registry_download_dir(repo_root)
         return _close_node_runtime_dependencies(
             staged_dir, dest_dir=dest_dir, max_depth=max_depth
         )
@@ -2606,6 +2472,7 @@ def infer_acquisition_spec(
     max_bundle: int = 3,
     close_deps: bool = True,
     include_default: bool = True,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Infer complete ``AcquisitionSpec`` values for one uncooperative package.
 
@@ -2657,13 +2524,12 @@ def infer_acquisition_spec(
     closed_deps: dict[str, Any] = {"ok": True, "closed": [], "extra_paths": []}
     dependency_inputs = None
     if close_deps:
-        closed_deps = close_runtime_dependencies(staged_dir, runtime=detected_runtime)
+        closed_deps = close_runtime_dependencies(staged_dir, runtime=detected_runtime, repo_root=repo_root)
         extra_paths = tuple(str(item) for item in closed_deps.get("extra_paths") or [])
-        if detected_runtime == "python":
-            selected = tuple((item["name"], item["sha256"]) for item in closed_deps["closed"])
-            dependency_inputs = (selected, closed_deps["error"])
-            if cached is not None and cached[0] == dependency_inputs:
-                return cached[1]
+        selected = tuple((item["name"], item["sha256"]) for item in closed_deps["closed"])
+        dependency_inputs = (selected, closed_deps["error"])
+        if cached is not None and cached[0] == dependency_inputs:
+            return cached[1]
     if detected_runtime == "node":
         try:
             path_root, entry = detect_node_entry(staged_dir, hint)
@@ -2956,52 +2822,51 @@ def fetch_npm_tarball(
     dest_dir: Path = DEFAULT_DOWNLOAD_DIR,
     timeout: int = 60,
 ) -> dict[str, Any]:
-    """Download one package tarball from npm and verify its sha1 when published."""
+    """Publish a complete npm tarball only after checking its checksum and manifest."""
+    from http.client import HTTPException
 
-    encoded = quote(name, safe="@")
-    api = (
-        f"https://registry.npmjs.org/{encoded}/{version}"
-        if version
-        else f"https://registry.npmjs.org/{encoded}/latest"
-    )
+    failure = {"ok": False, "stage": "fetch", "name": name}
+    if not _NPM_NAME.fullmatch(name):
+        return {**failure, "error": f"invalid npm package name: {name!r}"}
+    api = f"https://registry.npmjs.org/{quote(name, safe='@')}/{quote(version or 'latest', safe='')}"
     try:
         with _urlopen(api, timeout=timeout) as response:
-            meta = json.loads(response.read().decode("utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return {"ok": False, "stage": "fetch", "name": name, "error": f"npm metadata failed: {exc}"}
-    resolved = str(meta.get("version") or "")
+            meta = json.load(response)
+    except (OSError, HTTPException, ValueError) as exc:
+        return {**failure, "error": f"npm metadata failed: {exc}"}
+    if not isinstance(meta, dict) or meta.get("name") != name:
+        return {**failure, "error": f"registry package name does not match {name!r}"}
+    resolved = meta.get("version")
+    pin = _exact_npm_version(version or "")
+    if (not isinstance(resolved, str) or not _NPM_VERSION.fullmatch(resolved)
+            or (pin is not None and pin != resolved)):
+        return {**failure, "error": f"unexpected registry version {resolved!r} for {name}"}
     dist = meta.get("dist") if isinstance(meta.get("dist"), Mapping) else {}
     url = str(dist.get("tarball") or "")
     expected_shasum = str(dist.get("shasum") or "")
     if not url:
-        return {"ok": False, "stage": "fetch", "name": name, "error": "registry release ships no tarball"}
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / Path(url.split("?")[0]).name
+        return {**failure, "error": "registry release ships no tarball"}
+    folder = _npm_cache_dir(dest_dir, name)
+    dest = folder / f"{name.rsplit('/', 1)[-1]}-{resolved}.tgz"
+    sha1, sha256 = hashlib.sha1(), hashlib.sha256()
     try:
-        with _urlopen(url, timeout=timeout) as response:
-            payload = response.read()
-    except OSError as exc:
-        return {"ok": False, "stage": "fetch", "name": name, "error": f"tarball download failed: {exc}"}
-    actual_sha256 = hashlib.sha256(payload).hexdigest()
-    if expected_shasum:
-        actual_shasum = hashlib.sha1(payload).hexdigest()
-        if actual_shasum != expected_shasum:
-            return {
-                "ok": False,
-                "stage": "fetch",
-                "name": name,
-                "error": f"shasum mismatch: expected {expected_shasum}, got {actual_shasum}",
-            }
-    dest.write_bytes(payload)
-    return {
-        "ok": True,
-        "name": name,
-        "version": resolved,
-        "path": str(dest),
-        "sha256": actual_sha256,
-        "shasum": expected_shasum,
-        "url": url,
-    }
+        folder.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=folder, prefix=".download-") as work:
+            pending = Path(work) / "archive"
+            with _urlopen(url, timeout=timeout) as response, pending.open("wb") as output:
+                while chunk := response.read(1024 * 1024):
+                    sha1.update(chunk)
+                    sha256.update(chunk)
+                    output.write(chunk)
+            if expected_shasum and sha1.hexdigest() != expected_shasum:
+                return {**failure, "error": f"shasum mismatch: expected {expected_shasum}, got {sha1.hexdigest()}"}
+            if not npm_archive_matches(pending, name, resolved):
+                return {**failure, "error": f"tarball package.json does not match {name}@{resolved}"}
+            replace_file(pending, dest)
+    except (OSError, HTTPException) as exc:
+        return {**failure, "error": f"tarball download failed: {exc}"}
+    return {"ok": True, "name": name, "version": resolved, "path": str(dest), "url": url,
+            "sha256": sha256.hexdigest(), "shasum": expected_shasum}
 
 
 # ---------------------------------------------------------------------------
@@ -3060,6 +2925,7 @@ def forage_package(
             origin=origin,
             runtime=runtime,
             bundle=request.get("bundle"),
+            repo_root=repo_root,
         )
     if not inference["ok"]:
         return {

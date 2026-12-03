@@ -69,9 +69,11 @@ from blackhole_agent.capability_compounder import (
 )
 from blackhole_agent.capability_foraging import (
     _urlopen,
+    cached_npm_archive,
     fetch_npm_tarball,
     fetch_pypi_release,
     forage_package,
+    npm_archive_matches,
     registry_download_dir,
 )
 
@@ -266,6 +268,8 @@ def registry_replay_archive(entry: Mapping[str, Any], *, repo_root: Path = REPO_
     if not relative:
         return None
     path = repo_root / relative
+    if registry == "npm" and not npm_archive_matches(path, name, version):
+        return None
     return path if path.is_file() else None
 
 
@@ -293,8 +297,8 @@ def cached_registry_download(
     name = (normalized["name"] or "").strip()
     candidates: list[Path] = []
     if registry == "npm":
-        candidates.append(dest / f"{name.rsplit('/', 1)[-1]}-{version}.tgz")
-    elif registry == "pypi":
+        return cached_npm_archive(name, dest, version)
+    if registry == "pypi":
         prefixes = dict.fromkeys((name, name.replace("_", "-"), name.replace("-", "_")))
         for prefix in prefixes:
             candidates.append(dest / f"{prefix}-{version}.tar.gz")

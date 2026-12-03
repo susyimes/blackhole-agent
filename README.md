@@ -46,6 +46,13 @@ when the only program for a goal runs through quarantined capabilities,
 frozen cases, replans, and answers in one request — with a healing trace,
 and an honest `solved: false` when a blocker's cases genuinely fail.
 
+Node tool acquisition caches npm tarballs by scope under
+`artifacts/capability-foraging/downloads/npm/`. A consumer can import
+scoped packages and an unscoped package with the same short name in one
+invocation. Exact dependency pins can replay offline. The forager also
+reads older flat downloads when their `package.json` matches the requested
+name and release. [npm scopes](https://docs.npmjs.com/cli/v11/using-npm/scope/)
+
 Goal sessions share execution ownership across servers using the same root.
 Clients can follow `GET /sessions/{id}/events` or cancel a running tool with
 `DELETE /sessions/{id}` through either server. If the worker process exits,
