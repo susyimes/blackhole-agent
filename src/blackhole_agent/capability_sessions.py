@@ -492,23 +492,44 @@ class SessionManager:
         with file_guard(path):
             return self._plan_session(record)
 
-    def supply_input(self, session_id: str, supplied: Any) -> dict[str, Any]:
+    def supply_input(self, session_id: str, supplied: Any, *, partial: bool = False) -> dict[str, Any]:
+        """Accept answers under the session lock and dispatch when the final field arrives."""
+        if type(partial) is not bool:
+            raise InvocationError(422, "partial must be a boolean")
         with self._edit(session_id) as record:
+            digests = {}
+            if partial and isinstance(supplied, dict):
+                if not supplied:
+                    raise InvocationError(422, "partial input must include at least one answer")
+                # A later tool may overwrite a state key. Compare retries with the original contribution.
+                accepted = record.get("input_digests", {})
+                digests = {key: _digest(value) for key, value in supplied.items()}
+                conflicts = sorted(key for key in supplied.keys() & accepted.keys() if digests[key] != accepted[key])
+                if conflicts:
+                    raise InvocationError(409, "session_input_conflict", extra={"keys": conflicts})
+                supplied = {key: value for key, value in supplied.items() if key not in accepted}
+                if not supplied:
+                    return {"ok": True, "session": public_session_record(record)}
             if record["status"] != "awaiting_input":
                 raise InvocationError(409, f"session {session_id} is {record['status']}, not awaiting input")
             if not isinstance(supplied, dict) or not all(isinstance(key, str) for key in supplied):
                 raise InvocationError(422, "input must be a JSON object keyed by state keys")
             pending = set(record["pending_keys"])
+            remaining = sorted(pending - supplied.keys())
             problems = []
-            if missing := sorted(pending - supplied.keys()):
-                problems.append(f"missing elicited keys: {missing}")
+            if remaining and not partial:
+                problems.append(f"missing elicited keys: {remaining}")
             if extra := sorted(supplied.keys() - pending):
                 problems.append(f"unexpected keys: {extra}")
             if problems:
                 raise InvocationError(422, "; ".join(problems))
+            if digests:
+                record.setdefault("input_digests", {}).update(digests)
             record["state"].update(supplied)
-            record["pending_keys"] = []
+            record["pending_keys"] = remaining
             self._transition(record, "input_accepted", {"keys": sorted(supplied)})
+            if remaining:
+                return {"ok": True, "session": public_session_record(self._persist(record))}
             return self._plan_session(record)
 
     def _plan_session(self, record: dict[str, Any]) -> dict[str, Any]:

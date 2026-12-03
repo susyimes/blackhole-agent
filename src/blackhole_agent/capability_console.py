@@ -1,47 +1,7 @@
-"""Operator console: a self-contained browser page for the invocation plane.
+"""Self-contained operator console for the same-origin capability service.
 
-Every surface of the capability service so far is a machine protocol: JSON
-endpoints (``/invoke``, ``/solve``, ``/sessions``) or the MCP stdio server.
-An operator with only a browser has no way to see what the plane can do or
-to drive it. This module closes that gap with a single self-contained HTML
-document served at ``GET /console`` (and ``/``):
-
-- the live invocable catalog is embedded at render time (capability id,
-  name, requires/provides contract), so the page shows real ledger data
-  even before any script runs. A GET with a scoped bearer embeds that
-  token's allowlist and only those catalog rows;
-- inline JavaScript can refresh ``GET /capabilities`` with the bearer so
-  pasting a scoped token shows the same allowlist without reloading;
-- inline JavaScript (no external assets, no CDN, no build step) refreshes
-  ``/health``, ``/capabilities`` and ``/sessions``, invokes any selected
-  capability through ``POST /invoke`` with a JSON input form, and submits
-  declarative goals through ``POST /solve``, rendering the derived plan,
-  per-step outputs, and the plan digest. Preview posts ``dry_run: true``
-  so the ranked program is returned without executing untrusted tools.
-  Live solve posts a ``forage`` list of candidate names when that field is
-  filled so an opted-in ``--forage-root`` plane can acquire a missing tool;
-  preview never sends forage.
-  Invoke sends
-  ``Accept: text/event-stream`` so stdout and stderr appear while the
-  tool still runs; a plane that only speaks JSON is still rendered.
-  When the operator fills the
-  bearer-token field, those mutating fetches send
-  ``Authorization: Bearer`` so a token-gated plane executes; an empty
-  field keeps the historical open-loopback calls. In-flight invoke/solve
-  fetches use AbortController; the cancel buttons (and closing the tab)
-  hang up the HTTP socket so the plane can terminate the owned tool tree;
-- durable goal sessions are created, elicited, resumed, cancelled, and
-  watched from the same page: ``POST /sessions`` starts a session,
-  ``POST /sessions/{id}/input`` supplies pending external keys,
-  ``POST /sessions/{id}/resume`` continues an interrupted session,
-  ``DELETE /sessions/{id}`` cancels a running one, and
-  ``GET /sessions/{id}/events`` with ``Accept: text/event-stream``
-  streams live status transitions so awaiting-input sessions no longer
-  stall without a custom HTTP client.
-
-The page talks only to the same origin it was served from; all fetch
-targets are literal relative paths so an independent client can replay the
-exact calls the page makes.
+The initial catalog reflects the requesting principal. Browser actions and live
+session events use the public endpoints documented in docs/capability-service.md.
 """
 
 from __future__ import annotations
@@ -125,8 +85,8 @@ __ROWS__
 <p><button onclick="createSession()">create session</button></p>
 <pre id="session-create-result"></pre>
 <p>session id: <input id="session-id" placeholder="from create or list"></p>
-<p>elicited input (JSON object of pending keys):</p>
-<textarea id="session-input" rows="3">{}</textarea>
+<p><label for="session-input">Answers (JSON object). Omit fields you want to answer later.</label></p>
+<textarea id="session-input" rows="3"></textarea>
 <p><label for="session-resume">Resume request (JSON, use the interruption ID shown in the session)</label></p>
 <textarea id="session-resume" rows="3">{}</textarea>
 <p>
@@ -239,12 +199,13 @@ function parseGoalKeys(raw) {
 function adoptSession(session) {
   if (!session || !session.session_id) return;
   document.getElementById("session-id").value = session.session_id;
-  const pending = session.pending_keys || [];
-  if (pending.length) {
-    const blank = {};
-    pending.forEach(key => { blank[key] = ""; });
-    document.getElementById("session-input").value = JSON.stringify(blank, null, 2);
+  const editor = document.getElementById("session-input");
+  if (editor.dataset.session !== session.session_id) {
+    editor.value = "";
+    editor.dataset.session = session.session_id;
   }
+  const fields = Object.fromEntries((session.pending_keys || []).map(key => [key, ""]));
+  editor.placeholder = JSON.stringify(fields, null, 2);
 }
 async function loadHealth() {
   const response = await fetch("/health");
@@ -403,11 +364,15 @@ async function createSession() {
   loadSessions();
 }
 async function supplySessionInput() {
+  const editor = document.getElementById("session-input");
+  const submitted = editor.value;
   let input;
-  try { input = JSON.parse(document.getElementById("session-input").value); }
+  try { input = JSON.parse(submitted); }
   catch (error) { show("session-create-result", {error: String(error)}); return; }
   const id = document.getElementById("session-id").value.trim();
-  const result = await postJSON(`/sessions/${id}/input`, {input: input});
+  const result = await postJSON(`/sessions/${id}/input`, {input, partial: true});
+  if (id !== document.getElementById("session-id").value.trim()) return;
+  if (result.ok && editor.value === submitted) editor.value = "";
   show("session-create-result", result);
   adoptSession(result.session || {});
   loadSessions();

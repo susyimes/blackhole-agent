@@ -19,18 +19,7 @@ from blackhole_agent.capability_sessions import (
     plan_goal_with_elicitation,
 )
 from blackhole_agent.invocation_artifacts import artifacts_root
-
-_REVERSER = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
-
-_SHOUTER = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'loud_text': state['reversed_text'].upper()}))\n"
-)
+from tests.test_capability_service import _quarantine, _request, _write_chain_tool, _write_healable_tool, _write_tool
 
 _SLEEPER = """import json, os, sys, time
 from pathlib import Path
@@ -43,64 +32,16 @@ print(json.dumps({'marker_done': True}))
 """
 
 
-def _write_tool(root: Path, slug: str, source: str, requires: list, provides: list, *, cases=None) -> None:
-    tool_dir = root / "capabilities" / "absorbed" / slug
-    tool_dir.mkdir(parents=True)
-    (tool_dir / "tool.py").write_text(source, encoding="utf-8")
-    manifest = {
-        "schema_version": 1,
-        "slug": slug,
-        "name": f"fixture {slug}",
-        "command": ["python", "tool.py"],
-        "requires": requires,
-        "provides": provides,
-        "cases": cases if cases is not None else [
-            {
-                "input": {key: value for key in requires},
-                "expect": {key: "x" for key in provides},
-            }
-            for value in ("ab", "cd")
-        ],
-    }
-    (tool_dir / "absorption.json").write_text(json.dumps(manifest), encoding="utf-8")
-
-
-def _ledger_entry(capability_id: str) -> dict:
-    return {"id": capability_id, "last_proof_exit_code": 0}
-
-
 def _fixture_root(base: Path, *, with_sleeper: bool = False) -> Path:
     root = base / "repo"
-    _write_tool(root, "text-reverser", _REVERSER, ["raw_text"], ["reversed_text"])
-    _write_tool(root, "loud-shouter", _SHOUTER, ["reversed_text"], ["loud_text"])
-    ids = ["capability.absorbed-text-reverser", "capability.absorbed-loud-shouter"]
+    catalog = root / "capabilities"
+    catalog.mkdir(parents=True)
+    (catalog / "ledger.json").write_text(json.dumps({"schema_version": 1, "capabilities": {}}), encoding="utf-8")
+    _write_tool(root, "text-reverser")
+    _write_chain_tool(root)
     if with_sleeper:
-        _write_tool(root, "slow-marker", _SLEEPER, ["start_token"], ["marker_done"])
-        ids.append("capability.absorbed-slow-marker")
-    (root / "capabilities").mkdir(parents=True, exist_ok=True)
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "updated_at": "",
-                "capabilities": {cid: _ledger_entry(cid) for cid in ids},
-            }
-        ),
-        encoding="utf-8",
-    )
+        _write_tool(root, "slow-marker", _SLEEPER, requires=["start_token"], provides=["marker_done"])
     return root
-
-
-def _request(method: str, url: str, payload: dict | None = None) -> tuple[int, object]:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urlrequest.Request(url, data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    try:
-        with urlrequest.urlopen(req, timeout=30) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 @contextmanager
@@ -196,34 +137,6 @@ def test_external_state_keys_excludes_provided(invocable) -> None:
 
 # -- session lifecycle over HTTP --------------------------------------------
 
-_HEALER = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'healed_text': state['raw_text'][::-1]}))\n"
-)
-
-
-def _write_healable_tool(root: Path) -> str:
-    _write_tool(
-        root, "heal-reverser", _HEALER, ["raw_text"], ["healed_text"],
-        cases=[{"input": {"raw_text": value}, "expect": {"healed_text": value[::-1]}} for value in ("ab", "cd")],
-    )
-    capability_id = "capability.absorbed-heal-reverser"
-    ledger_path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    ledger["capabilities"][capability_id] = _ledger_entry(capability_id)
-    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
-    return capability_id
-
-
-def _quarantine(root: Path, capability_id: str) -> None:
-    from blackhole_agent.capability_service import record_resource_quarantine
-
-    record_resource_quarantine(
-        root, capability_id, {"resource": "memory", "reason": "fixture violation", "limit_bytes": 1}
-    )
-
-
 def test_session_heals_quarantined_blocker(server) -> None:
     root, base = server
     capability_id = _write_healable_tool(root)
@@ -284,14 +197,8 @@ def test_session_heals_mid_execution_quarantine(server) -> None:
         "    time.sleep(0.05)\n"
         "print(json.dumps({'raw_text': state['start_text']}))\n"
     )
-    _write_tool(root, "tainter", hold_source, ["start_text"], ["raw_text"])
+    _write_tool(root, "tainter", hold_source, requires=["start_text"], provides=["raw_text"])
     capability_id = _write_healable_tool(root)
-    ledger_path = root / "capabilities" / "ledger.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    ledger["capabilities"]["capability.absorbed-tainter"] = _ledger_entry(
-        "capability.absorbed-tainter"
-    )
-    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
     status, created = _request(
         "POST",
         f"{base}/sessions",

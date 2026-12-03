@@ -68,9 +68,10 @@ def session_notify_payload(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def public_session_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    """API copy of a session: the shared secret is presence-only."""
+    """Return the public session fields and indicate whether a callback secret was configured."""
 
     public = dict(record)
+    public.pop("input_digests", None)
     if "notify_secret" in public:
         public.pop("notify_secret", None)
         public["notify_secret_present"] = True

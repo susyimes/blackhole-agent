@@ -2884,7 +2884,7 @@ def build_server(
                             resume_on_restart=body.get("resume_on_restart", False),
                         )
                     elif session_action == "input":
-                        result = sessions.supply_input(session_id, body.get("input"))
+                        result = sessions.supply_input(session_id, body.get("input"), partial=body.get("partial", False))
                     elif session_action == "resume":
                         result = sessions.resume_session(
                             session_id, interruption_id=body.get("interruption_id"), resolution=body.get("resolution"),

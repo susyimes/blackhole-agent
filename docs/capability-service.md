@@ -35,11 +35,16 @@
   The idempotency receipt includes the preview flag in the request digest.
 - `POST /sessions` upgrades one-shot solves into durable, interactive goal
   sessions (`blackhole_agent.capability_sessions`): when the goal needs
-  state keys no invocable capability provides, an elicitation planner names
-  exactly the minimal external keys the client must supply (answered as
-  `awaiting_input` with per-key consumers, no subprocess spawned);
-  `POST /sessions/{id}/input` resumes execution with the supplied keys;
-  one server holds each running session's execution lock. Peers can cancel
+  state keys the client must supply, the session returns `awaiting_input`.
+  It lists the minimum set of missing keys and the step that needs each one.
+  `POST /sessions/{id}/input` accepts all pending keys in an `input` object.
+  To answer in stages, send `{"partial":true,"input":{"city":"Oslo"}}`.
+  Each accepted answer is visible to other operators and survives a restart.
+  The response lists the remaining `pending_keys`. The final answer starts
+  execution. Repeating a partial submission returns the current session.
+  A conflicting partial answer returns HTTP 409 with the affected keys. The service
+  applies each submission atomically.
+  One server holds each running session's execution lock. Peers can cancel
   its tool tree with `DELETE /sessions/{id}`. After an owner exits,
   [reconcile the interrupted step](durable-invocation.md#resuming-a-goal-session)
   before continuing if its result is uncertain. Set `resume_on_restart: true`
