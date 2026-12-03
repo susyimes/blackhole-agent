@@ -11,7 +11,7 @@ import sys
 import time
 import zlib
 from contextlib import ExitStack
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache, partial
@@ -259,6 +259,7 @@ class GrowthState:
     trend_details_by_repo: dict[str, dict[str, Any]] = field(default_factory=dict)
     pending_pushes: list[tuple[str, GitHubEvent]] = field(default_factory=list)
     partial_poll_anchors: dict[str, str] = field(default_factory=dict)
+    displaced_trends: dict[str, dict] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrowthState":
@@ -269,7 +270,8 @@ class GrowthState:
             partial_poll_anchors=dict(data.get("partial_poll_anchors", {})),
             pending_pushes=[(scope, GitHubEvent(**row)) for scope, row in data.get("pending_pushes", [])],
             trend_watchlist=data["trend_watchlist"] if isinstance(data.get("trend_watchlist"), dict) else {},
-            trend_details_by_repo=dict(data.get("trend_details_by_repo", {})),
+            trend_details_by_repo=deepcopy(data.get("trend_details_by_repo", {})),
+            displaced_trends=deepcopy(data.get("displaced_trends", {})),
             trend_seen_repositories=set(data.get("trend_seen_repositories", [])),
             trend_last_stars_by_repo={
                 str(repo): int(stars) for repo, stars in dict(data.get("trend_last_stars_by_repo", {})).items()
@@ -286,6 +288,7 @@ class GrowthState:
             "trend_last_stars_by_repo": dict(sorted(self.trend_last_stars_by_repo.items())),
             "trend_watchlist": self.trend_watchlist,
             "trend_details_by_repo": self.trend_details_by_repo,
+            **({"displaced_trends": self.displaced_trends} if self.displaced_trends else {}),
             "pending_pushes": [(scope, asdict(event)) for scope, event in self.pending_pushes],
         }
 
@@ -301,6 +304,7 @@ class GrowthMemory:
     theme_window: dict[str, Any] = field(default_factory=dict)
     promotion_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
     last_digest_id: str | None = ""  # An empty ID starts fresh. None denotes a pre-link memory file.
+    displaced_repositories: dict[str, dict] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrowthMemory":
@@ -312,6 +316,7 @@ class GrowthMemory:
             theme_window=dict(data.get("theme_window") or {}),
             promotion_outcomes=dict(data.get("promotion_outcomes") or {}),
             last_digest_id=data.get("last_digest_id"),
+            displaced_repositories=deepcopy(data.get("displaced_repositories", {})),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -323,7 +328,12 @@ class GrowthMemory:
             "theme_window": dict(self.theme_window),
             "promotion_outcomes": self.promotion_outcomes,
             "last_digest_id": self.last_digest_id,
+            **({"displaced_repositories": self.displaced_repositories} if self.displaced_repositories else {}),
         }
+
+    def bind_search(self, source: dict) -> None:
+        if source.get("kind") == "github_trending_repositories":
+            _bind_repository_names(self.repositories, self.displaced_repositories, source.get("repositories") or [])
 
 
 @dataclass(frozen=True)
@@ -434,6 +444,7 @@ class TrendingRepository:
     updated_at: str
     pushed_at: str
     topics: list[str]
+    id: int | None = None
 
     @classmethod
     def from_search_item(cls, item: dict[str, Any]) -> "TrendingRepository":
@@ -449,6 +460,7 @@ class TrendingRepository:
             updated_at=str(item.get("updated_at") or ""),
             pushed_at=str(item.get("pushed_at") or ""),
             topics=[str(topic) for topic in item.get("topics") or []],
+            id=item["id"] if type(item.get("id")) is int and item["id"] > 0 else None,
         )
 
 
@@ -827,6 +839,7 @@ def _learn_from_digest(memory: GrowthMemory, digest: dict[str, Any], *, lesson_l
                       legacy_trends: bool = False) -> None:
     generated_at = str(digest.get("generated_at") or "")
     source = digest.get("source") or {}
+    memory.bind_search(source)
     failures = digest.get("event_fetch_errors", [])
     if source.get("kind") in {"github_cached_watchlist", "github_deferred_search"}:
         failures = source.get("event_fetch_errors", [])
@@ -1128,15 +1141,15 @@ def trend_repository_to_event(
 ) -> GitHubEvent:
     language = repository.language or "unknown language"
     topics = ", ".join(repository.topics[:6]) if repository.topics else "none"
-    if previous_stars is None:
-        star_delta = "unknown"
-    else:
-        star_delta = str(repository.stargazers_count - previous_stars)
+    star_delta = "unknown" if previous_stars is None else str(repository.stargazers_count - previous_stars)
     title = (
         f"trending repository: {repository.full_name} "
         f"({repository.stargazers_count} stars, {language})"
     )
     for key, value in (changes or {}).items():
+        if key == "full_name":
+            title += f". Previously {value}"
+            continue
         label = {"stargazers_count": "Stars", "pushed_at": "Last push"}.get(
             key, key.removesuffix("_count").replace("_", " ").capitalize(),
         )
@@ -1151,7 +1164,7 @@ def trend_repository_to_event(
         f"topics={topics}"
     )
     return GitHubEvent(
-        id=f"trend:{repository.full_name}" + (f"@{revision}" if revision > 1 else ""),
+        id=f"trend:{repository.id or repository.full_name}" + (f"@{revision}" if revision > 1 else ""),
         repo=repository.full_name,
         kind="RepositoryTrend",
         actor=repository.full_name.split("/", 1)[0],
@@ -1162,6 +1175,32 @@ def trend_repository_to_event(
     )
 
 
+def _bind_repository_names(named: dict, displaced: dict, rows: list[dict]) -> dict[str, str]:
+    """Move history by GitHub ID before claiming names, including swaps within one search."""
+    names, owners = {}, {}
+    for row in rows:
+        ident = row.get("id")
+        if type(ident) is not int or ident <= 0:
+            continue
+        name = row["full_name"]
+        if names.setdefault(ident, name) != name or owners.setdefault(name.casefold(), ident) != ident:
+            raise ValueError("GitHub search returned conflicting repository identities")
+    if not names:
+        return {}
+    for name, record in list(named.items()):
+        ident = record.get("id")
+        if ident is not None and (names.get(ident, name) != name or owners.get(name.casefold(), ident) != ident):
+            displaced[str(ident)] = {"full_name": name, "history": named.pop(name)}
+    renamed = {}
+    for ident, name in names.items():
+        if prior := displaced.pop(str(ident), None):
+            named[name] = prior["history"]
+            if prior["full_name"] != name:
+                renamed[name] = prior["full_name"]
+        named.setdefault(name, {})["id"] = ident
+    return renamed
+
+
 def observe_trend_search(
     result: GitHubTrendSearchResult, state: GrowthState, generated_at: str,
 ) -> tuple[list[GitHubEvent], dict[str, Any]]:
@@ -1169,30 +1208,41 @@ def observe_trend_search(
     source = asdict(result)
     source.pop("request_scope")
     source.update(kind="github_trending_repositories", discovered_at=generated_at)
+    history = state.trend_details_by_repo
+    # Older cursors kept stars and first sightings in separate, name-only tables.
+    for name in state.trend_seen_repositories:
+        history.setdefault(name, {}).setdefault("revision", 1)
+    for name, stars in state.trend_last_stars_by_repo.items():
+        history.setdefault(name, {})["stargazers_count"] = stars
+    renamed = _bind_repository_names(history, state.displaced_trends, source["repositories"])
     events = []
     for repo, row in zip(result.repositories, source["repositories"], strict=True):
         name = repo.full_name
-        previous_stars = state.trend_last_stars_by_repo.get(name)
-        previous = state.trend_details_by_repo.get(name, {})
-        first_seen = name not in state.trend_seen_repositories and previous_stars is None and not previous
+        previous = history.setdefault(name, {})
+        first_seen = not previous or previous.keys() == {"id"}
+        previous_stars = previous.get("stargazers_count")
         details = {key: row[key] for key in ("description", "language", "forks_count", "open_issues_count", "pushed_at")}
         details["topics"] = sorted(set(repo.topics))
-        # On upgrade only the star count is known. Seed other fields without inventing a change.
+        details["stargazers_count"] = repo.stargazers_count
         changes = {key: value for key, value in details.items() if key in previous and value != previous[key]}
+        if name in renamed:
+            changes["full_name"] = row["previous_full_name"] = renamed.pop(name)
+        if repo.id is None:
+            row.pop("id")
         delta = None if previous_stars is None else repo.stargazers_count - previous_stars
-        if delta:
-            changes["stargazers_count"] = repo.stargazers_count
         row.update(first_seen=first_seen, star_delta_since_last_run=delta, changed_fields=list(changes))
         revision = previous.get("revision", 0 if first_seen else 1)
         if first_seen or changes:
             revision += 1
             events.append(trend_repository_to_event(
-                repo, generated_at=generated_at, previous_stars=previous_stars, first_seen=first_seen,
-                revision=revision, changes=changes,
+                replace(repo, id=previous.get("id")), generated_at=generated_at, previous_stars=previous_stars,
+                first_seen=first_seen, revision=revision, changes=changes,
             ))
-        state.trend_seen_repositories.add(name)
-        state.trend_last_stars_by_repo[name] = repo.stargazers_count
-        state.trend_details_by_repo[name] = {**details, "revision": revision}
+        previous.update(details, revision=revision)
+    state.trend_seen_repositories = set(history)
+    state.trend_last_stars_by_repo = {
+        name: row["stargazers_count"] for name, row in history.items() if "stargazers_count" in row
+    }
     return events, source
 
 
@@ -2681,6 +2731,8 @@ def render_markdown_digest(digest: dict[str, Any]) -> str:
                 delta = repository.get("star_delta_since_last_run")
                 delta_text = "unknown" if delta is None else f"{delta:+d}"
                 first_seen = "new" if repository.get("first_seen") else "seen"
+                if prior := repository.get("previous_full_name"):
+                    first_seen += f", previously `{prior}`"
                 lines.append(
                     "- "
                     f"[{repository['full_name']}]({repository['html_url']}) "
@@ -3506,6 +3558,7 @@ def run_intake_once(
                 lookback=lookback_hours, page_size=max_events_per_repo, allow_partial=allow_partial_feeds,
             )
         signals = extract_growth_signals(batch.events, topics=topics or list(DEFAULT_TOPICS))
+        memory.bind_search(batch.source or {})  # Rank this publication using the projects' pre-poll counts.
         json_path, suffix = next_digest_archive(output_dir, poll_started_at.strftime("%Y%m%dT%H%M%S.%fZ"))
         digest = build_digest(
             batch.repos, signals, state=state, generated_at=generated_at, source=batch.source, memory=memory,

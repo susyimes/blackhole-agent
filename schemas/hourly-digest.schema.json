@@ -48,7 +48,9 @@
               "pushed_at"
             ],
             "properties": {
+              "id": { "type": "integer", "minimum": 1 },
               "full_name": { "type": "string" },
+              "previous_full_name": { "type": "string" },
               "html_url": { "type": "string" },
               "description": { "type": "string" },
               "language": { "type": ["string", "null"] },
@@ -61,7 +63,7 @@
                 "type": "array",
                 "uniqueItems": true,
                 "items": {
-                  "enum": ["stargazers_count", "description", "language", "forks_count", "open_issues_count", "pushed_at", "topics"]
+                  "enum": ["full_name", "stargazers_count", "description", "language", "forks_count", "open_issues_count", "pushed_at", "topics"]
                 }
               },
               "created_at": { "type": "string" },

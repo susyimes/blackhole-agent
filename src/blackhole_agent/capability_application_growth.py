@@ -2658,9 +2658,9 @@ def load_runtime_deps_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_RUNTIME_DEPS_CATALOG)
 
 
-def _runtime_deps_hide(repo_root: Path) -> tuple[str, ...]:
+def _installed_winner_to_hide(repo_root: Path, capability_id: str) -> tuple[str, ...]:
     ledger = load_ledger(default_ledger_path(repo_root))
-    return (RUNTIME_DEPS_WINNER_CAPABILITY_ID,) if RUNTIME_DEPS_WINNER_CAPABILITY_ID in ledger.capabilities else ()
+    return (capability_id,) if capability_id in ledger.capabilities else ()
 
 
 def _runtime_dep_names(payload: Mapping[str, Any] | Sequence[Any] | None) -> set[str]:
@@ -2910,7 +2910,7 @@ def run_application_runtime_deps_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _runtime_deps_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, RUNTIME_DEPS_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         RUNTIME_DEPS_GROW_TASK,
         catalog=catalog,
@@ -3208,15 +3208,6 @@ def load_node_runtime_deps_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_NODE_RUNTIME_DEPS_CATALOG)
 
 
-def _node_runtime_deps_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (NODE_RUNTIME_DEPS_WINNER_CAPABILITY_ID,)
-        if NODE_RUNTIME_DEPS_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _node_runtime_deps_scenario_grades(catalog: Mapping[str, Any], *, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     items = list(catalog.get("items") or [])
     absorbed = sorted(APPLY_ABSORBED_SLUGS)
@@ -3359,7 +3350,7 @@ def run_application_node_runtime_deps_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _node_runtime_deps_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, NODE_RUNTIME_DEPS_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         NODE_RUNTIME_DEPS_GROW_TASK,
         catalog=catalog,
@@ -3833,9 +3824,7 @@ def _load_node_export_catalog(spec: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _node_export_hide(spec: Mapping[str, Any], repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    capability_id = str(spec["capability_id"])
-    return (capability_id,) if capability_id in ledger.capabilities else ()
+    return _installed_winner_to_hide(repo_root, str(spec["capability_id"]))
 
 
 def _node_export_scenario_grades(
@@ -4408,15 +4397,6 @@ def load_node_class_static_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_NODE_CLASS_STATIC_CATALOG)
 
 
-def _node_class_static_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (NODE_CLASS_STATIC_WINNER_CAPABILITY_ID,)
-        if NODE_CLASS_STATIC_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _node_class_static_scenario_grades(
     catalog: Mapping[str, Any], *, repo_root: Path = REPO_ROOT
 ) -> dict[str, Any]:
@@ -4565,7 +4545,7 @@ def run_application_node_class_static_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _node_class_static_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, NODE_CLASS_STATIC_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         NODE_CLASS_STATIC_GROW_TASK,
         catalog=catalog,
@@ -4882,15 +4862,6 @@ def load_node_named_class_static_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_NODE_NAMED_CLASS_STATIC_CATALOG)
 
 
-def _node_named_class_static_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (NODE_NAMED_CLASS_STATIC_WINNER_CAPABILITY_ID,)
-        if NODE_NAMED_CLASS_STATIC_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _node_named_class_static_scenario_grades(
     catalog: Mapping[str, Any], *, repo_root: Path = REPO_ROOT
 ) -> dict[str, Any]:
@@ -5045,7 +5016,7 @@ def run_application_node_named_class_static_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _node_named_class_static_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, NODE_NAMED_CLASS_STATIC_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         NODE_NAMED_CLASS_STATIC_GROW_TASK,
         catalog=catalog,
@@ -5363,15 +5334,6 @@ def load_node_named_class_instance_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_NODE_NAMED_CLASS_INSTANCE_CATALOG)
 
 
-def _node_named_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (NODE_NAMED_CLASS_INSTANCE_WINNER_CAPABILITY_ID,)
-        if NODE_NAMED_CLASS_INSTANCE_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _node_named_class_instance_scenario_grades(
     catalog: Mapping[str, Any], *, repo_root: Path = REPO_ROOT
 ) -> dict[str, Any]:
@@ -5525,7 +5487,7 @@ def run_application_node_named_class_instance_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _node_named_class_instance_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, NODE_NAMED_CLASS_INSTANCE_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         NODE_NAMED_CLASS_INSTANCE_GROW_TASK,
         catalog=catalog,
@@ -5847,15 +5809,6 @@ def load_node_named_class_construct_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_NODE_NAMED_CLASS_CONSTRUCT_CATALOG)
 
 
-def _node_named_class_construct_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (NODE_NAMED_CLASS_CONSTRUCT_WINNER_CAPABILITY_ID,)
-        if NODE_NAMED_CLASS_CONSTRUCT_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _named_class_construct_selected(entry: Mapping[str, Any], *, repo_root: Path) -> bool:
     from blackhole_agent.capability_foraging import infer_acquisition_spec
 
@@ -6035,7 +5988,7 @@ def run_application_node_named_class_construct_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _node_named_class_construct_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, NODE_NAMED_CLASS_CONSTRUCT_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         NODE_NAMED_CLASS_CONSTRUCT_GROW_TASK,
         catalog=catalog,
@@ -6357,15 +6310,6 @@ def load_python_class_instance_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_PYTHON_CLASS_INSTANCE_CATALOG)
 
 
-def _python_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_CLASS_INSTANCE_WINNER_CAPABILITY_ID,)
-        if PYTHON_CLASS_INSTANCE_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_class_instance_selected(entry: Mapping[str, Any], *, repo_root: Path) -> bool:
     from blackhole_agent.capability_foraging import infer_acquisition_spec
 
@@ -6541,7 +6485,7 @@ def run_application_python_class_instance_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_class_instance_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_CLASS_INSTANCE_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_CLASS_INSTANCE_GROW_TASK,
         catalog=catalog,
@@ -6855,15 +6799,6 @@ def load_python_class_static_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_PYTHON_CLASS_STATIC_CATALOG)
 
 
-def _python_class_static_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_CLASS_STATIC_WINNER_CAPABILITY_ID,)
-        if PYTHON_CLASS_STATIC_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_class_static_selected(entry: Mapping[str, Any], *, repo_root: Path) -> bool:
     from blackhole_agent.capability_foraging import infer_acquisition_spec
 
@@ -7042,7 +6977,7 @@ def run_application_python_class_static_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_class_static_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_CLASS_STATIC_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_CLASS_STATIC_GROW_TASK,
         catalog=catalog,
@@ -7360,15 +7295,6 @@ def load_python_nested_namespace_class_static_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
-def _python_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID,)
-        if PYTHON_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_nested_namespace_class_static_selected(entry: Mapping[str, Any], *, repo_root: Path) -> bool:
     from blackhole_agent.capability_foraging import infer_acquisition_spec
 
@@ -7567,7 +7493,7 @@ def run_application_python_nested_namespace_class_static_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_nested_namespace_class_static_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_NESTED_NAMESPACE_CLASS_STATIC_GROW_TASK,
         catalog=catalog,
@@ -7897,15 +7823,6 @@ def load_python_nested_namespace_class_instance_apply_catalog() -> dict[str, Any
     return _load_replay_apply_catalog(DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
 
 
-def _python_nested_namespace_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID,)
-        if PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_nested_namespace_class_instance_selected(entry: Mapping[str, Any], *, repo_root: Path) -> bool:
     from blackhole_agent.capability_foraging import infer_acquisition_spec
 
@@ -8110,7 +8027,7 @@ def run_application_python_nested_namespace_class_instance_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_nested_namespace_class_instance_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_GROW_TASK,
         catalog=catalog,
@@ -8447,15 +8364,6 @@ def load_python_deep_nested_namespace_class_instance_apply_catalog() -> dict[str
     return _load_replay_apply_catalog(DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
 
 
-def _python_deep_nested_namespace_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID,)
-        if PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_deep_nested_namespace_class_instance_selected(
     covering: Mapping[str, Any],
 ) -> bool:
@@ -8657,7 +8565,7 @@ def run_application_python_deep_nested_namespace_class_instance_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_deep_nested_namespace_class_instance_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_GROW_TASK,
         catalog=catalog,
@@ -9017,15 +8925,6 @@ def load_python_nested_namespace_function_apply_catalog() -> dict[str, Any]:
     return _load_replay_apply_catalog(DEFAULT_PYTHON_NESTED_NAMESPACE_FUNCTION_CATALOG)
 
 
-def _python_nested_namespace_function_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_NESTED_NAMESPACE_FUNCTION_WINNER_CAPABILITY_ID,)
-        if PYTHON_NESTED_NAMESPACE_FUNCTION_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_nested_namespace_function_selected(covering: Mapping[str, Any]) -> bool:
     callables = [str(name) for name in (covering.get("callables") or []) if str(name)]
     winner = callables[0] if callables else ""
@@ -9239,7 +9138,7 @@ def run_application_python_nested_namespace_function_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_nested_namespace_function_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_NESTED_NAMESPACE_FUNCTION_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_NESTED_NAMESPACE_FUNCTION_GROW_TASK,
         catalog=catalog,
@@ -9601,15 +9500,6 @@ def load_python_deep_nested_namespace_function_apply_catalog() -> dict[str, Any]
     return _load_replay_apply_catalog(DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_CATALOG)
 
 
-def _python_deep_nested_namespace_function_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_WINNER_CAPABILITY_ID,)
-        if PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_deep_nested_namespace_function_selected(covering: Mapping[str, Any]) -> bool:
     callables = [str(name) for name in (covering.get("callables") or []) if str(name)]
     winner = callables[0] if callables else ""
@@ -9824,7 +9714,7 @@ def run_application_python_deep_nested_namespace_function_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_deep_nested_namespace_function_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_GROW_TASK,
         catalog=catalog,
@@ -10191,15 +10081,6 @@ def load_python_deep_nested_namespace_class_static_apply_catalog() -> dict[str, 
     return _load_replay_apply_catalog(DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
-def _python_deep_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID,)
-        if PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_deep_nested_namespace_class_static_selected(covering: Mapping[str, Any]) -> bool:
     callables = [str(name) for name in (covering.get("callables") or []) if str(name)]
     winner = callables[0] if callables else ""
@@ -10420,7 +10301,7 @@ def run_application_python_deep_nested_namespace_class_static_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_deep_nested_namespace_class_static_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_GROW_TASK,
         catalog=catalog,
@@ -10794,15 +10675,6 @@ def load_python_triple_nested_namespace_class_static_apply_catalog() -> dict[str
     return _load_replay_apply_catalog(DEFAULT_PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
-def _python_triple_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID,)
-        if PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_triple_nested_namespace_class_static_selected(covering: Mapping[str, Any]) -> bool:
     callables = [str(name) for name in (covering.get("callables") or []) if str(name)]
     winner = callables[0] if callables else ""
@@ -11030,7 +10902,7 @@ def run_application_python_triple_nested_namespace_class_static_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_triple_nested_namespace_class_static_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_GROW_TASK,
         catalog=catalog,
@@ -11411,15 +11283,6 @@ def load_python_quadruple_nested_namespace_class_static_apply_catalog() -> dict[
     return _load_replay_apply_catalog(DEFAULT_PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
-def _python_quadruple_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID,)
-        if PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_quadruple_nested_namespace_class_static_selected(covering: Mapping[str, Any]) -> bool:
     callables = [str(name) for name in (covering.get("callables") or []) if str(name)]
     winner = callables[0] if callables else ""
@@ -11654,7 +11517,7 @@ def run_application_python_quadruple_nested_namespace_class_static_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_quadruple_nested_namespace_class_static_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_GROW_TASK,
         catalog=catalog,
@@ -12047,15 +11910,6 @@ def load_python_quintuple_nested_namespace_class_instance_apply_catalog() -> dic
     return _load_replay_apply_catalog(DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
 
 
-def _python_quintuple_nested_namespace_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID,)
-        if PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_quintuple_nested_namespace_class_instance_selected(covering: Mapping[str, Any]) -> bool:
     callables = [str(name) for name in (covering.get("callables") or []) if str(name)]
     winner = callables[0] if callables else ""
@@ -12293,7 +12147,7 @@ def run_application_python_quintuple_nested_namespace_class_instance_growth_plan
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_quintuple_nested_namespace_class_instance_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_GROW_TASK,
         catalog=catalog,
@@ -12687,15 +12541,6 @@ def load_python_quintuple_nested_namespace_class_static_apply_catalog() -> dict[
     return _load_replay_apply_catalog(DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
-def _python_quintuple_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID,)
-        if PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_quintuple_nested_namespace_class_static_selected(covering: Mapping[str, Any]) -> bool:
     callables = [str(name) for name in (covering.get("callables") or []) if str(name)]
     winner = callables[0] if callables else ""
@@ -12934,7 +12779,7 @@ def run_application_python_quintuple_nested_namespace_class_static_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_quintuple_nested_namespace_class_static_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_GROW_TASK,
         catalog=catalog,
@@ -13328,15 +13173,6 @@ def load_python_sextuple_nested_namespace_class_static_apply_catalog() -> dict[s
     return _load_replay_apply_catalog(DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
-def _python_sextuple_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID,)
-        if PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_sextuple_nested_namespace_class_static_selected(covering: Mapping[str, Any]) -> bool:
     callables = [str(name) for name in (covering.get("callables") or []) if str(name)]
     winner = callables[0] if callables else ""
@@ -13576,7 +13412,7 @@ def run_application_python_sextuple_nested_namespace_class_static_growth_plane(
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_sextuple_nested_namespace_class_static_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_GROW_TASK,
         catalog=catalog,
@@ -13942,15 +13778,6 @@ def load_python_sextuple_nested_namespace_class_instance_apply_catalog() -> dict
     return _load_replay_apply_catalog(DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
 
 
-def _python_sextuple_nested_namespace_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
-    ledger = load_ledger(default_ledger_path(repo_root))
-    return (
-        (PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID,)
-        if PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID in ledger.capabilities
-        else ()
-    )
-
-
 def _python_sextuple_nested_namespace_class_instance_selected(covering: Mapping[str, Any]) -> bool:
     from blackhole_agent.capability_foraging import python_nested_depth_flags
 
@@ -14187,7 +14014,7 @@ def run_application_python_sextuple_nested_namespace_class_instance_growth_plane
         repo_root=repo_root,
         live_fetch=True,
     )
-    hide_before = _python_sextuple_nested_namespace_class_instance_hide(repo_root)
+    hide_before = _installed_winner_to_hide(repo_root, PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_WINNER_CAPABILITY_ID)
     grown = grow_application_task(
         PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_GROW_TASK,
         catalog=catalog,

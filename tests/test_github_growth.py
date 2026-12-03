@@ -2043,6 +2043,27 @@ def test_changed_trend_fields_survive_restarts(tmp_path, key, value):
     assert len(changed["items"]) == 1 and poll()["items"] == []
 
 
+def test_repository_name_swap_and_conflicting_search(tmp_path):
+    def poll(*entries):
+        rows = [dict(asdict(trend_repository(stars=stars)), id=ident, full_name=name,
+                     html_url=f"https://github.com/{name}") for ident, name, stars in entries]
+        session = FakeSession(FakeResponse({"items": rows}), *(FakeResponse([]) for _ in rows))
+        return poll_intake(tmp_path, session, trend_config=GitHubTrendConfig()).digest
+
+    a, b = "owner/a", "owner/b"
+    poll((1, a, 90), (2, b, 150))
+    digest = poll((2, a, 147), (1, b, 91))
+    rows = digest["source"]["repositories"]
+    assert [(r["previous_full_name"], r["star_delta_since_last_run"]) for r in rows] == [(b, -3), (a, 1)]
+    assert all(not r["first_seen"] for r in rows)
+    assert f"previously `{b}`" in render_markdown_digest(digest)
+    published = (tmp_path / "latest.json").read_bytes()
+    with pytest.raises(ValueError, match="conflicting repository identities"):
+        poll((1, b, 91), (2, b.upper(), 147))
+    assert (tmp_path / "latest.json").read_bytes() == published
+    assert poll((1, b, 91), (2, a, 147))["items"] == []
+
+
 def test_interpreted_proposal_name_can_recur_for_distinct_trend_lessons():
     memory = GrowthMemory(lessons=[{"lesson_id": "follow-catalog", "source_digest_id": "trend:sample/tools"}])
     for ref in ["trend:sample/tools", "trend:sample/tools@2", "trend:sample/tools@3", "trend:sample/tools@3"]:

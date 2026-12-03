@@ -680,6 +680,12 @@ The memory layer records:
 - lessons proposed from previous digests
 - lightweight outcome counters such as `validated` and `failed`
 
+When GitHub supplies a repository ID, trend digests and learned rankings follow
+the project through renames and ownership transfers. The digest shows the old
+name and the star change since the project's last observation. A new repository
+that claims the old name starts its own history. Older, name-only observations
+can acquire an ID when GitHub next reports the same name.
+
 Deleting `memory.json` clears learned activity and lessons while preserving the event cursor.
 
 To restore learned rankings before the next poll, run the offline rebuild against
