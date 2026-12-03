@@ -1,10 +1,16 @@
-"""Locate the start of the current failure on the first-parent release line."""
+"""Locate the start of the current failure on the first-parent release line.
+
+Each scheduled pass can spend 24 new probes per investigation. The previous
+clean report supplies confirmed observations for commits still on that line.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import suppress
@@ -13,12 +19,50 @@ from typing import Any
 
 from blackhole_agent.acceptance_sweep import run_probe
 from blackhole_agent.behavior_acceptance import historical_snapshot, read_probe
+from blackhole_agent.validation_env import interpreter_fingerprint
 
 MAX_HISTORY_SAMPLES = 24
 
 
+def replay_scope(*inputs: Any) -> str:
+    """Identify the interpreter, environment and explicit inputs to a replay."""
+    context = [*inputs, sys.executable, sys.version, sorted(os.environ.items())]
+    return hashlib.sha256(json.dumps(context, ensure_ascii=True).encode("ascii")).hexdigest()
+
+
 def _git(repo: Path, *args: str, timeout: float = 30) -> bytes:
     return subprocess.check_output(["git", "--no-optional-locks", *args], cwd=repo, stderr=subprocess.PIPE, timeout=timeout)
+
+
+def history_environment(repo: Path, deadline: float) -> str | None:
+    """Fingerprint ambient dependencies and the Git settings that affect snapshot bytes."""
+    def remaining() -> float:
+        return max(0, min(30, deadline - time.monotonic()))
+
+    def git(*args: str) -> bytes:
+        return _git(repo, *args, timeout=remaining())
+
+    try:
+        python = interpreter_fingerprint([sys.executable, "-I", "-B", "-X", "utf8"], repo,
+                                         dict(os.environ), timeout=remaining())
+        config = git("config", "--null", "--get-regexp", r"^(core|filter)\.")
+        replace_refs = os.getenv("GIT_REPLACE_REF_BASE") or "refs/replace/"
+        replacements = git("for-each-ref", "--format=%(refname) %(objectname)", replace_refs)
+        attributes = [git("rev-parse", "--path-format=absolute", "--git-path", "info/attributes")]
+        for variable in ("GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"):
+            try:
+                attributes.append(git("var", variable))
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or error.stderr:
+                    raise
+        digests = []
+        for location in attributes:
+            for name in location.splitlines():
+                path = Path(os.fsdecode(name))
+                digests.append(hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
+        return replay_scope(str(repo), python, hashlib.sha256(config + b"\0" + replacements).hexdigest(), digests)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None  # A fresh investigation can still run without reusable evidence.
 
 
 def checkout_state(repo: Path, output: Path) -> tuple[str, bool]:
@@ -48,16 +92,32 @@ def crash_signature(row: dict[str, Any]) -> tuple[int, str] | None:
     return None
 
 
+def _confirmed(sample: Any, crash: tuple[int, str] | None) -> bool:
+    if not isinstance(sample, dict) or type(sample.get("passed")) is not bool or sample.get("error"):
+        return False
+    if crash and not sample["passed"]:
+        return (sample.get("exit_code"), sample.get("diagnostic")) == crash
+    return bool(sample.get("observed"))
+
+
 def bisect_regression(
     repo: Path, probe: str | Path, good: str, bad: str, *, timeout: int = 120, deadline: float | None = None,
-    crash: tuple[int, str] | None = None,
+    crash: tuple[int, str] | None = None, previous: dict | None = None, environment: str | None = None,
 ) -> dict[str, Any]:
     """Find the newest green-to-failing transition, even if a fix went unsampled."""
     repo = repo.resolve()
     samples: dict[str, dict[str, Any]] = {}
     result: dict[str, Any] = {"samples": samples, "first_bad": None}
     deadline = float("inf") if deadline is None else deadline
+    prior = {}
+    if isinstance(previous, dict) and previous.get("status") in ("budget_exhausted", "ambiguous", "located"):
+        checkpoint = previous.get("continuation", previous)
+        if isinstance(checkpoint, dict):
+            prior = checkpoint
     if time.monotonic() >= deadline:
+        # Another regression may have used this pass's shared time allowance.
+        if prior.get("sample_scope"):
+            result["continuation"] = {"sample_scope": prior["sample_scope"], "samples": prior.get("samples", {})}
         return {**result, "status": "budget_exhausted"}
     try:
         source, required, shared = read_probe(repo, probe)
@@ -72,6 +132,15 @@ def bisect_regression(
             return {**result, "status": "not_first_parent"}
         commits = [good, *(row.split()[0].decode() for row in history)]
         paths = list(dict.fromkeys([*required, *shared]))
+        if environment:
+            scope = replay_scope(environment, Path(probe).name, good, result["probe_sha256"],
+                                 required, shared, timeout, crash)
+            result["sample_scope"] = scope
+            saved = prior.get("samples")
+            if prior.get("sample_scope") == scope and isinstance(saved, dict):
+                samples.update((rev, saved[rev]) for rev in commits if _confirmed(saved.get(rev), crash))
+        reused = len(samples)
+        result["prior_samples"] = reused
 
         def observe(index: int) -> bool | None:
             revision = commits[index]
@@ -107,6 +176,8 @@ def bisect_regression(
                 return {**result, "status": "budget_exhausted"}
             passed = observe(index)
             if passed is not expected:
+                if passed is None and time.monotonic() >= deadline:
+                    return {**result, "status": "budget_exhausted"}
                 reason = {None: "untestable", True: "passed", False: "failed"}[passed]
                 return {**result, "status": f"{endpoint}_endpoint_{reason}"}
         # A path-limited first-parent walk identifies changes to the replayed bytes, including
@@ -125,7 +196,9 @@ def bisect_regression(
         passed = False
         for index in range(hi - 1, lo, -1):
             needs_probe = commits[index + 1] in changed or passed is None
-            if time.monotonic() >= deadline or (needs_probe and len(samples) >= MAX_HISTORY_SAMPLES):
+            if time.monotonic() >= deadline or (
+                needs_probe and commits[index] not in samples and len(samples) - reused >= MAX_HISTORY_SAMPLES
+            ):
                 status = "budget_exhausted"
                 break
             if needs_probe:

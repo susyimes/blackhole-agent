@@ -28,6 +28,7 @@ from typing import Any, BinaryIO, Mapping, Sequence
 from blackhole_agent.file_guard import atomic_write_json, file_guard
 from blackhole_agent.process_capture import ProcessCancelled, run_captured_process
 from blackhole_agent.suite_inputs import file_digest, inputs_digest, suite_inputs
+from blackhole_agent.validation_env import interpreter_fingerprint
 
 DEFAULT_SHARD_COUNT = 8
 DEFAULT_SHARD_TIMEOUT = 600
@@ -173,40 +174,6 @@ def resolve_pytest_command() -> tuple[list[str], str]:
     version = f"{sys.version_info.major}.{sys.version_info.minor}"
     launcher = [uv, "run", "--python", version, "--with", _locked_pytest_spec(), "--no-project"]
     return [*launcher, "--", "python", "-m", "pytest"], "uv-ephemeral"
-
-
-_PYTEST_RUNTIME = """
-import hashlib
-import json
-import sys
-from importlib.metadata import distributions
-from pathlib import PurePath
-
-prefix = PurePath(sys.prefix)
-
-def location(path):
-    # uv may create a new empty launcher prefix for each invocation.
-    value = PurePath(path)
-    return ("prefix", str(value.relative_to(prefix))) if value.is_relative_to(prefix) else ("external", path)
-
-fields = ("METADATA", "PKG-INFO", "RECORD", "entry_points.txt", "direct_url.json")
-installed = sorted(
-    (location(str(dist.locate_file(""))), *(dist.read_text(field) or "" for field in fields))
-    for dist in distributions()
-)
-identity = (location(sys.executable), sys.base_prefix, sys.version, sys.flags, list(map(location, sys.path)), installed)
-print(hashlib.sha256(json.dumps(identity).encode("ascii")).hexdigest())
-"""
-
-
-def _pytest_runtime(pytest_command: Sequence[str], root: Path, env: dict[str, str]) -> str:
-    # Use the actual launcher so an ephemeral uv environment is observed as well.
-    result = run_captured_process([*pytest_command[:-2], "-c", _PYTEST_RUNTIME], cwd=root, env=env,
-                                  timeout=PYTEST_PREFLIGHT_TIMEOUT)
-    fingerprint = result.stdout.strip().rpartition("\n")[2]
-    if result.returncode or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
-        raise ValueError("could not observe the selected pytest environment")
-    return fingerprint
 
 
 class _CaseWatch:
@@ -417,7 +384,8 @@ def run_suite_shards(
     def snapshot():
         try:
             shared, tests = suite_inputs(root, ledger_file)
-            return (shared, _pytest_runtime(pytest_command, root, env)), tests
+            runtime = interpreter_fingerprint(pytest_command[:-2], root, env, timeout=PYTEST_PREFLIGHT_TIMEOUT)
+            return (shared, runtime), tests
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             errors.append(str(exc))
             return None

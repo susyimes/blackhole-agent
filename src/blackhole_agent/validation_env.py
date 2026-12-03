@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from blackhole_agent.process_capture import run_captured_process
 
@@ -21,6 +22,39 @@ DEV_TOOL_MODULES: tuple[str, ...] = ("pytest", "ruff", "yaml")
 DEV_TOOL_EXECUTABLES: tuple[str, ...] = ("pytest", "ruff")
 SYNC_TIMEOUT_SECONDS = 600
 CommandRunner = Callable[..., Any]
+
+
+_INTERPRETER_IDENTITY = """
+import hashlib
+import json
+import sys
+from importlib.metadata import distributions
+from pathlib import PurePath
+
+prefix = PurePath(sys.prefix)
+
+def location(path):
+    # uv may create a new empty launcher prefix for each invocation.
+    value = PurePath(path)
+    return ("prefix", str(value.relative_to(prefix))) if value.is_relative_to(prefix) else ("external", path)
+
+fields = ("METADATA", "PKG-INFO", "RECORD", "entry_points.txt", "direct_url.json")
+installed = sorted(
+    (location(str(dist.locate_file(""))), *(dist.read_text(field) or "" for field in fields))
+    for dist in distributions()
+)
+identity = (location(sys.executable), sys.base_prefix, sys.version, sys.flags, list(map(location, sys.path)), installed)
+print(hashlib.sha256(json.dumps(identity).encode("ascii")).hexdigest())
+"""
+
+
+def interpreter_fingerprint(command: Sequence[str], root: Path, env: dict[str, str], *, timeout: float) -> str:
+    """Identify the packages and interpreter selected by the actual launcher."""
+    result = run_captured_process([*command, "-c", _INTERPRETER_IDENTITY], cwd=root, env=env, timeout=timeout)
+    fingerprint = result.stdout.strip().rpartition("\n")[2]
+    if result.returncode or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        raise ValueError("could not observe the selected Python environment")
+    return fingerprint
 
 
 def venv_python(repo_path: Path) -> Path:

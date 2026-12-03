@@ -302,7 +302,7 @@ def ensure_loop_login_sweep_capability(*, repo_path: Path | None = None) -> Capa
     return capability
 
 
-def _seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
+def seed_login_proof(repo: Path, loop_id: str, *, pid: int, status: str = "orphaned") -> Path:
     from blackhole_agent.unbound import (
         continuous_loop_state_path,
         save_continuous_loop_state,
@@ -312,7 +312,7 @@ def _seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
     save_continuous_loop_state(
         path,
         {
-            "loop_id": "login-sweep-proof",
+            "loop_id": loop_id,
             "status": status,
             "pid": pid,
             "orphaned_from_status": "running_mission" if status == "orphaned" else "",
@@ -326,7 +326,7 @@ def _seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
     return path
 
 
-class _ProofScheduler:
+class ProofScheduler:
     def __init__(self) -> None:
         self.tasks: dict[str, dict[str, Any]] = {}
 
@@ -405,13 +405,13 @@ def builtin_loop_login_sweep_proof() -> dict[str, Any]:
         orphan = parent / "orphan-repo"
         orphan.mkdir()
         (orphan / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        _seed_orphaned(orphan, pid=dead_pid)
+        seed_login_proof(orphan, "login-sweep-proof", pid=dead_pid)
         surviving = parent / "surviving-repo"
         surviving.mkdir()
         (surviving / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        surviving_state = _seed_orphaned(surviving, pid=live_pid, status="running_mission")
+        surviving_state = seed_login_proof(surviving, "login-sweep-proof", pid=live_pid, status="running_mission")
         continuous_loop_lock_path(surviving).write_text(f"{live_pid}\n", encoding="utf-8")
-        scheduler = _ProofScheduler()
+        scheduler = ProofScheduler()
         register_loop_restore_at_login(orphan, scheduler=scheduler)
         register_loop_restore_at_login(surviving, scheduler=scheduler)
         surviving_registration = load_login_startup_registration(surviving)
@@ -447,7 +447,7 @@ def builtin_loop_login_sweep_proof() -> dict[str, Any]:
         )
 
     with tempfile.TemporaryDirectory(prefix="loop-login-sweep-foreign-") as tmp:
-        scheduler = _ProofScheduler()
+        scheduler = ProofScheduler()
         scheduler(
             {
                 "name": "OtherAppLogon",
@@ -478,7 +478,7 @@ def builtin_loop_login_sweep_proof() -> dict[str, Any]:
         repo = parent / "file-backend-repo"
         repo.mkdir()
         (repo / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        _seed_orphaned(repo, pid=dead_pid)
+        seed_login_proof(repo, "login-sweep-proof", pid=dead_pid)
         store_root = parent / "scheduler-root"
         file_scheduler = FileLoginScheduler(store_root)
         register_loop_restore_at_login(repo, scheduler=file_scheduler)

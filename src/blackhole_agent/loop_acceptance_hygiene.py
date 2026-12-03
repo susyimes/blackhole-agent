@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sys
@@ -25,7 +24,9 @@ from blackhole_agent.capability_compounder import (
 )
 from blackhole_agent.durable_state import durable_read_path, durable_write_path
 from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, file_guard
-from blackhole_agent.regression_history import bisect_regression, checkout_state, crash_signature
+from blackhole_agent.regression_history import (
+    bisect_regression, checkout_state, crash_signature, history_environment, replay_scope,
+)
 from blackhole_agent.scheduled_task import task_xml
 
 SCHEMA_VERSION = 1
@@ -89,7 +90,7 @@ def render_hygiene_task_xml(registration: dict[str, Any]) -> str:
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads(durable_read_path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -164,7 +165,7 @@ def run_acceptance_hygiene(
             except _SweepCheckoutChanged:
                 progress.unlink(missing_ok=True)
     return {"ok": False, "ran": True, "action": "acceptance_hygiene", "retryable": True,
-            "error": "checkout changed during successive acceptance sweeps",
+            "error": "checkout or replay environment changed during successive acceptance sweeps",
             "report_path": str(report_path), "state_path": str(state_path)}
 
 
@@ -197,8 +198,7 @@ class _SweepCheckoutChanged(Exception):
 
 def _resume_sweep(repo: Path, output: Path, progress: Path, head: str, timeout: int, completed: str) -> dict[str, Any]:
     # This key scopes only an unfinished sweep. The next scheduled sweep always starts fresh.
-    context = [str(repo), head, timeout, sys.executable, sys.version, sorted(os.environ.items())]
-    scope = hashlib.sha256(json.dumps(context, ensure_ascii=True).encode("ascii")).hexdigest()
+    scope = replay_scope(str(repo), head, timeout)
     with progress.open("a+b") as stream:
         sweep_id, saved = _sweep_progress(stream, scope, completed)
         resumed = 0
@@ -235,6 +235,15 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, progress: Path, 
         raise _SweepCheckoutChanged
 
     deadline = time.monotonic() + timeout
+    histories = {}
+    environment = None
+    if clean and baseline and sweep["met"] < sweep["total"]:
+        environment = history_environment(repo, deadline)
+        previous = _read_json(report_path) or {}
+        rows = previous.get("regressions")
+        if previous.get("checkout_clean") is True and isinstance(rows, list):
+            histories = {row["name"]: row.get("history") for row in rows
+                         if isinstance(row, dict) and isinstance(row.get("name"), str)}
     regressions: list[dict[str, Any]] = []
     green_now: dict[str, Any] = dict(baseline)
     records = {Path(record["path"]).stem: record for record in sweep["probes"]}
@@ -257,6 +266,7 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, progress: Path, 
         if anchor and head and (verdict == "unmet" or crash is not None):
             regression["history"] = bisect_regression(
                 repo, record["path"], anchor, head, timeout=timeout, deadline=deadline, crash=crash,
+                previous=histories.get(name), environment=environment,
             )
         regressions.append(regression)
 
@@ -279,6 +289,8 @@ def _run_sweep(repo: Path, state_path: Path, report_path: Path, progress: Path, 
         "resumed_probes": sweep.get("resumed", 0),
         "probes": sweep.get("probes") or [],
     }
+    if environment and history_environment(repo, time.monotonic() + min(timeout, 30)) != environment:
+        raise _SweepCheckoutChanged
     if checkout_state(repo, output) != (head, clean):
         raise _SweepCheckoutChanged
     atomic_write_json(durable_write_path(report_path), report, ensure_ascii=True)
