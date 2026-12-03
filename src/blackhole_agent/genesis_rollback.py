@@ -50,7 +50,7 @@ def _entry_status(root: Path, runner: Callable, state_dir: Path | None) -> list[
     return rows
 
 
-def _stamp(path: Path) -> tuple[int, ...] | None:
+def file_stamp(path: Path) -> tuple[int, ...] | None:
     try:
         info = path.lstat()
     except (FileNotFoundError, NotADirectoryError):
@@ -58,17 +58,14 @@ def _stamp(path: Path) -> tuple[int, ...] | None:
     return info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _pack_staged_blobs(root: Path, tmp: Path, env: dict, staged: set[bytes], archive: ZipFile, runner: Callable) -> None:
-    """The saved index must still resolve its staged-only blobs after Git garbage collection."""
-    if not staged:
-        return
-    rows = runner(["git", "ls-files", "--stage", "-z"], cwd=root, env=env, capture_output=True, check=True, timeout=120)
+def pack_index_blobs(root: Path, tmp: Path, archive: ZipFile, entries: bytes, *,
+                     names: set[bytes] | None = None, runner: Callable = subprocess.run) -> None:
+    """Keep exactly the selected index blobs, including versions unreachable from a commit."""
     objects = set()
-    data = rows.stdout.encode("utf-8") if isinstance(rows.stdout, str) else rows.stdout
-    for row in data.split(b"\0")[:-1]:
+    for row in entries.split(b"\0")[:-1]:
         meta, name = row.split(b"\t", 1)
         mode, oid, _ = meta.split()
-        if name in staged and mode != b"160000":
+        if mode != b"160000" and (names is None or name in names):
             objects.add(oid)
     if objects:
         pack = tmp / "staged.pack"
@@ -92,7 +89,7 @@ def save_pending_edits(root: Path, destination: Path, runner: Callable, state_di
         index = tmp / "index"
         env = {**os.environ, "GIT_INDEX_FILE": str(index)}
         real_index = git_index_path(root, runner)
-        stamps = {real_index: _stamp(real_index)}
+        stamps = {real_index: file_stamp(real_index)}
         if real_index.exists():
             shutil.copyfile(real_index, index)
             run_command(["git", "update-index", "--no-split-index", "--no-fsmonitor", "--no-untracked-cache"],
@@ -110,7 +107,7 @@ def save_pending_edits(root: Path, destination: Path, runner: Callable, state_di
                     raise RuntimeError(f"Cannot checkpoint pending path {name!r}: {reason or 'nested repository'}")
                 if reason:
                     continue
-                stamps[raw] = _stamp(raw)
+                stamps[raw] = file_stamp(raw)
                 if raw.is_file():
                     member = f"work/{len(files)}"
                     archive.write(raw, member)
@@ -118,12 +115,16 @@ def save_pending_edits(root: Path, destination: Path, runner: Callable, state_di
                 else:
                     files[name] = "directory" if raw.is_dir() else None
             staged = {name.encode("utf-8") for code, name in entries if code[0] not in " ?"}
-            _pack_staged_blobs(root, tmp, env, staged, archive, runner)
+            if staged:
+                rows = runner(["git", "ls-files", "--stage", "-z"], cwd=root, env=env,
+                              capture_output=True, check=True, timeout=120).stdout
+                entries_bytes = rows.encode("utf-8") if isinstance(rows, str) else rows
+                pack_index_blobs(root, tmp, archive, entries_bytes, names=staged, runner=runner)
             archive.writestr("paths.json", json.dumps(files))
             if recovery_head:
                 archive.write(entry_checkout.__file__, "__main__.py")
                 archive.writestr("HEAD", recovery_head)
-        if any(_stamp(path) != stamp for path, stamp in stamps.items()) or _entry_status(root, runner, state_dir) != entries:
+        if any(file_stamp(path) != stamp for path, stamp in stamps.items()) or _entry_status(root, runner, state_dir) != entries:
             raise RuntimeError("Checkout changed while saving pending edits. Retry the selection turn.")
         bundle.chmod(0o600)
         replace_file(bundle, destination)

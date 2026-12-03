@@ -659,15 +659,10 @@ directory within the repository. An open cooldown or a competing resume returns
 during dispatch, the record identifies the checkout, branch and expected run
 receipt so the operator can inspect the work before deciding how to proceed.
 
-After a growth kernel times out or exits nonzero, open its timestamped run JSON
-in the growth output directory. If `edit_recovery.status` is `saved`, check out
-`edit_recovery.base_head` in a clean copy and run `git apply --index <patch-path>`
-with the sibling file named by `edit_recovery.patch`. Review the result with
-`git diff --cached`. The patch captures the final Git-visible file contents
-when the captured paths started clean and the checkout stayed at the same commit. Recovery
-omits ignored untracked files, reserved credential filenames and run artifacts.
-For disposable checkouts, place `--output-dir` outside the candidate so the patch
-survives cleanup. The supervisor already uses a separate growth output directory.
+After a growth kernel times out or exits nonzero, its timestamped run JSON identifies
+the saved edits. For disposable checkouts, place `--output-dir` outside the candidate
+so the files survive cleanup. The supervisor uses a separate growth output directory.
+See [Rollback First](#rollback-first) for the recovery commands.
 
 ## Memory Layer
 
@@ -763,12 +758,26 @@ worktree and its growth output have been removed. Ignored untracked files stay l
 Pending protected filenames, links and nested repositories stop dispatch before the branch
 switch. Older receipts containing only a dirty status and reset commands have no saved file contents.
 
-If a growth kernel exits with an error or times out after starting clean, open `edit_recovery`
-in its run receipt. Use a fresh checkout at `base_head` and resolve patch filenames relative
-to the receipt. Apply `patch` with `git apply <file>` to recover the working files. Apply
-`staged_patch` with `git apply --cached <file>` to recover the staged contents and modes. Run each command
-whose field is present, even if both fields name the same file. A staged-only change can
-have just the second field. A `partial` receipt lists the available patches and explains the gap.
+If a growth kernel fails after starting clean, open `edit_recovery` in its run receipt.
+Filenames are relative to the receipt. Recovery captures Git-visible edits made at
+`base_head` and excludes ignored untracked files, reserved credential names and run artifacts.
+
+When `conflict_archive` is present, copy that file to a machine with Python, Git and a clone
+containing `base_head`. Run the archive to create a new detached worktree. For example,
+in PowerShell with the archive path in `$archive` and the clone path in `$repo`, run
+
+```powershell
+python -I $archive ./recovered-work $repo
+```
+
+The new worktree contains the partial resolution, the other working and staged edits,
+and the available ancestor, local and incoming versions. Use `git ls-files -u` there to
+inspect the conflict, then resolve and stage it. The destination must be a new directory.
+
+For ordinary edits, use a fresh checkout at `base_head`. Apply `patch` with `git apply <file>`
+and `staged_patch` with `git apply --cached <file>` to recover the working and staged versions.
+Run each command whose field is present, even if both fields name the same file.
+A `partial` receipt lists the available files and explains the gap.
 
 ## Autonomy Model
 

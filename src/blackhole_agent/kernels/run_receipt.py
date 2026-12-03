@@ -97,7 +97,10 @@ def reserve_run_paths(provider: str, output_dir: Path, timestamp: str) -> tuple[
         task = output_dir / f"{provider}-task-{suffix}.md"
         message = output_dir / f"{provider}-last-message-{suffix}.md"
         receipt = output_dir / f"{provider}-run-{suffix}.json"
-        occupied = (message, receipt, receipt.with_suffix(".patch"), receipt.with_suffix(".staged.patch"))
+        occupied = (
+            message, receipt, receipt.with_suffix(".patch"), receipt.with_suffix(".staged.patch"),
+            receipt.with_suffix(".conflicts.pyz"),
+        )
         if any(path.exists() for path in occupied):
             continue
         try:

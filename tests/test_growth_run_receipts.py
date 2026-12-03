@@ -8,6 +8,15 @@ import pytest
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel
 from blackhole_agent.kernels.kimi_cli import KimiCliConfig, KimiCliKernel
+from blackhole_agent.kernels.run_receipt import reserve_run_paths
+
+
+def test_orphaned_conflict_archive_reserves_its_original_run_name(tmp_path):
+    first = tmp_path / "grok-run-20260714T173602Z.conflicts.pyz"
+    first.write_bytes(b"retained archive")
+    _, _, receipt = reserve_run_paths("grok", tmp_path, "20260714T173602Z")
+    assert receipt.name == "grok-run-20260714T173602Z-001.json"
+    assert first.read_bytes() == b"retained archive"
 
 
 @pytest.mark.parametrize("provider,kernel,config,code,stderr,message", [
