@@ -847,10 +847,15 @@ shard exits nonzero and runs again on the next invocation. At the shard deadline
 `active_at_shard_timeout` identifies the active case or module when available. Scheduled
 callers can set `BLACKHOLE_PYTEST_COLLECTION_TIMEOUT` and `BLACKHOLE_PYTEST_CASE_TIMEOUT`.
 
-On resume, each shard checks the top-level test modules it imported or read, including
-modules collected by another shard. A worker that launches a subprocess checks all
-top-level tests on its next run. A cached pass from an older runner runs once to confirm
-pytest completed.
+The shard runner asks the selected pytest interpreter to discover files from the
+project root. It honors configured test roots, filename patterns and collection
+exclusions. Workers import the assigned files under the project's pytest
+configuration. A discovery error makes the command exit nonzero. [Pytest discovery settings](https://docs.pytest.org/en/stable/example/pythoncollection.html)
+
+On resume, each shard checks the project-relative paths of the test files it read,
+including imports from other shards. Two packages can have a test module with the
+same name. A worker that starts a subprocess checks every discovered test file on
+its next run. The first run after upgrading refreshes older top-level-only passes.
 
 Overlapping suite runs on the same checkout and ledger can work on different
 shards. Each caller receives the results in its planned order. The ledger keeps

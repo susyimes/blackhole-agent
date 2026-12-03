@@ -904,6 +904,10 @@ PYTHON_QUATTUORDECUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_GROW_TASK = ApplicationTa
 )
 
 
+def _verification_result(**checks: bool) -> dict[str, bool]:
+    return {"ok": all(checks.values()), **checks}
+
+
 def _report_digest(report: Mapping[str, Any]) -> str:
     return _digest({key: value for key, value in report.items() if key not in {"generated_at", "report_digest"}})
 
@@ -1287,15 +1291,10 @@ def verify_application_growth_plane(report_dir: Path, *, repo_root: Path = REPO_
     winner_ok = (report.get("grown") or {}).get("winner_slug") == WINNER_SLUG
     live_proof = prove_absorbed_capability(WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
-    ok = digest_ok and catalog_ok and grade_ok and winner_ok and live_ok
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-    }
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok,
+    )
 
 
 def _check_growth_report(
@@ -1681,16 +1680,10 @@ def verify_application_live_growth_plane(report_dir: Path, *, repo_root: Path = 
     live_proof = prove_absorbed_capability(WINNER_SLUG, repo_root=repo_root)
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_live_growth_plane"
-    ok = digest_ok and catalog_ok and grade_ok and winner_ok and live_ok and kind_ok
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-    }
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+    )
 
 
 def builtin_application_live_growth_plane_proof() -> dict[str, Any]:
@@ -2065,17 +2058,11 @@ def verify_application_registry_growth_plane(report_dir: Path, *, repo_root: Pat
     live_ok = bool(live_proof.get("ok"))
     kind_ok = report.get("kind") == "capability_application_registry_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
-    ok = digest_ok and catalog_ok and grade_ok and winner_ok and live_ok and kind_ok and overlay_ok
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-    }
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok,
+    )
 
 
 def builtin_application_registry_growth_plane_proof() -> dict[str, Any]:
@@ -2488,18 +2475,11 @@ def verify_application_live_fetch_growth_plane(report_dir: Path, *, repo_root: P
     kind_ok = report.get("kind") == "capability_application_live_fetch_growth_plane"
     overlay_ok = ((report.get("grown") or {}).get("forage") or {}).get("fixture_overlay") is False
     origin_ok = origin.get("kind") in {"npm-live", "pypi-live"} and not _source_is_stewardship(origin)
-    ok = digest_ok and catalog_ok and grade_ok and winner_ok and live_ok and kind_ok and overlay_ok and origin_ok
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-    }
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok,
+    )
 
 
 def builtin_application_live_fetch_growth_plane_proof() -> dict[str, Any]:
@@ -3015,29 +2995,11 @@ def verify_application_runtime_deps_growth_plane(report_dir: Path, *, repo_root:
         ((report.get("grown") or {}).get("forage") or {}).get("runtime_deps")
     )
     origin_ok = origin.get("kind") in {"npm-live", "pypi-live"} and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and origin_ok
-        and deps_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, deps_ok=deps_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "deps_ok": deps_ok,
-    }
 
 
 def builtin_application_runtime_deps_growth_plane_proof() -> dict[str, Any]:
@@ -3449,29 +3411,11 @@ def verify_application_node_runtime_deps_growth_plane(
         ((report.get("grown") or {}).get("forage") or {}).get("runtime_deps")
     )
     origin_ok = origin.get("kind") == "npm-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and origin_ok
-        and deps_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, deps_ok=deps_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "deps_ok": deps_ok,
-    }
 
 
 def builtin_application_node_runtime_deps_growth_plane_proof() -> dict[str, Any]:
@@ -4641,29 +4585,11 @@ def verify_application_node_class_static_growth_plane(
         and bool(scenarios.get("named_only_unselected"))
     )
     origin_ok = origin.get("kind") == "npm-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and origin_ok
-        and default_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, default_ok=default_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "default_ok": default_ok,
-    }
 
 
 def builtin_application_node_class_static_growth_plane_proof() -> dict[str, Any]:
@@ -5101,29 +5027,11 @@ def verify_application_node_named_class_static_growth_plane(
         and bool(scenarios.get("named_class_static_selected"))
     )
     origin_ok = origin.get("kind") == "npm-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and origin_ok
-        and named_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, named_ok=named_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "named_ok": named_ok,
-    }
 
 
 def builtin_application_node_named_class_static_growth_plane_proof() -> dict[str, Any]:
@@ -5562,29 +5470,11 @@ def verify_application_node_named_class_instance_growth_plane(
         and bool(scenarios.get("named_class_instance_selected"))
     )
     origin_ok = origin.get("kind") == "npm-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and origin_ok
-        and named_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, named_ok=named_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "named_ok": named_ok,
-    }
 
 
 def builtin_application_node_named_class_instance_growth_plane_proof() -> dict[str, Any]:
@@ -6050,29 +5940,11 @@ def verify_application_node_named_class_construct_growth_plane(
         and bool(scenarios.get("named_class_construct_selected"))
     )
     origin_ok = origin.get("kind") == "npm-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and named_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, named_ok=named_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "named_ok": named_ok,
-    }
 
 
 def builtin_application_node_named_class_construct_growth_plane_proof() -> dict[str, Any]:
@@ -6536,29 +6408,11 @@ def verify_application_python_class_instance_growth_plane(
         and bool(scenarios.get("python_class_instance_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_class_instance_growth_plane_proof() -> dict[str, Any]:
@@ -7019,29 +6873,11 @@ def verify_application_python_class_static_growth_plane(
         and bool(scenarios.get("python_class_static_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_class_static_growth_plane_proof() -> dict[str, Any]:
@@ -7527,29 +7363,11 @@ def verify_application_python_nested_namespace_class_static_growth_plane(
         and bool(scenarios.get("python_nested_namespace_class_static_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_nested_namespace_class_static_growth_plane_proof() -> dict[str, Any]:
@@ -8050,29 +7868,11 @@ def verify_application_python_nested_namespace_class_instance_growth_plane(
         and bool(scenarios.get("python_nested_namespace_class_instance_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_nested_namespace_class_instance_growth_plane_proof() -> dict[str, Any]:
@@ -8583,29 +8383,11 @@ def verify_application_python_deep_nested_namespace_class_instance_growth_plane(
         and bool(scenarios.get("python_deep_nested_namespace_class_instance_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_deep_nested_namespace_class_instance_growth_plane_proof() -> dict[str, Any]:
@@ -9141,29 +8923,11 @@ def verify_application_python_nested_namespace_function_growth_plane(
         and bool(scenarios.get("python_nested_namespace_function_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_nested_namespace_function_growth_plane_proof() -> dict[str, Any]:
@@ -9707,29 +9471,11 @@ def verify_application_python_deep_nested_namespace_function_growth_plane(
         and bool(scenarios.get("python_deep_nested_namespace_function_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_deep_nested_namespace_function_growth_plane_proof() -> dict[str, Any]:
@@ -10283,29 +10029,11 @@ def verify_application_python_deep_nested_namespace_class_static_growth_plane(
         and bool(scenarios.get("python_deep_nested_namespace_class_static_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_deep_nested_namespace_class_static_growth_plane_proof() -> dict[str, Any]:
@@ -10873,29 +10601,11 @@ def verify_application_python_triple_nested_namespace_class_static_growth_plane(
         and bool(scenarios.get("python_triple_nested_namespace_class_static_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_triple_nested_namespace_class_static_growth_plane_proof() -> dict[str, Any]:
@@ -11482,29 +11192,11 @@ def verify_application_python_quadruple_nested_namespace_class_static_growth_pla
         and bool(scenarios.get("python_quadruple_nested_namespace_class_static_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_quadruple_nested_namespace_class_static_growth_plane_proof() -> dict[str, Any]:
@@ -12100,29 +11792,11 @@ def verify_application_python_quintuple_nested_namespace_class_instance_growth_p
         and bool(scenarios.get("python_quintuple_nested_namespace_class_instance_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_quintuple_nested_namespace_class_instance_growth_plane_proof() -> dict[str, Any]:
@@ -12720,29 +12394,11 @@ def verify_application_python_quintuple_nested_namespace_class_static_growth_pla
         and bool(scenarios.get("python_quintuple_nested_namespace_class_static_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_quintuple_nested_namespace_class_static_growth_plane_proof() -> dict[str, Any]:
@@ -13341,29 +12997,11 @@ def verify_application_python_sextuple_nested_namespace_class_static_growth_plan
         and bool(scenarios.get("python_sextuple_nested_namespace_class_static_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_sextuple_nested_namespace_class_static_growth_plane_proof() -> dict[str, Any]:
@@ -13932,29 +13570,11 @@ def verify_application_python_sextuple_nested_namespace_class_instance_growth_pl
         and bool(scenarios.get("python_sextuple_nested_namespace_class_instance_selected"))
     )
     origin_ok = origin.get("kind") == "pypi-live" and not _source_is_stewardship(origin)
-    ok = (
-        digest_ok
-        and catalog_ok
-        and grade_ok
-        and winner_ok
-        and live_ok
-        and kind_ok
-        and overlay_ok
-        and selected_ok
-        and origin_ok
+    return _verification_result(
+        digest_ok=digest_ok, catalog_ok=catalog_ok, grade_ok=grade_ok,
+        winner_ok=winner_ok, live_ok=live_ok, kind_ok=kind_ok,
+        overlay_ok=overlay_ok, origin_ok=origin_ok, selected_ok=selected_ok,
     )
-    return {
-        "ok": ok,
-        "digest_ok": digest_ok,
-        "catalog_ok": catalog_ok,
-        "grade_ok": grade_ok,
-        "winner_ok": winner_ok,
-        "live_ok": live_ok,
-        "kind_ok": kind_ok,
-        "overlay_ok": overlay_ok,
-        "origin_ok": origin_ok,
-        "selected_ok": selected_ok,
-    }
 
 
 def builtin_application_python_sextuple_nested_namespace_class_instance_growth_plane_proof() -> dict[str, Any]:

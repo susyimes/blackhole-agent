@@ -2,6 +2,7 @@
 
 import atexit
 import hashlib
+import importlib.util
 import json
 import os
 import sys
@@ -23,7 +24,9 @@ import pytest  # noqa: E402
 
 def _observe_test_imports(directory):
     """Record sibling test sources even when a loader removes them from sys.modules."""
-    tests = Path.cwd() / "tests"
+    names = json.loads((directory.parent / "test-files.json").read_bytes())
+    paths = {os.path.normcase(os.path.abspath(name)): name for name in names}
+    basenames = {os.path.basename(path) for path in paths}
     loaded = set()
     opaque = False
     pid = os.getpid()
@@ -31,10 +34,11 @@ def _observe_test_imports(directory):
     def remember(filename):
         nonlocal opaque
         name = os.path.normcase(os.path.basename(filename)) if isinstance(filename, str) else ""
-        if name.startswith("test_") and name.endswith(".py"):
+        if name in basenames:
             try:
-                if Path(os.path.abspath(filename)).parent == tests:
-                    loaded.add(name)
+                source = paths.get(os.path.normcase(os.path.abspath(filename)))
+                if source is not None:
+                    loaded.add(source)
             except (OSError, ValueError):
                 opaque = True
 
@@ -64,6 +68,38 @@ if __name__ == "_blackhole_pytest_cases":
     # Install before pytest loads the initial conftests. Only a serial worker publishes a receipt.
     _shard_dir = Path(__file__).resolve().parent
     _save_test_imports = _observe_test_imports(_shard_dir)
+
+    def pytest_sessionstart(session):
+        # Start with the project's normal rootdir and config even for a one-file shard.
+        targets = json.loads((_shard_dir / "targets.json").read_bytes())
+        args = session.config.args
+        session.config.args = targets
+        if not any("::" in arg for arg in args):
+            return
+        selected = defaultdict(list)
+        roots = []
+        for arg in args:
+            name, separator, _ = arg.partition("::")
+            path = Path(name).resolve()
+            if session.config.option.pyargs and not path.exists():
+                spec = importlib.util.find_spec(name)
+                if spec and spec.origin:
+                    path = Path(spec.origin).resolve()
+                    if spec.submodule_search_locations is not None:
+                        path = path.parent
+            if separator:
+                if not path.is_file():
+                    raise pytest.UsageError(f"sharding a named case requires a project file: {arg}")
+                selected[path].append(arg)
+            else:
+                roots.append(path)
+        session.config.args = []
+        for target in targets:
+            path = Path(target).resolve()
+            if path in selected and not any(path.is_relative_to(root) for root in roots):
+                session.config.args.extend(selected[path])
+            else:
+                session.config.args.append(target)
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_cmdline_main(config):

@@ -2,7 +2,7 @@
 
 Shared inputs include the pytest interpreter's installed distribution records
 and tracked, nonignored, or standalone project files. Workers without import
-evidence depend on all top-level tests.
+evidence depend on every discovered test file.
 On a collection interruption, a serial worker can re-import surviving modules.
 Previously entered test cases keep their original positions across retries.
 Use --no-resume for external state.
@@ -29,23 +29,21 @@ from uuid import uuid4
 
 from blackhole_agent.file_guard import atomic_write_json, file_guard, try_file_guard
 from blackhole_agent.process_capture import ProcessCancelled, run_captured_process
-from blackhole_agent.suite_inputs import file_digest, inputs_digest, shard_claim_directory, suite_inputs
+from blackhole_agent.suite_inputs import (
+    PYTEST_PREFLIGHT_TIMEOUT, discover_suite, file_digest, inputs_digest, list_test_files as list_test_files,
+    resolve_pytest_command, shard_claim_directory, suite_inputs,
+)
 from blackhole_agent.validation_env import interpreter_fingerprint
 
 DEFAULT_SHARD_COUNT = 8
 DEFAULT_SHARD_TIMEOUT = 600
 DEFAULT_LEDGER = Path("artifacts") / "suite-shards-ledger.json"
-PYTEST_PREFLIGHT_TIMEOUT = 60
-
-
-def list_test_files(repo_root: Path) -> list[Path]:
-    return sorted(p for p in (Path(repo_root) / "tests").glob("test_*.py") if p.is_file())
 
 
 def shard_files(
     files: Sequence[Path],
     shard_count: int,
-    weights: Mapping[str, float] | None = None,
+    weights: Mapping[str | Path, float] | None = None,
 ) -> list[list[Path]]:
     """Deal round-robin initially, then pack longest-running files first."""
     count = min(max(1, int(shard_count)), len(files))
@@ -54,11 +52,12 @@ def shard_files(
         return [ordered[i::count] for i in range(count)]
     shards: list[list[Path]] = [[] for _ in range(count)]
     loads = [0.0] * count
-    ordered = sorted(files, key=lambda path: (-float(weights.get(path.name, 0.0)), str(path)))
+    costs = {path: float(weights.get(path, weights.get(path.name, 0.0))) for path in files}
+    ordered = sorted(files, key=lambda path: (-costs[path], str(path)))
     for path in ordered:
         index = min(range(count), key=lambda i: (loads[i], len(shards[i]), i))
         shards[index].append(path)
-        loads[index] += float(weights.get(path.name, 0.0))
+        loads[index] += costs[path]
     return [shard for shard in shards if shard]
 
 
@@ -91,7 +90,7 @@ def parse_test_durations(output: str) -> tuple[dict[str, float], list[dict[str, 
 def _duration_profile(per_test: dict[str, float]) -> tuple[dict[str, float], list[dict[str, Any]]]:
     per_file: dict[str, float] = {}
     for nodeid, seconds in per_test.items():
-        name = nodeid.split("::")[0].replace("\\", "/").rsplit("/", 1)[-1]
+        name = nodeid.partition("::")[0].replace("\\", "/")
         per_file[name] = per_file.get(name, 0.0) + seconds
     slowest = sorted(per_test.items(), key=lambda item: (-item[1], item[0]))[:10]
     return (
@@ -195,35 +194,6 @@ def _test_dependencies(directory: Path, hashes: dict[str, str]) -> dict[str, str
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return hashes  # Missing or incomplete observation, e.g. xdist or a nested Python process.
-
-
-def _locked_pytest_spec() -> str:
-    try:
-        text = (Path(__file__).resolve().parents[2] / "uv.lock").read_text(encoding="utf-8", errors="replace")
-    except (OSError, IndexError):
-        return "pytest"
-    match = re.search(r'(?ms)^\[\[package\]\]\s*^name = "pytest"\s*^version = "([^"]+)"', text)
-    return f"pytest=={match.group(1)}" if match else "pytest"
-
-
-def resolve_pytest_command() -> tuple[list[str], str]:
-    """Prefer ambient pytest, falling back to uv for a bare mission venv."""
-
-    ambient = [sys.executable, "-m", "pytest"]
-    try:
-        check = subprocess.run(
-            [sys.executable, "-c", "import pytest"], capture_output=True, timeout=PYTEST_PREFLIGHT_TIMEOUT,
-        )
-        if check.returncode == 0:
-            return ambient, "ambient"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    uv = shutil.which("uv")
-    if uv is None:
-        return ambient, "ambient-missing-pytest"
-    version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    launcher = [uv, "run", "--python", version, "--with", _locked_pytest_spec(), "--no-project"]
-    return [*launcher, "--", "python", "-m", "pytest"], "uv-ephemeral"
 
 
 class _CaseWatch:
@@ -365,7 +335,8 @@ def _run_shard(
         while (remaining := started + timeout - time.monotonic()) > 0:
             crash_exit = None
             try:
-                completed = run_captured_process([*command, *targets], cwd=repo_root, env=env, timeout=remaining,
+                (directory / "targets.json").write_text(json.dumps(targets), encoding="ascii")
+                completed = run_captured_process(command, cwd=repo_root, env=env, timeout=remaining,
                                                  cancel_event=watch if case_timeout or collection_timeout else None)
                 output = completed.stdout + completed.stderr
                 watch.refresh()
@@ -373,6 +344,8 @@ def _run_shard(
                     if not (watch.crashes or watch.timeouts or watch.collection_interruptions):
                         code = completed.returncode
                         status = "passed" if code == 0 else "failed"
+                        if code == 5 and (directory / "collection.json").is_file() and not watch.collection["nodeids"]:
+                            status = "empty"
                     elif completed.returncode not in (0, 1):
                         code, status = completed.returncode, "error"
                     break
@@ -424,25 +397,39 @@ def run_suite_shards(
     root = Path(repo_root).resolve()
     ledger_file = (root / (ledger_path or DEFAULT_LEDGER)).resolve()
     ledger = _load_ledger(ledger_file)
-    weights = ledger_file_weights(ledger) if balance else {}
     pytest_command, pytest_runner = resolve_pytest_command()
     env = dict(os.environ)
     if (root / "src").is_dir():
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(root / "src"), env.get("PYTHONPATH"))))
     errors = []
 
+    def discover():
+        try:
+            return discover_suite(root, pytest_command=pytest_command, env=env,
+                                  timeout=min(PYTEST_PREFLIGHT_TIMEOUT, shard_timeout))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            errors.append(str(exc))
+            return None
+
+    collection = discover()
+    files = list(collection.files) if collection else []
+
     def snapshot():
         try:
-            shared, tests = suite_inputs(root, ledger_file)
+            shared, tests = suite_inputs(root, ledger_file, collection)
             runtime = interpreter_fingerprint(pytest_command[:-2], root, env, timeout=PYTEST_PREFLIGHT_TIMEOUT)
             return (shared, runtime), tests
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             errors.append(str(exc))
             return None
 
-    initial = snapshot()
-    files = sorted(initial[1]) if initial is not None else list_test_files(root)
-    test_hashes = {os.path.normcase(path.name): digest.hex() for path, digest in initial[1].items()} if initial else {}
+    initial = snapshot() if files else None
+    names = {path: path.relative_to(root).as_posix() for path in files}
+    test_hashes = {names[path]: digest.hex() for path, digest in initial[1].items()} if initial else {}
+    timings = ledger_file_weights(ledger) if balance else {}
+    # Older ledgers recorded the basename of modules directly inside tests/.
+    weights = {p: max(timings.get(name, 0.0), timings.get(p.name, 0.0) if p.parent == root / "tests" else 0.0)
+               for p, name in names.items()} if timings else {}
     shards = shard_files(files, shard_count, weights=weights)
     settings = {k: v for k, v in env.items() if k.startswith("PYTEST_") or k == "PYTHONPATH"}
     # Adding a module can satisfy an optional import that previously found nothing.
@@ -458,6 +445,7 @@ def run_suite_shards(
     records: list[dict[str, Any]] = []
     jobs = _claimed_shards(shards, files, ledger_file if initial else None)
     with tempfile.TemporaryDirectory(prefix="blackhole-suite-shards-") as overlay, closing(jobs):
+        (Path(overlay) / "test-files.json").write_text(json.dumps(list(names.values())), encoding="ascii")
         env["BLACKHOLE_DURABLE_ROOT"] = overlay
         # Equal-length edits inside a bytecode timestamp tick must reach the interpreter.
         env["PYTHONPYCACHEPREFIX"] = str(Path(overlay) / "pycache")
@@ -468,7 +456,7 @@ def run_suite_shards(
             }
             records.append(entry)
             if weights:
-                entry["estimated_seconds"] = round(sum(weights.get(path.name, 0.0) for path in group), 3)
+                entry["estimated_seconds"] = round(sum(weights[path] for path in group), 3)
             reusable = None
             if resume and initial is not None:
                 previous = _load_ledger(ledger_file)["shards"].get(key)
@@ -486,13 +474,11 @@ def run_suite_shards(
                 result = _run_shard(root, group, timeout=shard_timeout, env=env, pytest_command=pytest_command,
                                     case_timeout=case_timeout, collection_timeout=collection_timeout, directory=directory)
                 entry.update(result)
-            if initial is None:
-                continue
-            if snapshot() != initial:
+            if (last and discover() != collection) or (initial is not None and snapshot() != initial):
                 entry["status"] = "inputs_changed"
                 errors.append("checkout or pytest environment changed during the suite run")
                 break
-            if result is not None:
+            if result is not None and initial is not None:
                 saved = dict(result, context=context, run_id=run_id, execution_context=execution_context)
                 if result["status"] == "passed":
                     saved["test_dependencies"] = _test_dependencies(directory, test_hashes)
@@ -504,6 +490,7 @@ def run_suite_shards(
     report: dict[str, Any] = {
         "shards_total": len(shards),
         "shards_passed": sum(1 for record in records if record["status"] == "passed"),
+        "shards_empty": sum(1 for record in records if record["status"] == "empty"),
         "shards_failed": sum(1 for record in records if record["status"] in ("failed", "error", "inputs_changed")),
         "shards_timed_out": sum(1 for record in records if record["status"] == "timed_out"),
         "shards_resumed": sum(1 for record in records if record["resumed"]),
@@ -516,13 +503,13 @@ def run_suite_shards(
     }
     if errors:
         report["input_errors"] = errors
-    report["ok"] = bool(records) and all(record["status"] == "passed" for record in records)
+    report["ok"] = bool(report["shards_passed"]) and all(record["status"] in {"passed", "empty"} for record in records)
     return report
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the unit suite in bounded, resumable shards.")
-    parser.add_argument("--repo", default=".", help="repository root containing tests/")
+    parser.add_argument("--repo", default=".", help="repository root for pytest discovery")
     parser.add_argument("--replay-promotion", type=Path, metavar="RECEIPT_OR_BUNDLE",
                         help="replay a promotion receipt or a portable Unbound rejection bundle")
     replay_mode = parser.add_mutually_exclusive_group()

@@ -1,15 +1,76 @@
-"""Identify the checkout bytes on which resumable pytest shards depend."""
+"""Discover the configured pytest suite and fingerprint its working inputs."""
 
 import hashlib
+import json
 import os
+import re
+import shutil
 import stat
 import subprocess
+import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, NamedTuple, Sequence
+
+from blackhole_agent.process_capture import run_captured_process
 
 
 _CACHE_DIRS = {".git", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".venv", "__pycache__"}
+PYTEST_PREFLIGHT_TIMEOUT = 60
+
+
+class SuiteCollection(NamedTuple):
+    files: tuple[Path, ...]
+    configs: tuple[Path, ...]
+
+
+def _locked_pytest_spec() -> str:
+    try:
+        text = (Path(__file__).resolve().parents[2] / "uv.lock").read_text(encoding="utf-8", errors="replace")
+    except (OSError, IndexError):
+        return "pytest"
+    match = re.search(r'(?ms)^\[\[package\]\]\s*^name = "pytest"\s*^version = "([^"]+)"', text)
+    return f"pytest=={match.group(1)}" if match else "pytest"
+
+
+def resolve_pytest_command() -> tuple[list[str], str]:
+    """Prefer ambient pytest, falling back to uv for a bare mission venv."""
+    ambient = [sys.executable, "-m", "pytest"]
+    try:
+        check = subprocess.run(
+            [sys.executable, "-c", "import pytest"], capture_output=True, timeout=PYTEST_PREFLIGHT_TIMEOUT,
+        )
+        if check.returncode == 0:
+            return ambient, "ambient"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    uv = shutil.which("uv")
+    if uv is None:
+        return ambient, "ambient-missing-pytest"
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    launcher = [uv, "run", "--python", version, "--with", _locked_pytest_spec(), "--no-project"]
+    return [*launcher, "--", "python", "-m", "pytest"], "uv-ephemeral"
+
+
+def discover_suite(root: Path, *, pytest_command: Sequence[str] | None = None, env: dict[str, str] | None = None,
+                   timeout: float = PYTEST_PREFLIGHT_TIMEOUT) -> SuiteCollection:
+    root = root.resolve()
+    launcher = (pytest_command or resolve_pytest_command()[0])[:-2]
+    with tempfile.TemporaryDirectory(prefix="blackhole-pytest-discovery-") as scratch:
+        manifest = Path(scratch) / "files.json"
+        discovery_env = dict(os.environ if env is None else env, BLACKHOLE_DURABLE_ROOT=scratch,
+                             PYTHONPYCACHEPREFIX=str(Path(scratch) / "pycache"))
+        worker = Path(__file__).with_name("_suite_discovery.py")
+        result = run_captured_process([*launcher, str(worker), str(manifest)], cwd=root, env=discovery_env, timeout=timeout)
+        if result.returncode or not manifest.is_file():
+            raise ValueError(f"pytest discovery failed ({result.returncode}): {(result.stdout + result.stderr)[-1600:]}")
+        receipt = json.loads(manifest.read_bytes())
+        return SuiteCollection(tuple(root / name for name in receipt["files"]), tuple(map(Path, receipt["configs"])))
+
+
+def list_test_files(repo_root: Path) -> list[Path]:
+    return list(discover_suite(Path(repo_root)).files)
 
 
 def _walk_error(error: OSError) -> None:
@@ -67,16 +128,16 @@ def shard_claim_directory(ledger: Path) -> Path:
     return ledger.with_name(f".{ledger.name}.claims")
 
 
-def suite_inputs(root: Path, ledger: Path) -> tuple[str, dict[Path, bytes]]:
-    test_dir = root / "tests"
-    if test_dir.exists():
-        _check_directory(test_dir)
-    tests = {p: file_digest(p) for p in test_dir.glob("test_*.py") if p.is_file()}
+def suite_inputs(root: Path, ledger: Path, collection: SuiteCollection | None = None) -> tuple[str, dict[Path, bytes]]:
+    root = root.resolve()
+    collection = collection or discover_suite(root)
+    tests = {path: file_digest(path) for path in collection.files}
     if not tests:
         return inputs_digest(()), tests
     excluded = {ledger, ledger.with_name(ledger.name + ".guard"), *tests}
     claims = shard_claim_directory(ledger)
-    paths = set()
+    # Pytest can use a local conftest or configuration file even when Git ignores it.
+    paths = {path.relative_to(root) if path.is_relative_to(root) else path for path in collection.configs}
     for path in _project_files(root):
         if path.suffix in {".pyc", ".pyo"} or _CACHE_DIRS.intersection(path.parts) or root / path in excluded:
             continue
@@ -85,7 +146,7 @@ def suite_inputs(root: Path, ledger: Path) -> tuple[str, dict[Path, bytes]]:
         if root / path.parent == ledger.parent and path.suffix == ".tmp" and path.name.startswith(f".{ledger.name}-"):
             continue
         paths.add(path)
-    parents = {path.parent for path in paths}
+    parents = {path.parent for path in paths if not path.is_absolute()} | {path.parent.relative_to(root) for path in tests}
     for parent in sorted(parents | {p for directory in parents for p in directory.parents}):
         try:
             _check_directory(root / parent)
