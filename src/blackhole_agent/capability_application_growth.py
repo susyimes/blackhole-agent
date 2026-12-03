@@ -1363,6 +1363,28 @@ def application_growth_plane_proof_command() -> str:
     )
 
 
+def _register_growth_capability(
+    repo_root: Path, ledger_path: Path, ledger: CapabilityLedger, capability: Capability, *, timeout: int,
+) -> dict[str, Any]:
+    """Register and prove a capability, then merge its result with changes made during proof."""
+    ledger = register_capability(ledger, capability, replace=True)
+    save_ledger(ledger_path, ledger)
+    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=timeout)
+    stamped = ledger.capabilities[capability.id]
+    disk = load_ledger(ledger_path)
+    merged = dict(disk.capabilities)
+    merged[stamped.id] = stamped
+    save_ledger(
+        ledger_path,
+        CapabilityLedger(
+            schema_version=disk.schema_version,
+            updated_at=utc_now_iso(),
+            capabilities=merged,
+        ),
+    )
+    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+
+
 def register_application_growth_plane_capability(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     """Register (idempotently) and prove the application-growth plane."""
 
@@ -1412,22 +1434,7 @@ def register_application_growth_plane_capability(repo_root: Path = REPO_ROOT) ->
         ),
         tags=("foraging", "plane", "application", "growth"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=280)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=280)
 
 
 def demo_application_growth_plane() -> dict[str, Any]:
@@ -1799,22 +1806,7 @@ def register_application_live_growth_plane_capability(repo_root: Path = REPO_ROO
         ),
         tags=("foraging", "plane", "application", "growth", "live-registry"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=280)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=280)
 
 
 def demo_application_live_growth_plane() -> dict[str, Any]:
@@ -2208,22 +2200,7 @@ def register_application_registry_growth_plane_capability(repo_root: Path = REPO
         ),
         tags=("foraging", "plane", "application", "growth", "registry-archive"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=280)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=280)
 
 
 def demo_application_registry_growth_plane() -> dict[str, Any]:
@@ -2657,22 +2634,7 @@ def register_application_live_fetch_growth_plane_capability(repo_root: Path = RE
         ),
         tags=("foraging", "plane", "application", "growth", "live-fetch"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=280)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=280)
 
 
 def demo_application_live_fetch_growth_plane() -> dict[str, Any]:
@@ -3221,22 +3183,7 @@ def register_application_runtime_deps_growth_plane_capability(repo_root: Path = 
         ),
         tags=("foraging", "plane", "application", "growth", "runtime-deps"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=280)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=280)
 
 
 def demo_application_runtime_deps_growth_plane() -> dict[str, Any]:
@@ -3689,22 +3636,7 @@ def register_application_node_runtime_deps_growth_plane_capability(repo_root: Pa
         ),
         tags=("foraging", "plane", "application", "growth", "runtime-deps", "node"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=280)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=280)
 
 
 def demo_application_node_runtime_deps_growth_plane() -> dict[str, Any]:
@@ -4362,22 +4294,7 @@ def _register_node_export_plane(spec: Mapping[str, Any], repo_root: Path = REPO_
         capability_delta=str(spec["capability_delta"]),
         tags=("foraging", "plane", "application", "growth", "node", str(spec["tag"])),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=280)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=280)
 
 
 def _demo_node_export_plane(spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -4941,22 +4858,7 @@ def register_application_node_class_static_growth_plane_capability(
         ),
         tags=("foraging", "plane", "application", "growth", "node", "class-static"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=280)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=280)
 
 
 def demo_application_node_class_static_growth_plane() -> dict[str, Any]:
@@ -5437,22 +5339,7 @@ def register_application_node_named_class_static_growth_plane_capability(
         ),
         tags=("foraging", "plane", "application", "growth", "node", "named-class-static"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=360)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=360)
 
 
 def demo_application_node_named_class_static_growth_plane() -> dict[str, Any]:
@@ -5936,22 +5823,7 @@ def register_application_node_named_class_instance_growth_plane_capability(
         ),
         tags=("foraging", "plane", "application", "growth", "node", "named-class-instance"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=360)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=360)
 
 
 def demo_application_node_named_class_instance_growth_plane() -> dict[str, Any]:
@@ -6461,22 +6333,7 @@ def register_application_node_named_class_construct_growth_plane_capability(
         ),
         tags=("foraging", "plane", "application", "growth", "node", "named-class-construct"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=360)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=360)
 
 
 def demo_application_node_named_class_construct_growth_plane() -> dict[str, Any]:
@@ -6974,22 +6831,7 @@ def register_application_python_class_instance_growth_plane_capability(
         ),
         tags=("foraging", "plane", "application", "growth", "python", "class-instance"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=360)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=360)
 
 
 def demo_application_python_class_instance_growth_plane() -> dict[str, Any]:
@@ -7494,22 +7336,7 @@ def register_application_python_class_static_growth_plane_capability(
         ),
         tags=("foraging", "plane", "application", "growth", "python", "class-static"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=360)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=360)
 
 
 def demo_application_python_class_static_growth_plane() -> dict[str, Any]:
@@ -8046,22 +7873,7 @@ def register_application_python_nested_namespace_class_static_growth_plane_capab
         ),
         tags=("foraging", "plane", "application", "growth", "python", "nested-namespace", "class-static"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=360)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=360)
 
 
 def demo_application_python_nested_namespace_class_static_growth_plane() -> dict[str, Any]:
@@ -8611,22 +8423,7 @@ def register_application_python_nested_namespace_class_instance_growth_plane_cap
         ),
         tags=("foraging", "plane", "application", "growth", "python", "nested-namespace", "class-instance"),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=720)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=720)
 
 
 def demo_application_python_nested_namespace_class_instance_growth_plane() -> dict[str, Any]:
@@ -9196,22 +8993,7 @@ def register_application_python_deep_nested_namespace_class_instance_growth_plan
             "deep-nested",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=1800)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=1800)
 
 
 def demo_application_python_deep_nested_namespace_class_instance_growth_plane() -> dict[str, Any]:
@@ -9795,22 +9577,7 @@ def register_application_python_nested_namespace_function_growth_plane_capabilit
             "function",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=600)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=600)
 
 
 def demo_application_python_nested_namespace_function_growth_plane() -> dict[str, Any]:
@@ -10400,22 +10167,7 @@ def register_application_python_deep_nested_namespace_function_growth_plane_capa
             "deep-nested",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=1800)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=1800)
 
 
 def demo_application_python_deep_nested_namespace_function_growth_plane() -> dict[str, Any]:
@@ -11018,22 +10770,7 @@ def register_application_python_deep_nested_namespace_class_static_growth_plane_
             "deep-nested",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=1800)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=1800)
 
 
 def demo_application_python_deep_nested_namespace_class_static_growth_plane() -> dict[str, Any]:
@@ -11650,22 +11387,7 @@ def register_application_python_triple_nested_namespace_class_static_growth_plan
             "triple-nested",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=1800)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=1800)
 
 
 def demo_application_python_triple_nested_namespace_class_static_growth_plane() -> dict[str, Any]:
@@ -12301,22 +12023,7 @@ def register_application_python_quadruple_nested_namespace_class_static_growth_p
             "quadruple-nested",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=1800)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=1800)
 
 
 def demo_application_python_quadruple_nested_namespace_class_static_growth_plane() -> dict[str, Any]:
@@ -12956,22 +12663,7 @@ def register_application_python_quintuple_nested_namespace_class_instance_growth
             "quintuple-nested",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=1800)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=1800)
 
 
 def demo_application_python_quintuple_nested_namespace_class_instance_growth_plane() -> dict[str, Any]:
@@ -13612,22 +13304,7 @@ def register_application_python_quintuple_nested_namespace_class_static_growth_p
             "quintuple-nested",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=1800)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=1800)
 
 
 def demo_application_python_quintuple_nested_namespace_class_static_growth_plane() -> dict[str, Any]:
@@ -14241,22 +13918,7 @@ def register_application_python_sextuple_nested_namespace_class_static_growth_pl
             "sextuple-nested",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=1800)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=1800)
 
 
 def demo_application_python_sextuple_nested_namespace_class_static_growth_plane() -> dict[str, Any]:
@@ -14926,22 +14588,7 @@ def _register_synthetic_nested_codec_instance_capability(
             tag,
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=180)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=180)
 
 
 def _python_nested_instance_predecessor_dependencies(
@@ -15313,22 +14960,7 @@ def register_application_python_sextuple_nested_namespace_class_instance_growth_
             "sextuple-nested",
         ),
     )
-    ledger = register_capability(ledger, capability, replace=True)
-    save_ledger(ledger_path, ledger)
-    ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=1800)
-    stamped = ledger.capabilities[capability.id]
-    disk = load_ledger(ledger_path)
-    merged = dict(disk.capabilities)
-    merged[stamped.id] = stamped
-    save_ledger(
-        ledger_path,
-        CapabilityLedger(
-            schema_version=disk.schema_version,
-            updated_at=utc_now_iso(),
-            capabilities=merged,
-        ),
-    )
-    return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+    return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=1800)
 
 
 def demo_application_python_sextuple_nested_namespace_class_instance_growth_plane() -> dict[str, Any]:
@@ -15848,22 +15480,7 @@ def _install_copied_nested_instance_planes() -> None:
                     f"{_latin}-nested",
                 ),
             )
-            ledger = register_capability(ledger, capability, replace=True)
-            save_ledger(ledger_path, ledger)
-            ledger, proof = prove_capability(ledger, capability.id, cwd=repo_root, timeout=180)
-            stamped = ledger.capabilities[capability.id]
-            disk = load_ledger(ledger_path)
-            merged = dict(disk.capabilities)
-            merged[stamped.id] = stamped
-            save_ledger(
-                ledger_path,
-                CapabilityLedger(
-                    schema_version=disk.schema_version,
-                    updated_at=utc_now_iso(),
-                    capabilities=merged,
-                ),
-            )
-            return {"ok": proof.ok, "exit_code": proof.exit_code, "summary": proof.summary}
+            return _register_growth_capability(repo_root, ledger_path, ledger, capability, timeout=180)
 
         def demo(_latin: str = latin) -> dict[str, Any]:
             result = globals()[

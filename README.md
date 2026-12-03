@@ -53,6 +53,13 @@ invocation. Exact dependency pins can replay offline. The forager also
 reads older flat downloads when their `package.json` matches the requested
 name and release. [npm scopes](https://docs.npmjs.com/cli/v11/using-npm/scope/)
 
+If a registry download is interrupted, rerun the fetch with the same download
+directory. For a PyPI archive with a SHA-256 digest or an npm tarball with a
+registry shasum, the client requests the missing bytes when the URL and digest
+still match. A mirror can also return the whole file. Readers keep access to
+the previous archive until the replacement passes its checksum and, for npm,
+its package name and version checks. [HTTP range requests](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2)
+
 Goal sessions share execution ownership across servers using the same root.
 Clients can follow `GET /sessions/{id}/events` or cancel a running tool with
 `DELETE /sessions/{id}` through either server. If the worker process exits,

@@ -20,7 +20,6 @@ grade and runs each acquired capability. Durations and timestamps are diagnostic
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -33,7 +32,7 @@ import tempfile
 import zlib
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 from urllib.parse import quote
 
 from blackhole_agent.capability_absorption import (
@@ -68,7 +67,10 @@ from blackhole_agent.capability_compounder import (
     utc_now_iso,
 )
 from blackhole_agent.durable_state import durable_read_path
-from blackhole_agent.file_guard import file_guard, replace_file
+from blackhole_agent.file_guard import file_guard
+
+if TYPE_CHECKING:
+    from urllib.request import Request
 
 SCHEMA_VERSION = 1
 
@@ -2597,7 +2599,7 @@ def infer_acquisition_spec(
 # ---------------------------------------------------------------------------
 
 
-def _urlopen(url: str, timeout: int):
+def _urlopen(url: str | Request, timeout: int):
     """Open one live registry URL. Callers that only encode text never reach it."""
 
     import urllib.request
@@ -2614,6 +2616,7 @@ def _fetch_pypi_distribution(
     name: str, version: str | None, dest_dir: Path, timeout: int, *package_types: str,
 ) -> dict[str, Any]:
     from http.client import HTTPException
+    from blackhole_agent.registry_download import download_archive
 
     api = f"https://pypi.org/pypi/{name}/json" if not version else f"https://pypi.org/pypi/{name}/{version}/json"
     try:
@@ -2647,22 +2650,12 @@ def _fetch_pypi_distribution(
     if expected and _file_digest(dest) == expected:
         return {**record, "sha256": expected, "cache_hit": True}
     try:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".download-") as work:
-            pending = Path(work) / "archive"
-            digest = hashlib.sha256()
-            with _urlopen(url, timeout=timeout) as response, pending.open("wb") as output:
-                while chunk := response.read(1024 * 1024):
-                    digest.update(chunk)
-                    output.write(chunk)
-            actual = digest.hexdigest()
-            if expected and actual != expected:
-                error = f"sha256 mismatch: expected {expected}, got {actual}"
-                return {"ok": False, "stage": "fetch", "name": name, "error": error}
-            replace_file(pending, dest)
+        archive = download_archive(url, dest, algorithm="sha256", expected=expected, open_url=_urlopen, timeout=timeout)
+    except ValueError as exc:
+        return {"ok": False, "stage": "fetch", "name": name, "error": str(exc)}
     except (OSError, HTTPException) as exc:
         return {"ok": False, "stage": "fetch", "name": name, "error": f"{kind} download failed: {exc}"}
-    return {**record, "sha256": actual}
+    return {**record, **archive}
 
 
 def fetch_pypi_sdist(
@@ -2694,6 +2687,7 @@ def fetch_npm_tarball(
 ) -> dict[str, Any]:
     """Publish a complete npm tarball only after checking its checksum and manifest."""
     from http.client import HTTPException
+    from blackhole_agent.registry_download import download_archive
 
     failure = {"ok": False, "stage": "fetch", "name": name}
     if not _NPM_NAME.fullmatch(name):
@@ -2718,25 +2712,20 @@ def fetch_npm_tarball(
         return {**failure, "error": "registry release ships no tarball"}
     folder = _npm_cache_dir(dest_dir, name)
     dest = folder / f"{name.rsplit('/', 1)[-1]}-{resolved}.tgz"
-    sha1, sha256 = hashlib.sha1(), hashlib.sha256()
+
+    def check_manifest(path: Path) -> None:
+        if not npm_archive_matches(path, name, resolved):
+            raise ValueError(f"tarball package.json does not match {name}@{resolved}")
+
     try:
-        folder.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=folder, prefix=".download-") as work:
-            pending = Path(work) / "archive"
-            with _urlopen(url, timeout=timeout) as response, pending.open("wb") as output:
-                while chunk := response.read(1024 * 1024):
-                    sha1.update(chunk)
-                    sha256.update(chunk)
-                    output.write(chunk)
-            if expected_shasum and sha1.hexdigest() != expected_shasum:
-                return {**failure, "error": f"shasum mismatch: expected {expected_shasum}, got {sha1.hexdigest()}"}
-            if not npm_archive_matches(pending, name, resolved):
-                return {**failure, "error": f"tarball package.json does not match {name}@{resolved}"}
-            replace_file(pending, dest)
+        archive = download_archive(url, dest, algorithm="sha1", expected=expected_shasum, open_url=_urlopen,
+                                   timeout=timeout, validate=check_manifest)
+    except ValueError as exc:
+        return {**failure, "error": str(exc)}
     except (OSError, HTTPException) as exc:
         return {**failure, "error": f"tarball download failed: {exc}"}
     return {"ok": True, "name": name, "version": resolved, "path": str(dest), "url": url,
-            "sha256": sha256.hexdigest(), "shasum": expected_shasum}
+            "shasum": expected_shasum, **archive}
 
 
 # ---------------------------------------------------------------------------
