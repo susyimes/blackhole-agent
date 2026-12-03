@@ -10,18 +10,21 @@ import argparse
 import base64
 import hashlib
 import json
-import shutil
+import os
+import re
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Mapping, Sequence
 
-from blackhole_agent.capability_absorption import SLUG_PATTERN, load_manifest
-from blackhole_agent.capability_compounder import atomic_write_json, default_ledger_path, utc_now_iso
+from blackhole_agent.capability_absorption import SLUG_PATTERN, _file_digest, load_manifest
+from blackhole_agent.capability_compounder import (
+    ACTIVE_CAPABILITY_ENV, REPO_ROOT_ENV, atomic_write_json, default_ledger_path, live_ledger_guard, utc_now_iso,
+)
 from blackhole_agent.capability_service import (
     ABSORBED_ID_PREFIX,
-    absorbed_root,
-    live_ledger_guard,
+    installed_tool_root,
+    tool_execution_slot,
     _run_governed_case,
 )
 from blackhole_agent.durable_state import durable_read_path, durable_write_path
@@ -94,8 +97,8 @@ def export_capability_bundle(root: Path, capability_id: str, out_path: Path) -> 
     if entry.get("last_proof_exit_code") != 0:
         raise BundleError("not_proved", f"capability is not proved: {capability_id}")
     slug = capability_id[len(ABSORBED_ID_PREFIX):]
-    tool_root = durable_read_path(absorbed_root(root) / slug)
     try:
+        tool_root = durable_read_path(installed_tool_root(root, slug, entry.get("bundle_revision")))
         manifest = load_manifest(tool_root)
     except ValueError as exc:
         raise BundleError("manifest_invalid", f"vendored manifest is not loadable: {exc}")
@@ -217,26 +220,45 @@ def _reproof_staged_tree(
     return {"cases_passed": len(results), "cases_total": len(results)}
 
 
-def _check_duplicate(document: dict[str, Any], capability_id: str, overwrite: bool) -> None:
-    if not overwrite and capability_id in document["capabilities"]:
+def prove_installed_bundle() -> dict[str, Any]:
+    """Replay the selected edition's frozen cases when the typed ledger requests a proof."""
+    root = Path(os.environ.get(REPO_ROOT_ENV) or Path.cwd()).resolve()
+    capability_id = os.environ.get(ACTIVE_CAPABILITY_ENV, "")
+    entry = _load_ledger_document(root)["capabilities"].get(capability_id, {})
+    if entry.get("origin") != "capability-bundle-import" or not capability_id.startswith(ABSORBED_ID_PREFIX):
+        raise BundleError("unknown_capability", f"no bundle installed for {capability_id}")
+    slug = capability_id[len(ABSORBED_ID_PREFIX):]
+    tree = durable_read_path(installed_tool_root(root, slug, entry.get("bundle_revision")))
+    with tool_execution_slot(root):
+        return {"ok": True, **_reproof_staged_tree(tree, load_manifest(tree), root=root)}
+
+
+def _check_target(document: dict[str, Any], capability_id: str, overwrite: bool, expected: str | None) -> None:
+    current = document["capabilities"].get(capability_id)
+    if expected is not None:
+        if not isinstance(current, dict) or current.get("imported_bundle_digest") != expected:
+            raise BundleError("bundle_version_conflict", f"{capability_id} is no longer on the expected bundle")
+    elif not overwrite and capability_id in document["capabilities"]:
         raise BundleError("duplicate", f"target ledger already registers {capability_id}")
 
 
 def import_capability_bundle_document(
-    bundle: Any, target_root: Path, *, overwrite: bool = False
+    bundle: Any, target_root: Path, *, overwrite: bool = False, expected_bundle_digest: str | None = None,
 ) -> dict[str, Any]:
-    """Verify, prove and install a bundle supplied by either the HTTP service or the CLI."""
+    """Prove a release privately and atomically select it for subsequent invocations."""
     payload = _verify_bundle(bundle)
-    seal = str(bundle.get("bundle_digest") or "")
-    capability_id = str(payload["capability_id"])
-    slug = str(payload["slug"])
+    seal, capability_id, slug = bundle["bundle_digest"], str(payload["capability_id"]), str(payload["slug"])
     target_root = Path(target_root)
-    _check_duplicate(_load_ledger_document(target_root), capability_id, overwrite)
-    tool_root = durable_write_path(absorbed_root(target_root) / slug)
-    tool_root.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=".bundle-staging-", dir=tool_root.parent))
-    staging, previous = work / "new", work / "previous"
-    try:
+    if expected_bundle_digest is not None and (
+        not isinstance(expected_bundle_digest, str) or not re.fullmatch("[0-9a-f]{64}", expected_bundle_digest)
+    ):
+        raise BundleError("malformed", "expected_bundle_digest must be a lowercase SHA-256 digest")
+    _check_target(_load_ledger_document(target_root), capability_id, overwrite, expected_bundle_digest)
+    release = durable_write_path(installed_tool_root(target_root, slug, seal))
+    store = durable_write_path(target_root / "capabilities")
+    store.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".bundle-staging-", dir=store) as directory:
+        staging = Path(directory) / "new"
         for relative, record in payload["files"].items():
             destination = staging / PurePosixPath(relative)
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -250,12 +272,13 @@ def import_capability_bundle_document(
         reproof = _reproof_staged_tree(staging, manifest, root=target_root)
         with live_ledger_guard(target_root):
             document = _load_ledger_document(target_root)
-            _check_duplicate(document, capability_id, overwrite)
+            _check_target(document, capability_id, overwrite, expected_bundle_digest)
             current = document["capabilities"].get(capability_id)
             now = utc_now_iso()
             registration = {
-                **payload["registration"], "id": capability_id, "last_proof_exit_code": 0,
-                "origin": "capability-bundle-import", "imported_bundle_digest": seal,
+                **{k: v for k, v in payload["registration"].items() if k in _ENTRY_FIELDS or k == "last_proved_at"},
+                "id": capability_id, "last_proof_exit_code": 0,
+                "origin": "capability-bundle-import", "imported_bundle_digest": seal, "bundle_revision": seal,
                 "import_reproof": {**reproof, "proved_at": now}, "imported_at": now, "updated_at": now,
             }
             if isinstance(current, dict):
@@ -264,22 +287,16 @@ def import_capability_bundle_document(
                         registration[field] = current[field]
             document["capabilities"][capability_id] = registration
             document["updated_at"] = now
-            if tool_root.exists():
-                tool_root.rename(previous)
-            try:
-                staging.rename(tool_root)
-                atomic_write_json(default_ledger_path(target_root), document)
-            except BaseException:
-                if not staging.exists():
-                    tool_root.rename(staging)
-                if previous.exists():
-                    previous.rename(tool_root)
-                raise
-        shutil.rmtree(previous, ignore_errors=True)
-    finally:
-        # Keep the original tree available for recovery if a rollback itself failed.
-        if not previous.exists():
-            shutil.rmtree(work, ignore_errors=True)
+            if release.exists():
+                actual = {p.relative_to(release).as_posix(): _file_digest(p) for p in _iter_tool_files(release)}
+                if actual != {name: row["sha256"] for name, row in payload["files"].items()}:
+                    raise BundleError("damaged_release", f"retained files differ from bundle {seal}")
+            else:
+                release.parent.mkdir(parents=True, exist_ok=True)
+                staging.rename(release)
+            # A crash before this write leaves a reusable tree. Readers of the old
+            # catalog still own a complete release, even if they are in another process.
+            atomic_write_json(default_ledger_path(target_root), document)
     return {
         "ok": True,
         "imported": True,
@@ -292,11 +309,13 @@ def import_capability_bundle_document(
 
 
 def import_capability_bundle(
-    bundle_path: Path, target_root: Path, *, overwrite: bool = False
+    bundle_path: Path, target_root: Path, *, overwrite: bool = False, expected_bundle_digest: str | None = None,
 ) -> dict[str, Any]:
     """Install a bundle file into the target checkout after local re-proof."""
 
-    return import_capability_bundle_document(_read_bundle(bundle_path), target_root, overwrite=overwrite)
+    return import_capability_bundle_document(
+        _read_bundle(bundle_path), target_root, overwrite=overwrite, expected_bundle_digest=expected_bundle_digest,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -309,7 +328,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     import_cmd = sub.add_parser("import")
     import_cmd.add_argument("bundle_path", type=Path)
     import_cmd.add_argument("--target-root", type=Path, required=True)
-    import_cmd.add_argument("--overwrite", action="store_true")
+    replacement = import_cmd.add_mutually_exclusive_group()
+    replacement.add_argument("--overwrite", action="store_true")
+    replacement.add_argument("--expected-bundle-digest", help="replace only the specified installed release")
     verify_cmd = sub.add_parser("verify")
     verify_cmd.add_argument("bundle_path", type=Path)
     args = parser.parse_args(argv)
@@ -317,7 +338,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.action == "export":
             outcome = export_capability_bundle(args.root, args.capability_id, args.out_path)
         elif args.action == "import":
-            outcome = import_capability_bundle(args.bundle_path, args.target_root, overwrite=args.overwrite)
+            outcome = import_capability_bundle(args.bundle_path, args.target_root, overwrite=args.overwrite,
+                                               expected_bundle_digest=args.expected_bundle_digest)
         else:
             outcome = verify_capability_bundle(args.bundle_path)
     except BundleError as exc:

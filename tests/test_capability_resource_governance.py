@@ -90,47 +90,7 @@ def test_capability_round_trip_preserves_quarantine() -> None:
 
 
 def test_quarantine_recorded_and_refused_fail_closed(tmp_path: Path) -> None:
-    root = tmp_path / "repo"
-    tool_dir = root / "capabilities" / "absorbed" / "boom"
-    tool_dir.mkdir(parents=True)
-    (tool_dir / "tool.py").write_text(
-        "import json, sys\njson.load(sys.stdin)\nprint('{\"done\": 1}')\n", encoding="utf-8"
-    )
-    (tool_dir / "absorption.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "slug": "boom",
-                "name": "boom",
-                "command": ["python", "tool.py"],
-                "requires": ["seed"],
-                "provides": ["done"],
-                "cases": [
-                    {"input": {"seed": "a"}, "expect": {"done": 1}},
-                    {"input": {"seed": "b"}, "expect": {"done": 1}},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    capability_id = "capability.absorbed-boom"
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "updated_at": "",
-                "capabilities": {
-                    capability_id: {
-                        "id": capability_id,
-                        "name": "boom",
-                        "last_proved_at": "2026-01-01T00:00:00Z",
-                        "last_proof_exit_code": 0,
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    root, capability_id = _fixture_repo(tmp_path, "boom", _OK_TOOL)
     violation = {
         "resource": "memory",
         "reason": "peak committed memory hit the enforced limit",
@@ -148,7 +108,7 @@ def test_quarantine_recorded_and_refused_fail_closed(tmp_path: Path) -> None:
     assert caught.value.extra["violation"] == "resource_quarantined"
 
 
-def _fixture_repo(tmp_path: Path, slug: str, tool_source: str, cases: list,
+def _fixture_repo(tmp_path: Path, slug: str, tool_source: str,
                   *, quarantined: bool = False) -> tuple[Path, str]:
     root = tmp_path / "repo"
     tool_dir = root / "capabilities" / "absorbed" / slug
@@ -163,7 +123,7 @@ def _fixture_repo(tmp_path: Path, slug: str, tool_source: str, cases: list,
                 "command": ["python", "tool.py"],
                 "requires": ["seed"],
                 "provides": ["done"],
-                "cases": cases,
+                "cases": [{"input": {"seed": value}, "expect": {"done": 1}} for value in ("a", "b")],
             }
         ),
         encoding="utf-8",
@@ -195,16 +155,7 @@ _FAIL_TOOL = "import sys\nsys.exit(3)\n"
 
 
 def test_reproof_reinstates_quarantined_capability(tmp_path: Path) -> None:
-    root, capability_id = _fixture_repo(
-        tmp_path,
-        "reform",
-        _OK_TOOL,
-        [
-            {"input": {"seed": "a"}, "expect": {"done": 1}},
-            {"input": {"seed": "b"}, "expect": {"done": 1}},
-        ],
-        quarantined=True,
-    )
+    root, capability_id = _fixture_repo(tmp_path, "reform", _OK_TOOL, quarantined=True)
     with pytest.raises(service.InvocationError) as caught:
         service.invoke_capability(root, capability_id, {"seed": "a"})
     assert caught.value.status == 409
@@ -224,16 +175,7 @@ def test_reproof_reinstates_quarantined_capability(tmp_path: Path) -> None:
 
 
 def test_reproof_keeps_quarantine_when_cases_fail(tmp_path: Path) -> None:
-    root, capability_id = _fixture_repo(
-        tmp_path,
-        "broken",
-        _FAIL_TOOL,
-        [
-            {"input": {"seed": "a"}, "expect": {"done": 1}},
-            {"input": {"seed": "b"}, "expect": {"done": 1}},
-        ],
-        quarantined=True,
-    )
+    root, capability_id = _fixture_repo(tmp_path, "broken", _FAIL_TOOL, quarantined=True)
     verdict = service.reproof_capability(root, capability_id)
     assert verdict["reinstated"] is False
     assert verdict["cases_pass"] is False
@@ -247,15 +189,7 @@ def test_reproof_keeps_quarantine_when_cases_fail(tmp_path: Path) -> None:
 
 
 def test_reproof_refuses_non_quarantined_and_unknown(tmp_path: Path) -> None:
-    root, capability_id = _fixture_repo(
-        tmp_path,
-        "healthy",
-        _OK_TOOL,
-        [
-            {"input": {"seed": "a"}, "expect": {"done": 1}},
-            {"input": {"seed": "b"}, "expect": {"done": 1}},
-        ],
-    )
+    root, capability_id = _fixture_repo(tmp_path, "healthy", _OK_TOOL)
     with pytest.raises(service.InvocationError) as caught:
         service.reproof_capability(root, capability_id)
     assert caught.value.status == 409
@@ -294,16 +228,7 @@ def test_effective_limits_resolution() -> None:
 
 
 def test_reproof_reports_enforced_limits_and_profile(tmp_path: Path) -> None:
-    root, capability_id = _fixture_repo(
-        tmp_path,
-        "policy",
-        _OK_TOOL,
-        [
-            {"input": {"seed": "a"}, "expect": {"done": 1}},
-            {"input": {"seed": "b"}, "expect": {"done": 1}},
-        ],
-        quarantined=True,
-    )
+    root, capability_id = _fixture_repo(tmp_path, "policy", _OK_TOOL, quarantined=True)
     verdict = service.reproof_capability(root, capability_id)
     assert verdict["reinstated"] is True
     assert verdict["enforced_limits"]["memory_bytes"] == service.INVOKE_MEMORY_LIMIT_BYTES

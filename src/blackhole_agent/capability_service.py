@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import queue
+import re
 import select
 import socket
 import ssl
@@ -20,13 +21,14 @@ import sys
 import threading
 import uuid
 from collections import Counter, OrderedDict, defaultdict
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 
 from blackhole_agent.capability_absorption import (
+    SLUG_PATTERN,
     capability_id_for_slug,
     load_manifest,
     tool_execution_env,
@@ -36,13 +38,13 @@ from blackhole_agent.capability_compounder import (
     atomic_write_json,
     default_ledger_path,
     evaluate_outcome_contract,
+    live_ledger_guard,
     load_ledger,
     register_capability,
     save_ledger,
     utc_now_iso,
 )
-from blackhole_agent.durable_state import durable_read_path, durable_write_path
-from blackhole_agent.file_guard import file_guard
+from blackhole_agent.durable_state import durable_read_path
 from blackhole_agent.http_connection_limits import (
     HTTP_CONNECTIONS,
     HTTP_REQUEST_TIMEOUT_ENV,
@@ -594,36 +596,31 @@ def import_bundle_http_request(root: Path, body: Mapping[str, Any], *, enabled: 
         raise InvocationError(400, "bundle_disabled")
     if not isinstance(body, dict):
         raise InvocationError(400, "body must be a JSON object")
-    document: Any = body
-    if body.get("kind") != "capability-bundle" and isinstance(body.get("bundle"), dict):
-        document = body["bundle"]
+    wrapped = body.get("kind") != "capability-bundle" and isinstance(body.get("bundle"), dict)
+    document = body["bundle"] if wrapped else body
+    expected = body.get("expected_bundle_digest") if wrapped else None
     from blackhole_agent.capability_bundle import BundleError, import_capability_bundle_document
 
     try:
         with tool_execution_slot(root):
-            outcome = import_capability_bundle_document(document, Path(root))
+            outcome = import_capability_bundle_document(document, Path(root), expected_bundle_digest=expected)
     except BundleError as exc:
-        status = 409 if exc.verdict == "duplicate" else 400
+        status = 409 if exc.verdict in {"duplicate", "bundle_version_conflict", "damaged_release"} else 400
         raise InvocationError(status, exc.verdict, extra={"detail": exc.detail}) from exc
-    return {
-        "ok": True,
-        "imported": True,
-        "capability_id": outcome["capability_id"],
-        "file_count": outcome["file_count"],
-        "reproof": outcome["reproof"],
-        "bundle_digest": outcome["bundle_digest"],
-    }
+    return {key: outcome[key] for key in ("ok", "imported", "capability_id", "file_count", "reproof", "bundle_digest")}
 
 
 def absorbed_root(root: Path) -> Path:
     return root / "capabilities" / "absorbed"
 
 
-def live_ledger_guard(root: Path) -> AbstractContextManager[None]:
-    """Serialize catalog commits across the HTTP service and the bundle CLI."""
-    lock = durable_write_path(Path(root) / ".blackhole-agent" / "capability-ledger")
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    return file_guard(lock)
+def installed_tool_root(root: Path, slug: str, revision: str | None) -> Path:
+    """Resolve the tree named by a single catalog snapshot, including older installations."""
+    if revision is None:
+        return absorbed_root(root) / slug
+    if not SLUG_PATTERN.fullmatch(slug) or not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision):
+        raise ValueError("invalid bundle revision")
+    return root / "capabilities" / "bundle-releases" / slug / revision
 
 
 def load_invocable_capabilities(root: Path) -> dict[str, dict[str, Any]]:
@@ -646,8 +643,8 @@ def load_invocable_capabilities(root: Path) -> dict[str, dict[str, Any]]:
         if entry.get("last_proof_exit_code") != 0:
             continue
         slug = capability_id[len(ABSORBED_ID_PREFIX):]
-        tool_root = durable_read_path(absorbed_root(root) / slug)
         try:
+            tool_root = durable_read_path(installed_tool_root(root, slug, entry.get("bundle_revision")))
             manifest = load_manifest(tool_root)
         except ValueError:
             continue
@@ -659,6 +656,7 @@ def load_invocable_capabilities(root: Path) -> dict[str, dict[str, Any]]:
             "provides": [str(key) for key in manifest["provides"]],
             "command": [str(part) for part in manifest["command"]],
             "tool_root": str(tool_root),
+            "bundle_digest": entry.get("imported_bundle_digest"),
             "quarantine": (
                 dict(entry["resource_quarantine"])
                 if isinstance(entry.get("resource_quarantine"), dict)
@@ -726,6 +724,7 @@ def capability_listing(root: Path) -> dict[str, Any]:
             "name": item["name"],
             "requires": item["requires"],
             "provides": item["provides"],
+            **({"bundle_digest": item["bundle_digest"]} if item.get("bundle_digest") else {}),
         }
         for item in (invocable[key] for key in sorted(invocable))
     ]
@@ -901,6 +900,7 @@ def detect_resource_violation(
 
 def _update_resource_entry(
     root: Path, capability_id: str, field: str, value: dict[str, Any], *, lift_quarantine: bool = False,
+    expected_release: str | None = None,
 ) -> dict[str, Any] | None:
     path = default_ledger_path(Path(root).resolve())
     with live_ledger_guard(root):
@@ -911,6 +911,8 @@ def _update_resource_entry(
         entries = document.get("capabilities") if isinstance(document, dict) else None
         entry = entries.get(capability_id) if isinstance(entries, dict) else None
         if not isinstance(entry, dict):
+            return None
+        if expected_release is not None and (entry.get("imported_bundle_digest") or "") != expected_release:
             return None
         if lift_quarantine:
             if not isinstance(entry.get("resource_quarantine"), dict):
@@ -923,7 +925,7 @@ def _update_resource_entry(
 
 
 def record_resource_quarantine(
-    root: Path, capability_id: str, violation: Mapping[str, Any]
+    root: Path, capability_id: str, violation: Mapping[str, Any], *, expected_release: str | None = None,
 ) -> dict[str, Any] | None:
     """Quarantine a resource-violating capability in the live ledger."""
     quarantine = {
@@ -935,11 +937,11 @@ def record_resource_quarantine(
         "user_time_seconds": violation.get("user_time_seconds"),
         "quarantined_at": utc_now_iso(),
     }
-    return _update_resource_entry(root, capability_id, "resource_quarantine", quarantine)
+    return _update_resource_entry(root, capability_id, "resource_quarantine", quarantine, expected_release=expected_release)
 
 
 def clear_resource_quarantine(
-    root: Path, capability_id: str, reproof: Mapping[str, Any]
+    root: Path, capability_id: str, reproof: Mapping[str, Any], *, expected_release: str | None = None,
 ) -> dict[str, Any] | None:
     """Lift a quarantine after a supervised re-proof, recording the event."""
 
@@ -948,7 +950,8 @@ def clear_resource_quarantine(
         "case_count": int(reproof.get("case_count") or 0),
         "cases_pass": bool(reproof.get("cases_pass")),
     }
-    return _update_resource_entry(root, capability_id, "resource_reproof", reinstatement, lift_quarantine=True)
+    return _update_resource_entry(root, capability_id, "resource_reproof", reinstatement,
+                                  lift_quarantine=True, expected_release=expected_release)
 
 
 def _run_governed_case(
@@ -1008,7 +1011,8 @@ def _run_governed_case(
 
 
 def record_resource_profile(
-    root: Path, capability_id: str, peak_job_memory_bytes: int, limits: ResourceLimits
+    root: Path, capability_id: str, peak_job_memory_bytes: int, limits: ResourceLimits, *,
+    expected_release: str | None = None,
 ) -> dict[str, Any] | None:
     """Record the peak memory observed while re-proving the capability."""
     if peak_job_memory_bytes <= 0:
@@ -1018,7 +1022,7 @@ def record_resource_profile(
         "observed_at": utc_now_iso(),
         "observed_under_limit_bytes": limits.memory_bytes,
     }
-    return _update_resource_entry(root, capability_id, "resource_profile", profile)
+    return _update_resource_entry(root, capability_id, "resource_profile", profile, expected_release=expected_release)
 
 
 def reproof_capability(
@@ -1050,14 +1054,16 @@ def reproof_capability(
         ]
     cases_pass = all(result["ok"] for result in case_results)
     reproof_summary = {"case_count": len(case_results), "cases_pass": cases_pass}
+    release = item.get("bundle_digest") or ""
+    profile = None
     if cases_pass:
         peak = max(
             (int(result.get("peak_job_memory_bytes") or 0) for result in case_results),
             default=0,
         )
-        clear_resource_quarantine(root, capability_id, reproof_summary)
-        profile = record_resource_profile(root, capability_id, peak, limits)
-        reinstated = True
+        reinstated = clear_resource_quarantine(root, capability_id, reproof_summary, expected_release=release) is not None
+        if reinstated:
+            profile = record_resource_profile(root, capability_id, peak, limits, expected_release=release)
     else:
         first_failure = next(
             (result for result in case_results if not result["ok"]), {"error": "unknown"}
@@ -1075,9 +1081,9 @@ def reproof_capability(
                     "peak_job_memory_bytes"
                 ),
             },
+            expected_release=release,
         )
         reinstated = False
-        profile = None
     verdict = {
         "ok": True,
         "capability_id": capability_id,
@@ -1294,7 +1300,7 @@ def invoke_capability(
         violation = detect_resource_violation(completed, limits)
         if violation is not None:
             record(False, violation["reason"])
-            record_resource_quarantine(root, capability_id, violation)
+            record_resource_quarantine(root, capability_id, violation, expected_release=item.get("bundle_digest") or "")
             raise InvocationError(
                 502,
                 f"tool violated the enforced resource limits: {violation['reason']}",

@@ -285,11 +285,16 @@
   and the capability becomes invocable through `GET /capabilities` and
   `POST /invoke`. A tampered or malformed payload is `400` and writes
   nothing. Imports can prove concurrently across servers sharing a root.
-  The first install of an id wins and a competing install receives `409`.
-  A plane without the flag stays
-  fail-closed: `GET /health` reports `bundle_import` false and
-  `POST /bundles` is `400 bundle_disabled`. A follow-up reverse
-  invoke of an already-absorbed sibling still returns declared output.
+  A bare bundle creates a new id and returns `409 duplicate` for an existing id.
+  To replace an installed bundle, read its `bundle_digest` from `GET /capabilities`
+  or the install receipt. Send `{"bundle": <new bundle>, "expected_bundle_digest": "<current digest>"}`.
+  The CLI accepts the same condition with `import --expected-bundle-digest DIGEST`.
+  If another release wins during proof, the service returns `409 bundle_version_conflict`.
+  A failed proof returns `400 reproof_failed` and the current release keeps serving.
+  Upgrade all servers sharing a root before the first versioned install. Earlier
+  releases stay on disk so running calls can finish reading their files. To roll
+  back, post the earlier bundle with the current digest. With import disabled,
+  `GET /health` reports `bundle_import` false and `POST /bundles` returns `400 bundle_disabled`.
 - Bearer authorization is no longer all-or-nothing. `--token-scope
   TOKEN=id[,id...]` (repeatable; or `BLACKHOLE_TOKEN_SCOPE`) registers
   additional bearers that may `POST /invoke` only the listed tool ids.

@@ -8,6 +8,7 @@ without consulting the legacy skill-route discovery labyrinth.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import json
 import os
@@ -15,12 +16,14 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, MutableMapping, Sequence
 
 from blackhole_agent.durable_state import durable_read_path, durable_write_path
+from blackhole_agent.file_guard import file_guard
 
 SCHEMA_VERSION = 1
 DEFAULT_LEDGER_RELATIVE = Path("capabilities") / "ledger.json"
@@ -28,6 +31,15 @@ DEFAULT_LEDGER_RELATIVE = Path("capabilities") / "ledger.json"
 # growth-plane stems such as ``python-quattr-nested-instance-growth-plane``.
 CAPABILITY_ID_PATTERN = re.compile(r"^[a-z][a-z0-9._-]{1,127}$")
 SUPPORTED_KINDS = frozenset({"command", "python"})
+_SERVICE_FIELDS = (
+    "origin", "imported_at", "import_reproof", "imported_bundle_digest", "bundle_revision",
+    "resource_limits", "resource_profile", "resource_reproof",
+)
+_BUNDLE_ENTRY = {
+    "kind": "python",
+    "entry": "blackhole_agent.capability_bundle:prove_installed_bundle",
+    "proof_command": 'python -c "from blackhole_agent.capability_bundle import prove_installed_bundle; prove_installed_bundle()"',
+}
 
 
 def legacy_pipeline_was_used() -> bool:
@@ -70,9 +82,11 @@ class Capability:
     last_proved_at: str = ""
     last_proof_exit_code: int | None = None
     resource_quarantine: dict | None = None
+    service_fields: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        payload.update(payload.pop("service_fields"))
         payload["dependencies"] = list(self.dependencies)
         payload["behavior_paths"] = list(self.behavior_paths)
         payload["tags"] = list(self.tags)
@@ -82,51 +96,24 @@ class Capability:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "Capability":
-        known = {item.name for item in fields(cls)}
-        values: dict[str, Any] = {}
-        for key in known:
-            if key not in payload:
-                if key in {
-                    "description",
-                    "capability_delta",
-                    "created_at",
-                    "updated_at",
-                    "source_mission_id",
-                    "last_proved_at",
-                }:
-                    values[key] = ""
-                continue
+        known = {item.name for item in fields(cls)} - {"service_fields"}
+        values: dict[str, Any] = {
+            "description": "",
+            "service_fields": {key: payload[key] for key in _SERVICE_FIELDS if key in payload},
+        }
+        if payload.get("origin") == "capability-bundle-import":
+            # Legacy imports only carried a manifest. Always use the host's governed case runner.
+            payload = {**payload, **_BUNDLE_ENTRY, "name": payload.get("name") or payload["id"]}
+        for key in known.intersection(payload):
             value = payload[key]
             if key in {"dependencies", "behavior_paths", "tags"}:
                 values[key] = tuple(str(item).strip() for item in (value or []) if str(item).strip())
-            elif key == "source_milestone":
-                if value is None or value == "":
-                    values[key] = None
-                else:
-                    values[key] = int(value)
-            elif key == "last_proof_exit_code":
-                if value is None or value == "":
-                    values[key] = None
-                else:
-                    values[key] = int(value)
+            elif key in {"source_milestone", "last_proof_exit_code"}:
+                values[key] = None if value is None or value == "" else int(value)
             elif key == "resource_quarantine":
                 values[key] = dict(value) if isinstance(value, Mapping) else None
             else:
-                values[key] = str(value) if value is not None and key != "kind" else value
-                if key in {
-                    "id",
-                    "name",
-                    "description",
-                    "kind",
-                    "entry",
-                    "proof_command",
-                    "capability_delta",
-                    "created_at",
-                    "updated_at",
-                    "source_mission_id",
-                    "last_proved_at",
-                }:
-                    values[key] = "" if value is None else str(value)
+                values[key] = "" if value is None else str(value)
         return cls(**values)
 
 
@@ -137,6 +124,7 @@ class CapabilityLedger:
     schema_version: int = SCHEMA_VERSION
     updated_at: str = ""
     capabilities: dict[str, Capability] = field(default_factory=dict)
+    _bundle_snapshot: tuple[Path, dict] | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -178,20 +166,23 @@ class CapabilityRunResult:
     summary: str
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "capability_id": self.capability_id,
-            "ok": self.ok,
-            "exit_code": self.exit_code,
-            "command": list(self.command),
-            "stdout": self.stdout,
-            "stderr": self.stderr,
-            "kind": self.kind,
-            "summary": self.summary,
-        }
+        return {**asdict(self), "command": list(self.command)}
 
 
 def default_ledger_path(repo_path: Path) -> Path:
     return (repo_path / DEFAULT_LEDGER_RELATIVE).resolve()
+
+
+def live_ledger_guard(root: Path) -> AbstractContextManager[None]:
+    """Coordinate bundle publication with other writes to the served catalog."""
+    lock = durable_write_path(root / ".blackhole-agent" / "capability-ledger")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    return file_guard(lock)
+
+
+def _bundle_rows(document: Mapping[str, Any]) -> dict:
+    return {key: copy.deepcopy(row) for key, row in (document.get("capabilities") or {}).items()
+            if isinstance(row, dict) and row.get("origin") == "capability-bundle-import"}
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -224,13 +215,13 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def load_ledger(path: Path) -> CapabilityLedger:
-    path = durable_read_path(path)
-    if not path.exists():
+    if not durable_read_path(path).exists():
         return CapabilityLedger(updated_at=utc_now_iso())
     payload = _read_json(path)
     if not isinstance(payload, dict):
         raise ValueError(f"Capability ledger must be a JSON object: {path}")
     ledger = CapabilityLedger.from_dict(payload)
+    ledger._bundle_snapshot = (path.resolve(), _bundle_rows(payload))
     if ledger.schema_version != SCHEMA_VERSION:
         raise ValueError(
             f"Unsupported capability ledger schema {ledger.schema_version}; expected {SCHEMA_VERSION}."
@@ -239,8 +230,19 @@ def load_ledger(path: Path) -> CapabilityLedger:
 
 
 def save_ledger(path: Path, ledger: CapabilityLedger) -> None:
-    ledger.updated_at = utc_now_iso()
-    atomic_write_json(path, ledger.to_dict())
+    path = path.resolve()
+    live = path.match(str(DEFAULT_LEDGER_RELATIVE))
+    with live_ledger_guard(path.parent.parent) if live else nullcontext():
+        if live:
+            snapshot = ledger._bundle_snapshot
+            expected = snapshot[1] if snapshot and snapshot[0] == path else {}
+            current = _bundle_rows(_read_json(path)) if durable_read_path(path).exists() else {}
+            if current != expected:
+                raise ValueError("installed bundles changed; reload the capability ledger before saving")
+        ledger.updated_at = utc_now_iso()
+        document = ledger.to_dict()
+        atomic_write_json(path, document)
+        ledger._bundle_snapshot = (path, _bundle_rows(document))
 
 
 def _read_json(path: Path) -> Any:
@@ -343,17 +345,9 @@ def register_capability(
         raise ValueError(f"Capability already exists: {capability.id}")
     now = utc_now_iso()
     previous = ledger.capabilities.get(capability.id)
-    stamped = Capability(
-        id=capability.id,
-        name=capability.name,
-        description=capability.description,
-        kind=capability.kind,
-        entry=capability.entry,
+    stamped = dataclasses.replace(
+        capability,
         proof_command=portable_proof_command(capability.proof_command),
-        dependencies=capability.dependencies,
-        behavior_paths=capability.behavior_paths,
-        capability_delta=capability.capability_delta,
-        tags=capability.tags,
         created_at=previous.created_at if previous and previous.created_at else (capability.created_at or now),
         updated_at=now,
         source_mission_id=capability.source_mission_id or (previous.source_mission_id if previous else ""),
@@ -844,30 +838,9 @@ def distill_ledger(
                 removed.append(loser.id)
             else:
                 tags = tuple(dict.fromkeys((*loser.tags, "redundant", "distilled")))
-                retained[loser.id] = Capability(
-                    id=loser.id,
-                    name=loser.name,
-                    description=loser.description,
-                    kind=loser.kind,
-                    entry=loser.entry,
-                    proof_command=loser.proof_command,
-                    dependencies=loser.dependencies,
-                    behavior_paths=loser.behavior_paths,
-                    capability_delta=loser.capability_delta,
-                    tags=tags,
-                    created_at=loser.created_at,
-                    updated_at=utc_now_iso(),
-                    source_mission_id=loser.source_mission_id,
-                    source_milestone=loser.source_milestone,
-                    last_proved_at=loser.last_proved_at,
-                    last_proof_exit_code=loser.last_proof_exit_code,
-                )
+                retained[loser.id] = dataclasses.replace(loser, tags=tags, updated_at=utc_now_iso())
 
-    new_ledger = CapabilityLedger(
-        schema_version=ledger.schema_version,
-        updated_at=utc_now_iso(),
-        capabilities=retained,
-    )
+    new_ledger = dataclasses.replace(ledger, updated_at=utc_now_iso(), capabilities=retained)
     report = {
         "ok": True,
         "action": "distill_ledger",
@@ -13738,7 +13711,10 @@ def run_capability(
     """Run a capability entry (or its proof command)."""
 
     active_env = {ACTIVE_CAPABILITY_ENV: capability.id}
-    if use_proof:
+    installed_bundle = capability.service_fields.get("origin") == "capability-bundle-import"
+    if installed_bundle:
+        active_env[REPO_ROOT_ENV] = str(cwd.resolve())
+    if use_proof and not installed_bundle:
         command_text = capability.proof_command
         completed = _run_shell(
             command_text,
@@ -13769,7 +13745,7 @@ def run_capability(
             env=active_env,
         )
         command_tuple = (sys.executable, "-c", f"<run {capability.entry}>")
-        kind = "python"
+        kind = "proof" if use_proof else "python"
     else:
         raise ValueError(f"Unsupported capability kind: {capability.kind}")
 
@@ -13835,25 +13811,9 @@ def prove_capability(
         use_proof=True,
     )
     now = utc_now_iso()
-    updated = Capability(
-        id=capability.id,
-        name=capability.name,
-        description=capability.description,
-        kind=capability.kind,
-        entry=capability.entry,
-        proof_command=capability.proof_command,
-        dependencies=capability.dependencies,
-        behavior_paths=capability.behavior_paths,
-        capability_delta=capability.capability_delta,
-        tags=capability.tags,
-        created_at=capability.created_at,
-        updated_at=now,
-        source_mission_id=capability.source_mission_id,
-        source_milestone=capability.source_milestone,
-        last_proved_at=now,
-        last_proof_exit_code=result.exit_code,
+    ledger.capabilities[capability_id] = dataclasses.replace(
+        capability, updated_at=now, last_proved_at=now, last_proof_exit_code=result.exit_code,
     )
-    ledger.capabilities[capability_id] = updated
     ledger.updated_at = now
     return ledger, result
 
@@ -16969,23 +16929,8 @@ def prove_ledger_integrity(
             use_proof=True,
         )
         now = utc_now_iso()
-        ledger.capabilities[capability_id] = Capability(
-            id=capability.id,
-            name=capability.name,
-            description=capability.description,
-            kind=capability.kind,
-            entry=capability.entry,
-            proof_command=capability.proof_command,
-            dependencies=capability.dependencies,
-            behavior_paths=capability.behavior_paths,
-            capability_delta=capability.capability_delta,
-            tags=capability.tags,
-            created_at=capability.created_at,
-            updated_at=now,
-            source_mission_id=capability.source_mission_id,
-            source_milestone=capability.source_milestone,
-            last_proved_at=now,
-            last_proof_exit_code=result.exit_code,
+        ledger.capabilities[capability_id] = dataclasses.replace(
+            capability, updated_at=now, last_proved_at=now, last_proof_exit_code=result.exit_code,
         )
         if result.ok:
             proved_ok.append(capability_id)
