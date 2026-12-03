@@ -1632,6 +1632,29 @@ def test_python_sextuple_prefers_annotated_scalar_return_over_mapping(
     assert result["spec"].callable_name == "codec.text.safe.inner.leaf.core.Client.zzz_project_path"
 
 
+def test_structured_bundle_preserves_scalar_primary_and_json_keys(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "catalog.py").write_text(
+        "class Index:\n"
+        "    def entries(self, text):\n        return [text]\n"
+        "    def label(self, text):\n        return text.upper()\n"
+        "    def lossy(self, text: str) -> dict:\n"
+        "        return {'rows': [{'1': 'one'} if text else {1: 'number', '1': 'string'}]}\n"
+        "    def record(self, text: str) -> dict[str, str] | None:\n        return {'label': text} if text else None\n",
+        encoding="utf-8",
+    )
+    result = infer_acquisition_spec(
+        slug="catalog", name="Catalog", hint="catalog", source=source,
+        staging_root=tmp_path / "stage", bundle=True, max_bundle=4, close_deps=False,
+    )
+    specs = [result["spec"], *result["bundle_specs"]]
+    assert [(spec.callable_name, spec.slug) for spec in specs] == [
+        ("Index.label", "catalog"), ("Index.entries", "catalog-index-entries"), ("Index.record", "catalog-index-record"),
+    ]
+    assert "non-string JSON object key" in result["record"]["rejected"]["Index.lossy"]
+
+
 def test_python_quintuple_nested_namespace_class_static_prefers_cwd_independent_scalar(
     tmp_path: Path,
 ) -> None:

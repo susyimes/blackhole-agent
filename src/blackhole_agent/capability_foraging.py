@@ -5,6 +5,7 @@ methods and constructed instances in an isolated process. It selects candidates
 with fixed scalar inputs and checks them on held-out inputs from the same domain.
 The first candidate supplies the primary AcquisitionSpec. Additional candidates
 can form a bundle. A package with no viable candidate is refused before registration.
+Python parsers can supply JSON objects and arrays after existing scalar choices.
 
 Python dependencies declared in package metadata are staged under .forage-deps.
 Each consumer receives a private copy of a complete extraction of the selected bytes.
@@ -30,6 +31,7 @@ import sysconfig
 import tarfile
 import tempfile
 import zlib
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote
@@ -43,6 +45,7 @@ from blackhole_agent.capability_absorption import (
     resolve_repo_root,
 )
 from blackhole_agent.capability_acquisition import (
+    PYTHON_CONSTRUCTOR_HELPERS,
     STEWARDSHIP_ROOT,
     AcquisitionSpec,
     RUNTIMES,
@@ -326,31 +329,15 @@ _SKIP_REQUIRE_DIRS = frozenset(
         "fixtures",
     }
 )
-_SCALAR_ANNOTATIONS = frozenset({"", "str", "int", "float", "bool"})
-_NON_SCALAR_RETURN_ROOTS = frozenset(
-    {
-        "dict",
-        "list",
-        "tuple",
-        "set",
-        "frozenset",
-        "mapping",
-        "mutablemapping",
-        "sequence",
-        "iterable",
-        "bytes",
-        "bytearray",
-        "memoryview",
-        "object",
-        "type",
-        "callable",
-        "deque",
-        "defaultdict",
-        "ordereddict",
-        "counter",
-        "chainmap",
-    }
-)
+_SCALAR_TYPES = {"str", "int", "float", "bool"}
+_SCALAR_ANNOTATIONS = _SCALAR_TYPES | {""}
+_STRUCTURED_RETURNS = {
+    **dict.fromkeys(("dict", "mapping", "mutablemapping", "defaultdict", "ordereddict", "counter"), dict),
+    **dict.fromkeys(("list", "tuple", "sequence"), list),
+}
+_UNSUPPORTED_RETURNS = {
+    "set", "frozenset", "iterable", "bytes", "bytearray", "memoryview", "object", "type", "callable", "deque", "chainmap",
+}
 _DEFAULT_LIVE_TARGETS = ("inflection",)
 _INFER_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...] | None, dict[str, Any]]] = {}
 
@@ -499,7 +486,8 @@ def detect_import_root(staged_dir: Path, hint: str = "") -> tuple[str, str]:
     )
 
 
-_INTROSPECT_SCRIPT = '''"""Sandboxed module reflector for capability foraging."""
+_INTROSPECT_SCRIPT = (
+    '''"""Sandboxed module reflector for capability foraging."""
 
 import importlib
 import importlib.util
@@ -688,115 +676,7 @@ def _consider_inner(name, target, flags, skip_self=False):
     candidates.append(item)
 
 
-def _annotation_label(annotation):
-    origin = getattr(annotation, "__origin__", None)
-    name = getattr(origin, "__name__", "") or getattr(annotation, "__name__", "") or ""
-    return str(name).split(".")[-1].lower() or "arg"
-
-
-def _sample_annotation(annotation, depth=0):
-    # A top-level str stays empty so the older empty-string trial still wins
-    # when that constructor accepts it. A string inside a collection is "x".
-    if depth > 6:
-        return None
-    origin = getattr(annotation, "__origin__", None)
-    args = tuple(getattr(annotation, "__args__", ()) or ())
-    union_type = None
-    try:
-        import typing
-        union_type = typing.Union
-    except Exception:
-        union_type = None
-    if origin is union_type:
-        picked = [item for item in args if item is not type(None)]
-        if len(picked) == 1:
-            return _sample_annotation(picked[0], depth + 1)
-        return None
-    concrete = origin or annotation
-    name = str(getattr(concrete, "__name__", "") or "")
-    if name in ("list", "List", "Sequence", "Iterable", "MutableSequence"):
-        inner = "x"
-        if args:
-            sampled = _sample_annotation(args[0], depth + 1)
-            if isinstance(sampled, str) and sampled:
-                inner = sampled
-            elif sampled is not None and not isinstance(sampled, str):
-                inner = sampled
-        return [inner]
-    if name in ("tuple", "Tuple"):
-        return ("x",)
-    if name in ("dict", "Dict", "Mapping", "MutableMapping"):
-        return {}
-    if name in ("bytes", "ByteString"):
-        return b"x"
-    if name == "bytearray":
-        return bytearray(b"x")
-    if name == "str":
-        return "x" if depth else ""
-    if name == "int":
-        return 1
-    if name == "float":
-        return 1.0
-    if name == "bool":
-        return True
-    return None
-
-
-def _annotated_args(cls):
-    try:
-        init = cls.__init__
-        if init is object.__init__:
-            return None
-        signature = inspect.signature(init)
-        samples = []
-        labels = []
-        for param in signature.parameters.values():
-            if param.name in ("self", "cls"):
-                continue
-            if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
-                continue
-            if param.kind is param.KEYWORD_ONLY:
-                if param.default is inspect.Parameter.empty:
-                    return None
-                continue
-            if param.default is not inspect.Parameter.empty:
-                break
-            if param.annotation is inspect.Parameter.empty:
-                return None
-            sample = _sample_annotation(param.annotation)
-            if sample is None:
-                return None
-            samples.append(sample)
-            labels.append(_annotation_label(param.annotation))
-        if not samples:
-            return None
-        return tuple(samples), "+".join(labels)
-    except Exception:
-        return None
-
-
-def _construct_instance(cls):
-    # Historical trials stay first. An untyped integer constructor still
-    # reports "int". A zero-argument constructor still reports "none".
-    trials = (
-        ("none", ()),
-        ("dict", ({},)),
-        ("str", ("",)),
-        ("int", (1,)),
-    )
-    for trial, args in trials:
-        try:
-            return cls(*args), trial != "none", trial
-        except Exception:
-            continue
-    built = _annotated_args(cls)
-    if built is None:
-        return None, True, ""
-    args, trial = built
-    try:
-        return cls(*args), True, trial
-    except Exception:
-        return None, True, ""
+__CONSTRUCTOR_HELPERS__
 
 
 def _instance_method_names(cls, instance):
@@ -1150,7 +1030,11 @@ for depth in range(1, max_depth + 1):
     level = nxt
 
 print(json.dumps({"ok": True, "candidates": candidates}))
-'''.replace("__CLASS_KIND_PREFIXES__", repr(PYTHON_NESTED_CLASS_DEPTH_PREFIXES)).replace("__FUNC_KEYS__", repr(PYTHON_NESTED_FUNCTION_DEPTH_PREFIXES))
+'''
+    .replace("__CONSTRUCTOR_HELPERS__", PYTHON_CONSTRUCTOR_HELPERS)
+    .replace("__CLASS_KIND_PREFIXES__", repr(PYTHON_NESTED_CLASS_DEPTH_PREFIXES))
+    .replace("__FUNC_KEYS__", repr(PYTHON_NESTED_FUNCTION_DEPTH_PREFIXES))
+)
 
 
 def introspect_module(
@@ -1813,8 +1697,8 @@ def introspect_node_module(
 # ---------------------------------------------------------------------------
 
 
-def _return_root(annotation: str) -> str:
-    raw = str(annotation or "").strip().strip("'\"")
+def _return_root(candidate: Mapping[str, Any]) -> str:
+    raw = str(candidate.get("returns") or "").strip().strip("'\"")
     if not raw:
         return ""
     raw = raw.replace("typing.", "").replace("collections.abc.", "")
@@ -1822,23 +1706,10 @@ def _return_root(annotation: str) -> str:
     return base.rsplit(".", 1)[-1].lower()
 
 
-def _json_scalar_return(candidate: Mapping[str, Any]) -> bool | None:
-    """True when annotated as a JSON scalar, False when a container, else unknown."""
-
-    root = _return_root(str(candidate.get("returns") or ""))
-    if not root:
-        return None
-    if root in {"str", "int", "float", "bool"}:
-        return True
-    if root in _NON_SCALAR_RETURN_ROOTS:
-        return False
-    return None
-
-
 def _required_params(candidate: Mapping[str, Any]) -> list[dict[str, Any]] | None:
     """Return the required positional params, or ``None`` when unfit."""
 
-    if _json_scalar_return(candidate) is False:
+    if _return_root(candidate) in _UNSUPPORTED_RETURNS:
         return None
     params = candidate.get("params") or []
     required = [
@@ -2451,6 +2322,57 @@ def _is_class_method_candidate(item: Mapping[str, Any]) -> bool:
     )
 
 
+def _candidate_rank(item: Mapping[str, Any]) -> tuple:
+    returns = _return_root(item)
+    arity = sum(1 for param in item.get("params") or () if param.get("required"))
+    static = ("default_export_class_static", "named_export_class_static", "nested_namespace_class_static",
+              "python_class_static")
+    return (
+        returns in _STRUCTURED_RETURNS,
+        *_prefer_deeper_nested_class(item, "static", start=4),
+        not any(item.get(key) for key in static),
+        not item.get("python_triple_nested_namespace_class_static"),
+        not item.get("python_nested_namespace_class_static"),
+        *_prefer_deeper_nested_class(item, "instance", start=5),
+        not _is_named_class_instance_candidate(item),
+        not item.get("python_class_instance"),
+        not item.get("python_nested_namespace_class_instance"),
+        not item.get("python_deep_nested_namespace_class_instance"),
+        not item.get("python_deep_nested_namespace_class_static"),
+        not item.get("python_deep_nested_namespace_function"),
+        not (item.get("python_deep_nested_namespace_function") or item.get("python_nested_namespace_function")),
+        not 1 <= arity <= 2,
+        returns not in _SCALAR_TYPES,
+        arity,
+        str(item.get("name")),
+    )
+
+
+def _check_probe_outputs(
+    staged_dir: Path, spec: AcquisitionSpec, candidate: Mapping[str, Any],
+    results: Sequence[Mapping[str, Any]], held_input: Mapping[str, Any],
+) -> bool:
+    """Validate decoded values and return whether the candidate needs the structured fallback."""
+    expected = _STRUCTURED_RETURNS.get(_return_root(candidate))
+    values = [result["fragment"][spec.provides] for result in results]
+    if expected and not any(isinstance(value, expected) for value in values):
+        raise ValueError("no probe produced the declared JSON container")
+    if not _is_class_method_candidate(candidate):
+        return expected is not None
+
+    scalar = all(isinstance(value, (str, int, float, bool)) for value in values)
+    if not scalar and (spec.runtime != "python" or not any(isinstance(value, (dict, list)) for value in values)):
+        raise ValueError("class method did not return a JSON scalar")
+    with tempfile.TemporaryDirectory(prefix="blackhole-forage-cwd-") as other:
+        shifted = _run_probe(staged_dir, spec, held_input, cwd=Path(other))
+    if not shifted["ok"]:
+        raise ValueError(f"class method failed in another working directory: {shifted['error']}")
+    if json.dumps(shifted["fragment"], sort_keys=True) != json.dumps(results[-1]["fragment"], sort_keys=True):
+        kind = "scalar" if scalar else "container"
+        raise ValueError(f"class method did not return a cwd-independent JSON {kind}")
+    return not scalar
+
+
 def _bundle_slug(base: str, callable_name: str) -> str:
     suffix = re.sub(r"[^a-z0-9]+", "-", _snake_key(callable_name)).strip("-")
     slug = f"{base}-{suffix}" if suffix and suffix != base else f"{base}-bundle"
@@ -2550,45 +2472,17 @@ def infer_acquisition_spec(
         return {"ok": False, "stage": "introspect", "slug": slug, "error": introspection["error"]}
 
     rejected: dict[str, str] = {}
-    ordered = sorted(
-        introspection["candidates"],
-        key=lambda item: (
-            *_prefer_deeper_nested_class(item, "static", start=4),
-            0
-            if item.get("default_export_class_static")
-            or item.get("named_export_class_static")
-            or item.get("nested_namespace_class_static")
-            or item.get("python_class_static")
-            else 1,
-            0 if item.get("python_triple_nested_namespace_class_static") else 1,
-            0 if item.get("python_nested_namespace_class_static") else 1,
-            *_prefer_deeper_nested_class(item, "instance", start=5),
-            0 if _is_named_class_instance_candidate(item) else 1,
-            0 if item.get("python_class_instance") else 1,
-            0 if item.get("python_nested_namespace_class_instance") else 1,
-            0 if item.get("python_deep_nested_namespace_class_instance") else 1,
-            0 if item.get("python_deep_nested_namespace_class_static") else 1,
-            0
-            if item.get("python_deep_nested_namespace_function")
-            else 1
-            if item.get("python_nested_namespace_function")
-            else 2,
-            0
-            if 1
-            <= len([p for p in item.get("params") or [] if p.get("required")])
-            <= 2
-            else 1,
-            0 if _json_scalar_return(item) else 1,
-            len([p for p in item.get("params") or [] if p.get("required")]),
-            str(item.get("name")),
-        ),
-    )
+    ordered = sorted(introspection["candidates"], key=_candidate_rank)
     collected: list[dict[str, Any]] = []
+    structured: list[dict[str, Any]] = []
     for candidate in ordered:
+        # Preserve existing winners, including scalar methods without an annotation.
+        if _return_root(candidate) in _STRUCTURED_RETURNS and len(collected) + len(structured) >= winner_limit:
+            break
         candidate_name = str(candidate.get("name"))
         required = _required_params(candidate)
         if required is None:
-            rejected[candidate_name] = "signature is not a 1-2 arg JSON-scalar callable"
+            rejected[candidate_name] = "unsupported parameter signature or non-JSON return annotation"
             continue
         requires = tuple(_snake_key(str(param["name"])) for param in required)
         if required:
@@ -2599,13 +2493,11 @@ def infer_acquisition_spec(
                 continue
         else:
             domains = _NULLARY_DOMAINS
-        winner: dict[str, Any] | None = None
         for domain in domains:
             probes = _derive_probes(requires, domain)
-            spec_slug = slug if not collected else _bundle_slug(slug, candidate_name)
             spec = AcquisitionSpec(
-                slug=spec_slug,
-                name=name if not collected else f"{name} ({candidate_name})",
+                slug=slug,
+                name=name,
                 source=source,
                 import_name=import_name,
                 callable_name=candidate_name,
@@ -2620,59 +2512,34 @@ def infer_acquisition_spec(
                 extra_paths=extra_paths,
             )
             _probe_tree(staged_dir, spec)
-            selection_results = [
-                _run_probe(staged_dir, spec, probe) for probe in probes[: len(domain["selection"])]
-            ]
-            if not all(result["ok"] for result in selection_results):
-                failed_probe = next(result for result in selection_results if not result.get("ok"))
-                rejected[candidate_name] = (
-                    f"selection probe failed in domain {domain['domain']!r}: "
-                    f"{failed_probe.get('error') or 'unknown error'}"
-                )
+            results = []
+            for probe in probes:
+                trial = _run_probe(staged_dir, spec, probe)
+                if not trial["ok"]:
+                    break
+                results.append(trial)
+            if len(results) != len(probes):
+                held_out_failed = len(results) >= len(domain["selection"])
+                phase = "held-out" if held_out_failed else "selection"
+                rejected[candidate_name] = f"{phase} probe failed in domain {domain['domain']!r}: {trial['error']}"
+                if held_out_failed:
+                    break
                 continue
-            held_out = _run_probe(staged_dir, spec, probes[-1])
-            if not held_out["ok"]:
-                rejected[candidate_name] = (
-                    f"held-out probe failed in domain {domain['domain']!r}: {held_out['error']}"
-                )
-                break
-            if _is_class_method_candidate(candidate):
-                fragments = [result.get("fragment") or {} for result in selection_results]
-                fragments.append(held_out.get("fragment") or {})
-                values = [frag.get(spec.provides) for frag in fragments]
-                if any(not isinstance(value, (str, int, float, bool)) for value in values):
-                    rejected[candidate_name] = "class method did not return a JSON scalar"
-                    continue
-                with tempfile.TemporaryDirectory(prefix="blackhole-forage-cwd-") as alt:
-                    shifted = _run_probe(staged_dir, spec, probes[-1], cwd=Path(alt))
-                if shifted.get("ok") and (shifted.get("fragment") or {}) != (
-                    held_out.get("fragment") or {}
-                ):
-                    rejected[candidate_name] = (
-                        "class method did not return a cwd-independent JSON scalar"
-                    )
-                    continue
-            winner = {
-                "spec": spec.validate(),
-                "domain": str(domain["domain"]),
-                "default_export": bool(candidate.get("default_export")),
-                "default_export_object": bool(candidate.get("default_export_object")),
-                "default_export_class": bool(candidate.get("default_export_class")),
-                "default_export_class_static": bool(candidate.get("default_export_class_static")),
-                "named_export_class_static": bool(candidate.get("named_export_class_static")),
-                "nested_namespace_class_static": bool(candidate.get("nested_namespace_class_static")),
-                "named_export_class": bool(candidate.get("named_export_class")),
-                "nested_namespace_class": bool(candidate.get("nested_namespace_class")),
-                "constructor_requires_args": bool(candidate.get("constructor_requires_args")),
-                **python_nested_depth_flags(candidate),
-            }
+            try:
+                fallback = _check_probe_outputs(staged_dir, spec, candidate, results, probes[-1])
+            except ValueError as exc:
+                rejected[candidate_name] = str(exc)
+                continue
+            winners = structured if fallback else collected
+            if len(winners) < winner_limit:
+                winners.append({"spec": spec.validate(), "domain": domain["domain"], "candidate": candidate})
+            rejected.pop(candidate_name, None)
             break
-        if winner is not None:
-            collected.append(winner)
-            if len(collected) >= winner_limit:
-                break
-            continue
-        rejected.setdefault(candidate_name, "no sample domain satisfied every selection probe")
+        else:
+            rejected.setdefault(candidate_name, "no sample domain satisfied every selection probe")
+        if len(collected) >= winner_limit:
+            break
+    collected = (collected + structured)[:winner_limit]
     if not collected:
         failed = {
             "ok": False,
@@ -2684,6 +2551,13 @@ def infer_acquisition_spec(
         _INFER_CACHE[cache_key] = (dependency_inputs, failed)
         return failed
     primary = collected[0]["spec"]
+    primary_candidate = collected[0]["candidate"]
+    bundle_specs = []
+    for item in collected[1:]:
+        spec = item["spec"]
+        bundle_specs.append(replace(
+            spec, slug=_bundle_slug(slug, spec.callable_name), name=f"{name} ({spec.callable_name})",
+        ).validate())
     record = {
         "runtime": detected_runtime,
         "import_name": import_name,
@@ -2698,22 +2572,18 @@ def infer_acquisition_spec(
         "rejected": rejected,
         "runtime_deps": list(closed_deps.get("closed") or []),
         "extra_paths": list(extra_paths),
-        "default_export": bool(collected[0].get("default_export")),
-        "default_export_object": bool(collected[0].get("default_export_object")),
-        "default_export_class": bool(collected[0].get("default_export_class")),
-        "default_export_class_static": bool(collected[0].get("default_export_class_static")),
-        "named_export_class_static": bool(collected[0].get("named_export_class_static")),
-        "nested_namespace_class_static": bool(collected[0].get("nested_namespace_class_static")),
-        "named_export_class": bool(collected[0].get("named_export_class")),
-        "nested_namespace_class": bool(collected[0].get("nested_namespace_class")),
-        "constructor_requires_args": bool(collected[0].get("constructor_requires_args")),
-        **python_nested_depth_flags(collected[0]),
+        **{key: bool(primary_candidate.get(key)) for key in (
+            "default_export", "default_export_object", "default_export_class", "default_export_class_static",
+            "named_export_class_static", "nested_namespace_class_static", "named_export_class",
+            "nested_namespace_class", "constructor_requires_args",
+        )},
+        **python_nested_depth_flags(primary_candidate),
     }
     inferred = {
         "ok": True,
         "slug": slug,
         "spec": primary,
-        "bundle_specs": [item["spec"] for item in collected[1:]],
+        "bundle_specs": bundle_specs,
         "record": record,
     }
     _INFER_CACHE[cache_key] = (dependency_inputs, inferred)
