@@ -1,8 +1,4 @@
-"""Locate the start of the current failure on the first-parent release line.
-
-Each scheduled pass can spend 24 new probes per investigation. The previous
-clean report supplies confirmed observations for commits still on that line.
-"""
+"""Locate the first failing release and trace failures inherited from merged branches."""
 
 from __future__ import annotations
 
@@ -14,8 +10,9 @@ import sys
 import tempfile
 import time
 from contextlib import suppress
+from functools import cache
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 from blackhole_agent.acceptance_sweep import run_probe
 from blackhole_agent.behavior_acceptance import historical_snapshot, read_probe
@@ -100,6 +97,69 @@ def _confirmed(sample: Any, crash: tuple[int, str] | None) -> bool:
     return bool(sample.get("observed"))
 
 
+class _HistoryBudgetExceeded(Exception):
+    """The next scheduled pass can resume with the confirmed samples."""
+
+
+def _merge_origin(repo: Path, merge: str, samples: dict[str, dict[str, Any]], observe: Callable[[str], bool | None],
+                  deadline: float) -> dict[str, Any]:
+    """Follow every failing parent until all parents pass, preserving gaps in the evidence."""
+
+    @cache
+    def commit_header(revision: str) -> tuple[bytes, list[str]] | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _HistoryBudgetExceeded
+        # Read recorded parents even at a shallow boundary. An absent parent is an unknown, not a root.
+        try:
+            raw = _git(repo, "cat-file", "commit", revision, timeout=min(30, remaining))
+        except (OSError, subprocess.SubprocessError):
+            if time.monotonic() >= deadline:
+                raise _HistoryBudgetExceeded
+            return None
+        header = raw.partition(b"\n\n")[0].splitlines()
+        return header[0], [row[7:].decode("ascii") for row in header if row.startswith(b"parent ")]
+
+    pending, failing = [merge], {merge}
+    origins: set[str] = set()
+    unresolved: set[str] = set()
+    try:
+        while pending:
+            revision = pending.pop()
+            node = commit_header(revision)
+            if node is None:
+                unresolved.add(revision)
+                continue
+            tree, parents = node
+            all_green = True
+            for parent in parents:
+                if parent in failing:
+                    passed = False
+                elif parent in samples:
+                    passed = samples[parent].get("passed")
+                elif (ancestor := commit_header(parent)) is None:
+                    passed = None
+                elif ancestor[0] == tree:
+                    passed = False  # Exactly the same checkout as the failing child.
+                else:
+                    passed = observe(parent)
+                if time.monotonic() >= deadline:
+                    raise _HistoryBudgetExceeded
+                if passed is False and parent not in failing:
+                    failing.add(parent)
+                    pending.append(parent)
+                elif passed is None:
+                    unresolved.add(parent)
+                all_green = all_green and passed is True
+            if all_green:
+                origins.add(revision)
+    except _HistoryBudgetExceeded:
+        return {"status": "budget_exhausted", "commits": []}
+    if unresolved:
+        return {"status": "ambiguous", "commits": [], "unresolved": sorted(unresolved)}
+    return {"status": "located", "commits": sorted(origins)}
+
+
 def bisect_regression(
     repo: Path, probe: str | Path, good: str, bad: str, *, timeout: int = 120, deadline: float | None = None,
     crash: tuple[int, str] | None = None, previous: dict | None = None, environment: str | None = None,
@@ -117,7 +177,7 @@ def bisect_regression(
     if time.monotonic() >= deadline:
         # Another regression may have used this pass's shared time allowance.
         if prior.get("sample_scope"):
-            result["continuation"] = {"sample_scope": prior["sample_scope"], "samples": prior.get("samples", {})}
+            result["continuation"] = {key: prior.get(key) for key in ("sample_scope", "samples", "bad_commit")}
         return {**result, "status": "budget_exhausted"}
     try:
         source, required, shared = read_probe(repo, probe)
@@ -132,20 +192,26 @@ def bisect_regression(
             return {**result, "status": "not_first_parent"}
         commits = [good, *(row.split()[0].decode() for row in history)]
         paths = list(dict.fromkeys([*required, *shared]))
+        saved = {}
         if environment:
             scope = replay_scope(environment, Path(probe).name, good, result["probe_sha256"],
                                  required, shared, timeout, crash)
             result["sample_scope"] = scope
-            saved = prior.get("samples")
-            if prior.get("sample_scope") == scope and isinstance(saved, dict):
-                samples.update((rev, saved[rev]) for rev in commits if _confirmed(saved.get(rev), crash))
-        reused = len(samples)
-        result["prior_samples"] = reused
+            if prior.get("sample_scope") == scope and isinstance(prior.get("samples"), dict):
+                saved = prior["samples"]
+                # On the same release even a shortened pass must retain already tested branch parents.
+                reusable = saved if prior.get("bad_commit") == bad else commits
+                samples.update((rev, saved[rev]) for rev in reusable if _confirmed(saved.get(rev), crash))
+        result["prior_samples"] = len(samples)
 
-        def observe(index: int) -> bool | None:
-            revision = commits[index]
+        def observe(revision: str) -> bool | None:
+            if revision not in samples and _confirmed(saved.get(revision), crash):
+                samples[revision] = saved[revision]
+                result["prior_samples"] += 1
             if revision in samples:
                 return samples[revision].get("passed")
+            if len(samples) - result["prior_samples"] >= MAX_HISTORY_SAMPLES or time.monotonic() >= deadline:
+                raise _HistoryBudgetExceeded
             try:
                 with tempfile.TemporaryDirectory(prefix="blackhole-release-") as directory:
                     scratch = Path(directory).resolve()
@@ -174,7 +240,7 @@ def bisect_regression(
         for endpoint, index, expected in (("bad", hi, False), ("good", lo, True)):
             if time.monotonic() >= deadline:
                 return {**result, "status": "budget_exhausted"}
-            passed = observe(index)
+            passed = observe(commits[index])
             if passed is not expected:
                 if passed is None and time.monotonic() >= deadline:
                     return {**result, "status": "budget_exhausted"}
@@ -196,13 +262,16 @@ def bisect_regression(
         passed = False
         for index in range(hi - 1, lo, -1):
             needs_probe = commits[index + 1] in changed or passed is None
-            if time.monotonic() >= deadline or (
-                needs_probe and commits[index] not in samples and len(samples) - reused >= MAX_HISTORY_SAMPLES
-            ):
+            if time.monotonic() >= deadline:
                 status = "budget_exhausted"
                 break
             if needs_probe:
-                sampled, passed = commits[index], observe(index)
+                sampled = commits[index]
+                try:
+                    passed = observe(sampled)
+                except _HistoryBudgetExceeded:
+                    status = "budget_exhausted"
+                    break
             if passed is True:
                 lo = index
                 break
@@ -210,7 +279,11 @@ def bisect_regression(
                 hi, bad_sample = index, sampled
         result.update(last_good=commits[lo], candidates=commits[lo + 1:hi + 1])
         if hi == lo + 1:
+            if len(history[hi - 1].split()) > 2:
+                result["merge_origin"] = _merge_origin(repo, commits[hi], samples, observe, deadline)
             return {**result, "status": "located", "first_bad": commits[hi], "first_bad_replayed_at": bad_sample}
         return {**result, "status": status}
+    except _HistoryBudgetExceeded:
+        return {**result, "status": "budget_exhausted"}
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         return {**result, "status": "unavailable", "error": str(exc)}

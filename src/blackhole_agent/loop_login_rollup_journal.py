@@ -325,54 +325,6 @@ def ensure_loop_login_rollup_journal_capability(*, repo_path: Path | None = None
     return capability
 
 
-def _seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
-    from blackhole_agent.unbound import (
-        continuous_loop_state_path,
-        save_continuous_loop_state,
-    )
-
-    path = continuous_loop_state_path(repo)
-    save_continuous_loop_state(
-        path,
-        {
-            "loop_id": "login-rollup-journal-proof",
-            "status": status,
-            "pid": pid,
-            "orphaned_from_status": "running_mission" if status == "orphaned" else "",
-            "current_mission_id": "unfinished",
-            "current_state_path": str(repo / "mission.json"),
-            "next_wake_at": "",
-            "last_error": "preserve diagnostic",
-            "stop_reason": "controller_process_missing" if status == "orphaned" else "operator_stop",
-        },
-    )
-    return path
-
-
-class _ProofScheduler:
-    def __init__(self) -> None:
-        self.tasks: dict[str, dict[str, Any]] = {}
-
-    @staticmethod
-    def _key(payload: dict[str, Any]) -> str:
-        return f"{payload.get('name') or ''}|{payload.get('repo_path') or ''}"
-
-    def __call__(self, payload: dict[str, Any]) -> dict[str, Any]:
-        action = payload.get("action")
-        if action == "list":
-            return {
-                "backend": "proof",
-                "listed": True,
-                "tasks": [dict(task) for task in self.tasks.values()],
-            }
-        key = self._key(payload)
-        if action == "unschedule":
-            self.tasks.pop(key, None)
-            return {"backend": "proof", "unscheduled": True}
-        self.tasks[key] = dict(payload)
-        return {"backend": "proof", "applied": True}
-
-
 def _aged_iso(days: int) -> str:
     from datetime import datetime, timedelta, timezone
 
@@ -399,7 +351,7 @@ def builtin_loop_login_rollup_journal_proof() -> dict[str, Any]:
         LOOP_LOGIN_ROLLUP_REPAIR_ID,
         repair_login_audit_rollup,
     )
-    from blackhole_agent.loop_login_sweep import sweep_login_tasks_missing_registration
+    from blackhole_agent.loop_login_sweep import ProofScheduler, seed_login_proof, sweep_login_tasks_missing_registration
     from blackhole_agent.loop_login_task import (
         LOGIN_TASK_NAME,
         dispatch_login_startup,
@@ -477,13 +429,13 @@ def builtin_loop_login_rollup_journal_proof() -> dict[str, Any]:
         orphan = parent / "orphan-repo"
         orphan.mkdir()
         (orphan / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        _seed_orphaned(orphan, pid=dead_pid)
+        seed_login_proof(orphan, "login-rollup-journal-proof", pid=dead_pid)
         surviving = parent / "surviving-repo"
         surviving.mkdir()
         (surviving / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        surviving_state = _seed_orphaned(surviving, pid=live_pid, status="running_mission")
+        surviving_state = seed_login_proof(surviving, "login-rollup-journal-proof", pid=live_pid, status="running_mission")
         continuous_loop_lock_path(surviving).write_text(f"{live_pid}\n", encoding="utf-8")
-        scheduler = _ProofScheduler()
+        scheduler = ProofScheduler()
         register_loop_restore_at_login(orphan, scheduler=scheduler)
         register_loop_restore_at_login(surviving, scheduler=scheduler)
         surviving_launcher = login_startup_launcher_path(surviving)

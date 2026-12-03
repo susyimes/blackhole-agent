@@ -956,6 +956,15 @@ and disappearing diagnostics as `resolved`. Each finding includes the original R
 on the applicable side. Both commands run with fixes disabled. The report exits nonzero if
 Ruff cannot complete either check.
 
+For a scheduled acceptance failure, the daily report records the first failing release under
+`regressions[].history.first_bad`. When that release is a merge, `merge_origin.commits` lists
+the commits where the check began failing along its merged histories. If every parent passes,
+the list contains the merge itself. An untestable parent leaves the list empty and its commit ID
+in `merge_origin.unresolved`. A `budget_exhausted` origin can resume on the next clean sweep.
+To run the same investigation for one check, call
+`blackhole_agent.regression_history.bisect_regression(repo, probe, last_green, failing_release)`
+with a repository path, a probe under `tests/acceptance`, and the two Git revisions.
+
 Run lint:
 
 ```bash

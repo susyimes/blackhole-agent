@@ -301,54 +301,6 @@ def ensure_loop_login_scrub_capability(*, repo_path: Path | None = None) -> Capa
     return capability
 
 
-def _seed_orphaned(repo: Path, *, pid: int, status: str = "orphaned") -> Path:
-    from blackhole_agent.unbound import (
-        continuous_loop_state_path,
-        save_continuous_loop_state,
-    )
-
-    path = continuous_loop_state_path(repo)
-    save_continuous_loop_state(
-        path,
-        {
-            "loop_id": "login-scrub-proof",
-            "status": status,
-            "pid": pid,
-            "orphaned_from_status": "running_mission" if status == "orphaned" else "",
-            "current_mission_id": "unfinished",
-            "current_state_path": str(repo / "mission.json"),
-            "next_wake_at": "",
-            "last_error": "preserve diagnostic",
-            "stop_reason": "controller_process_missing" if status == "orphaned" else "operator_stop",
-        },
-    )
-    return path
-
-
-class _ProofScheduler:
-    def __init__(self) -> None:
-        self.tasks: dict[str, dict[str, Any]] = {}
-
-    @staticmethod
-    def _key(payload: dict[str, Any]) -> str:
-        return f"{payload.get('name') or ''}|{payload.get('repo_path') or ''}"
-
-    def __call__(self, payload: dict[str, Any]) -> dict[str, Any]:
-        action = payload.get("action")
-        if action == "list":
-            return {
-                "backend": "proof",
-                "listed": True,
-                "tasks": [dict(task) for task in self.tasks.values()],
-            }
-        key = self._key(payload)
-        if action == "unschedule":
-            self.tasks.pop(key, None)
-            return {"backend": "proof", "unscheduled": True}
-        self.tasks[key] = dict(payload)
-        return {"backend": "proof", "applied": True}
-
-
 def builtin_loop_login_scrub_proof() -> dict[str, Any]:
     """Hermetic proof: a swept task's artifacts are scrubbed; live owners kept."""
 
@@ -358,6 +310,8 @@ def builtin_loop_login_scrub_proof() -> dict[str, Any]:
     from blackhole_agent.loop_login_sweep import (
         LOOP_LOGIN_SWEEP_ID,
         FileLoginScheduler,
+        ProofScheduler,
+        seed_login_proof,
         sweep_login_tasks_missing_registration,
     )
     from blackhole_agent.loop_login_task import (
@@ -410,13 +364,13 @@ def builtin_loop_login_scrub_proof() -> dict[str, Any]:
         orphan = parent / "orphan-repo"
         orphan.mkdir()
         (orphan / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        _seed_orphaned(orphan, pid=dead_pid)
+        seed_login_proof(orphan, "login-scrub-proof", pid=dead_pid)
         surviving = parent / "surviving-repo"
         surviving.mkdir()
         (surviving / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        surviving_state = _seed_orphaned(surviving, pid=live_pid, status="running_mission")
+        surviving_state = seed_login_proof(surviving, "login-scrub-proof", pid=live_pid, status="running_mission")
         continuous_loop_lock_path(surviving).write_text(f"{live_pid}\n", encoding="utf-8")
-        scheduler = _ProofScheduler()
+        scheduler = ProofScheduler()
         register_loop_restore_at_login(orphan, scheduler=scheduler)
         register_loop_restore_at_login(surviving, scheduler=scheduler)
         orphan_launcher = login_startup_launcher_path(orphan)
@@ -463,8 +417,8 @@ def builtin_loop_login_scrub_proof() -> dict[str, Any]:
         repo = parent / "orphan-repo"
         repo.mkdir()
         (repo / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        _seed_orphaned(repo, pid=dead_pid)
-        scheduler = _ProofScheduler()
+        seed_login_proof(repo, "login-scrub-proof", pid=dead_pid)
+        scheduler = ProofScheduler()
         register_loop_restore_at_login(repo, scheduler=scheduler)
         launcher = login_startup_launcher_path(repo)
         xml = login_startup_task_xml_path(repo)
@@ -487,7 +441,7 @@ def builtin_loop_login_scrub_proof() -> dict[str, Any]:
         repo = parent / "file-backend-repo"
         repo.mkdir()
         (repo / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        _seed_orphaned(repo, pid=dead_pid)
+        seed_login_proof(repo, "login-scrub-proof", pid=dead_pid)
         file_scheduler = FileLoginScheduler(parent / "scheduler-root")
         register_loop_restore_at_login(repo, scheduler=file_scheduler)
         launcher = login_startup_launcher_path(repo)
@@ -510,8 +464,8 @@ def builtin_loop_login_scrub_proof() -> dict[str, Any]:
         repo = parent / "already-swept-repo"
         repo.mkdir()
         (repo / "mission.json").write_text('{"status":"active"}\n', encoding="utf-8")
-        _seed_orphaned(repo, pid=dead_pid)
-        scheduler = _ProofScheduler()
+        seed_login_proof(repo, "login-scrub-proof", pid=dead_pid)
+        scheduler = ProofScheduler()
         register_loop_restore_at_login(repo, scheduler=scheduler)
         launcher = login_startup_launcher_path(repo)
         xml = login_startup_task_xml_path(repo)
