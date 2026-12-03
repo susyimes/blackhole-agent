@@ -9,7 +9,6 @@ import re
 import shlex
 import subprocess
 import sys
-import sysconfig
 import tempfile
 import time
 from contextlib import contextmanager
@@ -18,13 +17,13 @@ from difflib import SequenceMatcher
 from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, TypeVar
+from typing import Any, Callable, TypeVar
 
 from blackhole_agent.file_guard import replace_file
 from blackhole_agent.process_capture import run_captured_process
 from blackhole_agent.suite_inputs import file_digest
 from blackhole_agent.suite_shards import stalled_pytest_case
-from blackhole_agent.validation_env import sync_locked_environment
+from blackhole_agent.validation_env import diagnostic_tail, run_python_observer, sync_locked_environment
 
 
 _SUMMARY_ROW = re.compile(r"(?P<kind>FAILED|ERROR) (?P<file>[^:]+\.py)(?P<case>::.+)?(?: - .*)?")
@@ -165,17 +164,8 @@ def _run_pytest(tree: Path, env: dict, python: Path | None, timeout: float, requ
     state.mkdir(exist_ok=True)
     env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
                BLACKHOLE_DURABLE_ROOT=str(state))
-    command = [str(python or sys.executable), "-I"]
-    if python is None:
-        # Legacy receipts use installed tools, without editable .pth files.
-        command.append("-S")
-        request.update(prefix=sys.prefix, exec_prefix=sys.exec_prefix, libraries=list(dict.fromkeys([
-            sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
-            *(p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"}),
-        ])))
-    worker = Path(__file__).with_name("_promotion_pytest.py").resolve()
-    return run_captured_process([*command, str(worker), str(tree.parent / "results.json")], input=json.dumps(request),
-                                cwd=tree, env=env, timeout=timeout, read_output=_output_tail)
+    return run_python_observer(Path(__file__).with_name("_promotion_pytest.py"), tree.parent / "results.json",
+                               request, cwd=tree, python=python, env=env, timeout=timeout)
 
 
 def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
@@ -276,11 +266,6 @@ def _source_lines(path: Path, cell: int | None) -> list[bytes] | list[str]:
         return source.splitlines()
     cells = json.loads(source)["cells"]
     return "".join(cells[cell - 1]["source"]).splitlines() if cell <= len(cells) else []
-
-
-def _output_tail(stream: BinaryIO) -> str:
-    stream.seek(max(0, stream.seek(0, os.SEEK_END) - 2000))
-    return stream.read().decode("utf-8", "replace")
 
 
 def _attribution(target: dict, candidate: dict, *, archived_timeout: bool = False) -> str:
@@ -585,7 +570,7 @@ def _run_recorded_check(tree: Path, env: dict, python: Path | None, timeout: flo
     args = [*selection.filters, "--", *selection.targets]
     if selection.tool == "pytest":
         return _run_pytest(tree, env, python, timeout, {"argv": args})
-    return _run_ruff(tree, env, python, timeout, args, read_output=_output_tail)
+    return _run_ruff(tree, env, python, timeout, args, read_output=diagnostic_tail)
 
 
 def _check_outcome(snapshot: tuple[Path, dict, Path | None], timeout: float, selection: _CheckSelection) -> dict:

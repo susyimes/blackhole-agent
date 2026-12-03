@@ -11,8 +11,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import sysconfig
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, BinaryIO, Callable, Sequence
 
 from blackhole_agent.process_capture import run_captured_process
 
@@ -62,6 +64,28 @@ def venv_python(repo_path: Path) -> Path:
     if os.name == "nt":
         return Path(repo_path) / ".venv" / "Scripts" / "python.exe"
     return Path(repo_path) / ".venv" / "bin" / "python"
+
+
+def diagnostic_tail(stream: BinaryIO) -> str:
+    stream.seek(max(0, stream.seek(0, os.SEEK_END) - 2000))
+    return stream.read().decode("utf-8", "replace")
+
+
+def run_python_observer(
+    worker: Path, output: Path, request: dict, *, cwd: Path, python: Path | None,
+    timeout: float, env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a checkout observer with its own interpreter or the host's installed libraries."""
+    command = [str(python or sys.executable), "-I"]
+    if python is None:
+        # Exclude editable .pth files that could import another checkout. On Python
+        # 3.10–3.13 the worker must also restore the original venv prefixes after -S.
+        command.append("-S")
+        libraries = [sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
+                     *(p for p in sys.path if Path(p).name in {"site-packages", "dist-packages"})]
+        request = dict(request, prefix=sys.prefix, exec_prefix=sys.exec_prefix, libraries=list(dict.fromkeys(libraries)))
+    return run_captured_process([*command, str(worker.resolve()), str(output.resolve())], input=json.dumps(request),
+                                cwd=cwd, env=env, timeout=timeout, read_output=diagnostic_tail)
 
 
 def sync_locked_environment(

@@ -1,29 +1,9 @@
-"""Capability equivalence gate: machine-checked behavior preservation.
+"""Capture and verify a checkout's pytest counts, command output and Python APIs.
 
-The mission's simplification slices delete or rewrite large amounts of
-generated machinery. Deletion is only safe when an independent check proves
-the observable behavior did not change. This module is that check:
-
-- a **snapshot** binds a set of probes to their observed results:
-  ``pytest`` probes (test counts from a JUnit report), ``command`` probes
-  (exit code plus a volatility-normalized digest of stdout), and
-  ``api-surface`` probes (imported module surface: names, kinds,
-  signatures, and JSON-scalar constants);
-- snapshots are digest-sealed JSON under
-  ``artifacts/capability-equivalence/<name>/`` — editing a recorded result
-  breaks the seal;
-- **verification** re-runs every probe live and compares: a drifted system
-  fails by probe id, a tampered snapshot fails its digest, a forged digest
-  still fails because recorded results no longer match the live system;
-- :func:`builtin_equivalence_proof` is the hermetic registered proof:
-  capture-then-verify on scratch fixtures, tamper detection, and drift
-  detection, all without network or ledger mutation.
-
-Determinism contract: probe results must be reproducible on the same
-checkout. Timestamps and durations are excluded from every digest; command
-probe stdout is normalized by dropping volatile keys (``*_at``,
-``*_seconds``, ``duration*``, ``elapsed*``, ``timestamp*``) before
-digesting. No skill-route discovery.
+Snapshots seal the probe definitions and observed results. Verification repeats
+each probe and reports drift by ID. API observers import the selected source in
+a fresh interpreter. New snapshots also distinguish a checkout module from an
+installed copy. JSON command output is normalized for time and temp paths.
 """
 
 from __future__ import annotations
@@ -31,10 +11,9 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import importlib
 import importlib.util
-import inspect
 import json
+import os
 import re
 import subprocess
 import sys
@@ -43,42 +22,26 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from blackhole_agent.capability_compounder import (
-    atomic_write_json,
-    legacy_pipeline_was_used,
-    utc_now_iso,
-)
+from blackhole_agent._equivalence_surface import _surface_entry as _surface_entry, digest as _digest
+from blackhole_agent.capability_compounder import atomic_write_json, legacy_pipeline_was_used, utc_now_iso
+from blackhole_agent.validation_env import run_python_observer, venv_python
 
 SCHEMA_VERSION = 1
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ARTIFACT_DIR = REPO_ROOT / "artifacts" / "capability-equivalence"
 
-PROBE_KINDS = frozenset({"pytest", "command", "api-surface"})
+_PROBE_INPUTS = {
+    "pytest": ("paths", "a non-empty list of path strings"),
+    "command": ("argv", "a non-empty argv list of strings"),
+    "api-surface": ("modules", "a non-empty list of module names"),
+}
+PROBE_KINDS = frozenset(_PROBE_INPUTS)
 _VOLATILE_KEY_PREFIXES = ("duration", "elapsed", "timestamp")
 _VOLATILE_KEY_SUFFIXES = ("_at", "_seconds")
 
 
-# ---------------------------------------------------------------------------
-# Canonical digests.
-# ---------------------------------------------------------------------------
-
-
-def _canonical(payload: Any) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
-def _digest(payload: Any) -> str:
-    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
-
-
 def _strip_volatile(value: Any) -> Any:
-    """Recursively drop volatile keys and normalize volatile values in JSON data.
-
-    Keys holding timestamps or durations are dropped. String values pointing
-    into the machine's temp directory (proofs materialize receipts under
-    random per-run tempdirs) are rewritten with a ``<TMP>`` placeholder so
-    the digest is stable across runs on the same checkout.
-    """
+    """Drop time fields and normalize temporary directory names for comparison."""
 
     if isinstance(value, dict):
         out = {}
@@ -93,17 +56,8 @@ def _strip_volatile(value: Any) -> Any:
     if isinstance(value, str):
         temp_root = tempfile.gettempdir()
         if temp_root and temp_root in value:
-            # Proofs materialize receipts under one random tempdir per run;
-            # collapse the temp root *and* that per-run directory name.
-            return re.sub(
-                re.escape(temp_root) + r"[\\/][^\\/]+", "<TMP>", value
-            )
+            return re.sub(re.escape(temp_root) + r"[\\/][^\\/]+", "<TMP>", value)
     return value
-
-
-# ---------------------------------------------------------------------------
-# Probe validation and execution.
-# ---------------------------------------------------------------------------
 
 
 def validate_probe(probe: Mapping[str, Any]) -> None:
@@ -112,73 +66,33 @@ def validate_probe(probe: Mapping[str, Any]) -> None:
         raise ValueError(f"unsupported probe kind {kind!r}; expected one of {sorted(PROBE_KINDS)}")
     if not str(probe.get("id") or "").strip():
         raise ValueError("probe id is required")
-    if kind == "pytest":
-        paths = probe.get("paths")
-        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
-            raise ValueError("pytest probe requires a non-empty list of path strings")
-    elif kind == "command":
-        argv = probe.get("argv")
-        if not isinstance(argv, list) or not argv or not all(isinstance(p, str) for p in argv):
-            raise ValueError("command probe requires a non-empty argv list of strings")
-    else:
-        modules = probe.get("modules")
-        if not isinstance(modules, list) or not modules or not all(isinstance(m, str) for m in modules):
-            raise ValueError("api-surface probe requires a non-empty list of module names")
+    field, expected = _PROBE_INPUTS[kind]
+    values = probe.get(field)
+    if not isinstance(values, list) or not values or not all(isinstance(value, str) for value in values):
+        raise ValueError(f"{kind} probe requires {expected}")
 
 
-def _subprocess_env() -> dict[str, str]:
-    import os
-
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    return env
+def _run_command(argv: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+    return subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, capture_output=True, text=True)
 
 
 def _run_pytest_probe(probe: Mapping[str, Any], *, cwd: Path, timeout: int) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="blackhole-equiv-junit-") as tmp:
         report = Path(tmp) / "junit.xml"
-        argv = [
-            sys.executable,
-            "-m",
-            "pytest",
-            *[str(path) for path in probe["paths"]],
-            "-q",
-            "--tb=no",
-            "-p",
-            "no:cacheprovider",
-            f"--junitxml={report}",
-        ]
-        completed = subprocess.run(
-            argv, capture_output=True, text=True, cwd=cwd, env=_subprocess_env(), timeout=timeout
-        )
+        argv = [sys.executable, "-m", "pytest", *probe["paths"], "-q", "--tb=no", "-p", "no:cacheprovider",
+                f"--junitxml={report}"]
+        completed = _run_command(argv, cwd, timeout)
         counts = {"tests": None, "failures": None, "errors": None, "skipped": None}
         if report.is_file():
-            suite = ET.parse(report).getroot()
-            if suite.tag == "testsuites":
-                suites = list(suite)
-                counts = {
-                    "tests": sum(int(s.get("tests", 0)) for s in suites),
-                    "failures": sum(int(s.get("failures", 0)) for s in suites),
-                    "errors": sum(int(s.get("errors", 0)) for s in suites),
-                    "skipped": sum(int(s.get("skipped", 0)) for s in suites),
-                }
-            else:
-                counts = {
-                    key: int(suite.get(key, 0)) for key in ("tests", "failures", "errors", "skipped")
-                }
+            root = ET.parse(report).getroot()
+            suites = list(root) if root.tag == "testsuites" else [root]
+            counts = {key: sum(int(suite.get(key, 0)) for suite in suites) for key in counts}
         return {"exit_code": completed.returncode, **counts}
 
 
 def _run_command_probe(probe: Mapping[str, Any], *, cwd: Path, timeout: int) -> dict[str, Any]:
-    completed = subprocess.run(
-        [str(part) for part in probe["argv"]],
-        capture_output=True,
-        text=True,
-        cwd=cwd,
-        env=_subprocess_env(),
-        timeout=timeout,
-    )
+    completed = _run_command(probe["argv"], cwd, timeout)
     stdout = completed.stdout or ""
     try:
         parsed = json.loads(stdout)
@@ -190,45 +104,20 @@ def _run_command_probe(probe: Mapping[str, Any], *, cwd: Path, timeout: int) -> 
     else:
         stdout_digest = _digest(_strip_volatile(parsed))
         stdout_form = "json"
-    return {
-        "exit_code": completed.returncode,
-        "stdout_form": stdout_form,
-        "stdout_digest": stdout_digest,
-    }
+    return {"exit_code": completed.returncode, "stdout_form": stdout_form, "stdout_digest": stdout_digest}
 
 
-def _surface_entry(name: str, value: Any) -> list[Any]:
-    if inspect.ismodule(value):
-        return [name, "module"]
-    if inspect.isclass(value):
-        return [name, "class"]
-    if inspect.isroutine(value) or callable(value):
-        try:
-            signature = str(inspect.signature(value))
-        except (TypeError, ValueError):
-            signature = ""
-        # Sentinel defaults (dataclasses._MISSING_TYPE, …) repr with memory
-        # addresses; strip them so the surface is stable across processes.
-        signature = re.sub(r" at 0x[0-9A-Fa-f]+", " at 0x…", signature)
-        return [name, "callable", signature]
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return [name, "data", json.dumps(value, sort_keys=True)]
-    return [name, "data"]
-
-
-def _run_api_surface_probe(probe: Mapping[str, Any]) -> dict[str, Any]:
-    include_private = bool(probe.get("include_private", True))
-    surfaces: dict[str, Any] = {}
-    for module_name in probe["modules"]:
-        module = importlib.import_module(module_name)
-        entries = sorted(
-            _surface_entry(name, value)
-            for name, value in vars(module).items()
-            if not (name.startswith("__") and name.endswith("__"))
-            and (include_private or not name.startswith("_"))
-        )
-        surfaces[module_name] = _digest(entries)
-    return {"surfaces": surfaces}
+def _run_api_surface_probe(probe: Mapping[str, Any], *, cwd: Path, timeout: int) -> dict[str, Any]:
+    cwd = Path(cwd).resolve()
+    python = venv_python(cwd)
+    with tempfile.TemporaryDirectory(prefix="blackhole-api-surface-") as scratch:
+        output = Path(scratch) / "surface.json"
+        run = run_python_observer(Path(__file__).with_name("_equivalence_surface.py"), output, dict(probe),
+                                  cwd=cwd, python=python if python.is_file() else None, timeout=timeout)
+        if run.returncode or not output.is_file():
+            detail = run.stderr.strip() or run.stdout.strip() or "observer exited before recording the surface"
+            raise RuntimeError(f"API observer exited {run.returncode}: {detail}")
+        return json.loads(output.read_bytes())
 
 
 def run_probe(probe: Mapping[str, Any], *, cwd: Path = REPO_ROOT, timeout: int = 300) -> dict[str, Any]:
@@ -240,24 +129,11 @@ def run_probe(probe: Mapping[str, Any], *, cwd: Path = REPO_ROOT, timeout: int =
         return _run_pytest_probe(probe, cwd=cwd, timeout=timeout)
     if kind == "command":
         return _run_command_probe(probe, cwd=cwd, timeout=timeout)
-    return _run_api_surface_probe(probe)
-
-
-# ---------------------------------------------------------------------------
-# Snapshot capture, sealing, and verification.
-# ---------------------------------------------------------------------------
-
-
-def _snapshot_body(snapshot: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        key: value
-        for key, value in snapshot.items()
-        if key not in {"snapshot_digest", "captured_at"}
-    }
+    return _run_api_surface_probe(probe, cwd=cwd, timeout=timeout)
 
 
 def snapshot_digest(snapshot: Mapping[str, Any]) -> str:
-    return _digest(_snapshot_body(snapshot))
+    return _digest({key: value for key, value in snapshot.items() if key not in {"snapshot_digest", "captured_at"}})
 
 
 def capture_snapshot(
@@ -325,6 +201,9 @@ def verify_snapshot(
             )
             continue
         recorded = recorded_results.get(probe_id)
+        # Older v1 snapshots recorded signatures and constants without module origins.
+        if probe["kind"] == "api-surface" and isinstance(recorded, dict) and recorded.keys() == {"surfaces"}:
+            actual.pop("checkout_modules")
         verdict: dict[str, Any] = {"id": probe_id, "match": actual == recorded}
         if actual != recorded:
             verdict["recorded"] = recorded
@@ -352,100 +231,47 @@ def load_snapshot(path: Path) -> dict[str, Any]:
     return payload
 
 
-# ---------------------------------------------------------------------------
-# Hermetic registered proof.
-# ---------------------------------------------------------------------------
-
-
 def builtin_equivalence_proof() -> dict[str, Any]:
-    """Prove capture/verify, tamper detection, and drift detection, hermetically.
-
-    The pytest probe is included only when the running interpreter can import
-    pytest (ledger proofs execute under ``uv run``, whose project environment
-    is test-free); drift is always exercised through a file-reading command
-    probe and the api-surface probe, which need nothing beyond the stdlib.
-    """
+    """Exercise capture, verification, tampering and drift in a disposable checkout."""
 
     checks: dict[str, bool] = {}
     with tempfile.TemporaryDirectory(prefix="blackhole-equiv-proof-") as tmp:
         scratch = Path(tmp)
         module_path = scratch / "equiv_fixture_mod.py"
-        module_path.write_text(
-            "ANSWER = 42\n\n\ndef greet(name: str) -> str:\n    return f'hello {name}'\n",
-            encoding="utf-8",
-        )
+        module_path.write_text("ANSWER = 42\n", encoding="utf-8")
         state_path = scratch / "state.json"
         state_path.write_text(json.dumps({"level": 1}), encoding="utf-8")
         test_path = scratch / "test_equiv_fixture.py"
-        test_path.write_text(
-            "def test_ok():\n    assert 2 + 2 == 4\n", encoding="utf-8"
-        )
+        test_path.write_text("def test_ok(): assert 2 + 2 == 4\n", encoding="utf-8")
         pytest_available = importlib.util.find_spec("pytest") is not None
-        sys.path.insert(0, str(scratch))
-        try:
-            importlib.invalidate_caches()
-            probes: list[dict[str, Any]] = [
-                {"kind": "api-surface", "id": "surface", "modules": ["equiv_fixture_mod"]},
-                {
-                    "kind": "command",
-                    "id": "command",
-                    "argv": [
-                        sys.executable,
-                        "-c",
-                        "import json; print(json.dumps({'ok': True, 'run_at': 'volatile'}))",
-                    ],
-                },
-                {
-                    "kind": "command",
-                    "id": "file-command",
-                    "argv": [
-                        sys.executable,
-                        "-c",
-                        "import json, sys; print(json.dumps(json.load(open(sys.argv[1]))))",
-                        str(state_path),
-                    ],
-                },
-            ]
-            if pytest_available:
-                probes.append({"kind": "pytest", "id": "pytest", "paths": [str(test_path)]})
-            snapshot = capture_snapshot("builtin-proof", probes, cwd=scratch)
-            verdict = verify_snapshot(snapshot, cwd=scratch)
-            checks["capture_verify_ok"] = bool(verdict["ok"]) and verdict["probe_count"] == len(
-                probes
-            )
-            checks["volatile_keys_normalized"] = verdict["ok"]
+        volatile = "import json,time; print(json.dumps({'ok': True, 'run_at': time.time_ns()}))"
+        read_state = "from pathlib import Path; print(Path('state.json').read_text())"
+        probes = [
+            {"kind": "api-surface", "id": "surface", "modules": ["equiv_fixture_mod"]},
+            {"kind": "command", "id": "command", "argv": [sys.executable, "-c", volatile]},
+            {"kind": "command", "id": "file-command", "argv": [sys.executable, "-c", read_state]},
+        ]
+        if pytest_available:
+            probes.append({"kind": "pytest", "id": "pytest", "paths": [str(test_path)]})
+        snapshot = capture_snapshot("builtin-proof", probes, cwd=scratch)
+        verdict = verify_snapshot(snapshot, cwd=scratch)
+        checks["capture_verify_ok"] = verdict["ok"] and verdict["probe_count"] == len(probes)
+        checks["volatile_keys_normalized"] = "command" not in verdict["drifted_probes"]
 
-            tampered = copy.deepcopy(snapshot)
-            tampered["results"]["command"]["exit_code"] = 9
-            tamper_verdict = verify_snapshot(tampered, cwd=scratch)
-            checks["tamper_detected"] = (
-                not tamper_verdict["ok"] and tamper_verdict["digest_match"] is False
-            )
+        tampered = copy.deepcopy(snapshot)
+        tampered["results"]["command"]["exit_code"] = 9
+        verdict = verify_snapshot(tampered, cwd=scratch)
+        checks["tamper_detected"] = not verdict["ok"] and not verdict["digest_match"]
 
-            state_path.write_text(json.dumps({"level": 2}), encoding="utf-8")
-            if pytest_available:
-                test_path.write_text(
-                    "def test_ok():\n    assert 2 + 2 == 5\n", encoding="utf-8"
-                )
-            drift_verdict = verify_snapshot(snapshot, cwd=scratch)
-            expected_drift = {"file-command"} | ({"pytest"} if pytest_available else set())
-            checks["drift_detected"] = (
-                not drift_verdict["ok"]
-                and drift_verdict["digest_match"]
-                and set(drift_verdict["drifted_probes"]) == expected_drift
-            )
-
-            # Different length defeats same-second mtime+size pyc caching.
-            module_path.write_text("ANSWER = 43000\n", encoding="utf-8")
-            importlib.invalidate_caches()
-            sys.modules.pop("equiv_fixture_mod", None)
-            surface_drift = verify_snapshot(snapshot, cwd=scratch)
-            checks["surface_drift_detected"] = (
-                not surface_drift["ok"] and "surface" in surface_drift["drifted_probes"]
-            )
-        finally:
-            sys.path.remove(str(scratch))
-            sys.modules.pop("equiv_fixture_mod", None)
+        state_path.write_text(json.dumps({"level": 2}), encoding="utf-8")
+        module_path.write_text("ANSWER = 43\n", encoding="utf-8")
+        if pytest_available:
+            test_path.write_text("def test_ok(): assert 2 + 2 == 5\n", encoding="utf-8")
+        verdict = verify_snapshot(snapshot, cwd=scratch)
+        expected = {"surface", "file-command"} | ({"pytest"} if pytest_available else set())
+        drifted = set(verdict["drifted_probes"])
+        checks["drift_detected"] = not verdict["ok"] and verdict["digest_match"] and drifted == expected
+        checks["surface_drift_detected"] = "surface" in drifted
     checks["no_ledger_mutation"] = True
     return {
         "schema_version": SCHEMA_VERSION,
@@ -456,25 +282,18 @@ def builtin_equivalence_proof() -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------------------
-# CLI.
-# ---------------------------------------------------------------------------
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Capability equivalence gate")
+    parser.add_argument("--repo", type=Path, default=REPO_ROOT, help="checkout in which to run probes")
+    parser.add_argument("--timeout", type=int, default=300, help="time limit in seconds for each probe")
     parser.add_argument("--capture", metavar="NAME", help="capture a snapshot named NAME")
     parser.add_argument("--verify", type=Path, metavar="SNAPSHOT", help="verify a snapshot file")
     parser.add_argument("--probes", type=Path, help="JSON file with a list of probes (capture)")
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=None,
-        help="artifact directory (default: artifacts/capability-equivalence/<name>/)",
-    )
+    parser.add_argument("--output-dir", type=Path, help="snapshot directory (default under the selected checkout)")
     parser.add_argument("--proof", action="store_true", help="run the hermetic builtin proof")
-    args = parser.parse_args(list(argv) if argv is not None else None)
-
+    args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
     if args.proof:
         result = builtin_equivalence_proof()
         print(json.dumps(result, indent=2))
@@ -485,24 +304,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         probes = json.loads(args.probes.read_text(encoding="utf-8"))
         if not isinstance(probes, list):
             parser.error("--probes must be a JSON list of probe objects")
-        snapshot = capture_snapshot(args.capture, probes)
-        output_dir = args.output_dir or DEFAULT_ARTIFACT_DIR / args.capture
+        snapshot = capture_snapshot(args.capture, probes, cwd=args.repo, timeout=args.timeout)
+        output_dir = args.output_dir or args.repo / DEFAULT_ARTIFACT_DIR.relative_to(REPO_ROOT) / args.capture
         path = write_snapshot(snapshot, output_dir)
         print(json.dumps({"ok": True, "snapshot": str(path), "digest": snapshot["snapshot_digest"]}))
         return 0
     if args.verify:
-        verdict = verify_snapshot(load_snapshot(args.verify))
-        print(
-            json.dumps(
-                {
-                    "ok": verdict["ok"],
-                    "digest_match": verdict.get("digest_match"),
-                    "drifted_probes": verdict.get("drifted_probes"),
-                    "probe_count": verdict.get("probe_count"),
-                },
-                indent=2,
-            )
-        )
+        verdict = verify_snapshot(load_snapshot(args.verify), cwd=args.repo, timeout=args.timeout)
+        summary = {key: verdict.get(key) for key in ("ok", "digest_match", "drifted_probes", "probe_count")}
+        print(json.dumps(summary, indent=2))
         return 0 if verdict["ok"] else 1
     parser.print_help()
     return 2

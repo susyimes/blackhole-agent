@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-import importlib
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -24,7 +24,6 @@ from blackhole_agent.capability_equivalence import (
 
 
 def _module_fixture(tmp_path: Path, answer: int = 42) -> None:
-    # Different-length rewrites defeat same-second mtime+size pyc caching.
     (tmp_path / "gate_fixture_mod.py").write_text(
         f"ANSWER = {answer}\n\n\ndef greet(name: str) -> str:\n    return f'hello {{name}}'\n",
         encoding="utf-8",
@@ -50,13 +49,9 @@ def _probes(tmp_path: Path) -> list[dict[str, object]]:
 
 
 @pytest.fixture()
-def scratch(tmp_path: Path):
+def scratch(tmp_path: Path) -> Path:
     _module_fixture(tmp_path)
-    sys.path.insert(0, str(tmp_path))
-    importlib.invalidate_caches()
-    yield tmp_path
-    sys.path.remove(str(tmp_path))
-    sys.modules.pop("gate_fixture_mod", None)
+    return tmp_path
 
 
 def test_validate_probe_rejects_bad_input() -> None:
@@ -117,12 +112,29 @@ def test_command_drift_detected(scratch: Path) -> None:
 
 def test_surface_drift_detected(scratch: Path) -> None:
     snapshot = capture_snapshot("surface-drift", _probes(scratch), cwd=scratch)
-    _module_fixture(scratch, answer=43000)
-    importlib.invalidate_caches()
-    sys.modules.pop("gate_fixture_mod", None)
+    _module_fixture(scratch, answer=43)
     verdict = verify_snapshot(snapshot, cwd=scratch)
     assert not verdict["ok"]
     assert "surface" in verdict["drifted_probes"]
+
+
+def test_local_surface_replaced_by_identical_installed_module(tmp_path: Path) -> None:
+    source = tmp_path / "hashlib.py"
+    source.write_bytes(Path(hashlib.__file__).read_bytes())
+    probes = [{"id": "hashes", "kind": "api-surface", "modules": ["hashlib"], "include_private": False}]
+    snapshot = capture_snapshot("local hashes", probes, cwd=tmp_path)
+    assert verify_snapshot(snapshot, cwd=tmp_path)["ok"]
+    source.unlink()
+    verdict = verify_snapshot(snapshot, cwd=tmp_path)
+    assert not verdict["ok"] and verdict["drifted_probes"] == ["hashes"]
+    comparison = verdict["probe_verdicts"][0]
+    assert comparison["recorded"]["surfaces"] == comparison["actual"]["surfaces"]
+    assert comparison["recorded"]["checkout_modules"] == ["hashlib"] and comparison["actual"]["checkout_modules"] == []
+
+    # Surface-only v1 records can still compare precisely the information they captured.
+    del snapshot["results"]["hashes"]["checkout_modules"]
+    snapshot["snapshot_digest"] = snapshot_digest(snapshot)
+    assert verify_snapshot(snapshot, cwd=tmp_path)["ok"]
 
 
 def test_volatile_command_output_is_normalized(scratch: Path) -> None:
