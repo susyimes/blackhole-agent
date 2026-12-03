@@ -92,13 +92,17 @@
 - The same process serves Streamable HTTP MCP at `POST /mcp`: an HTTP-only
   MCP host completes `initialize`, lists invocable absorbed tools, and
   `tools/call` executes them through the governed plane (sandbox, resource
-  bounds, disconnect-cancel). Sessions are identified by `Mcp-Session-Id`;
-  `DELETE /mcp` ends one. `GET /mcp` with that session and
-  `Accept: text/event-stream` is the reverse channel: progress
-  notifications for a `progressToken` `tools/call` are written as SSE,
-  a concurrent `POST /mcp` of `notifications/cancelled` reaps the
-  in-flight tool tree so the original POST answers JSON-RPC `-32800`,
-  and a ledger mutation that changes the invocable tool set publishes
+  bounds, disconnect-cancel). Clients identify their session with `Mcp-Session-Id`
+  and end it with `DELETE /mcp`. At the 1,024-session limit, a new
+  `initialize` reclaims the least recently used idle session. Each open
+  event stream or pending POST keeps its session active. When every session
+  is active, `initialize` returns HTTP 503 with error `mcp_session_capacity`.
+  Retry initialization after the delay in the `Retry-After` header.
+  Clients can open `GET /mcp` with their session and `Accept: text/event-stream`
+  to receive progress notifications for a `tools/call` with a `progressToken`.
+  A concurrent `POST /mcp` of `notifications/cancelled` reaps the
+  in-flight tool tree so the original POST answers JSON-RPC `-32800`.
+  A ledger mutation that changes the invocable tool set publishes
   `notifications/tools/list_changed` (and `resources/list_changed`)
   so a connected host re-lists without a new session. `resources/subscribe`
   watches one catalog URI; quarantine or reinstatement of that document

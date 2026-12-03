@@ -1,25 +1,4 @@
-"""Acceptance probe: GET /mcp SSE carries progress; cross-POST cancel reaps tools.
-
-Streamable HTTP MCP hosts open GET /mcp as a session event stream and cancel
-in-flight tools/call with a concurrent POST notifications/cancelled. The
-pre-mission plane answers GET /mcp with 404/405/406 and ignores that
-notification, so a heartbeat tool keeps running. This probe starts the
-invocation plane as a separate OS process and requires:
-
-1. initialize returns Mcp-Session-Id.
-2. GET /mcp without a session is HTTP 404.
-3. GET /mcp with the session and Accept text/event-stream stays open and
-   delivers notifications/progress for a progressToken tools/call.
-4. A concurrent POST notifications/cancelled stops the fixture heartbeat
-   tool; the original tools/call returns JSON-RPC -32800.
-5. A follow-up REST POST /invoke of the text-reverser still returns the
-   declared reverse output.
-
-On the pre-mission plane GET /mcp is not an event stream and the heartbeat
-keeps growing after the cancelled notification, so the probe reports
-passed=false. Both outcomes exit 0 with JSON ``passed`` and nonempty
-``observed``.
-"""
+"""Observe progress and explicitly cancel a running tool on a separate HTTP service."""
 
 from __future__ import annotations
 
@@ -31,21 +10,27 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
 from urllib import request as urlrequest
 from urllib.error import HTTPError, URLError
 
 _SLOW_TOOL = r"""
-import json, sys, time
+import json, os, sys, time
 from pathlib import Path
 state = json.load(sys.stdin)
 path = Path(state["heartbeat_path"])
+if effect := os.environ.get("BLACKHOLE_EFFECT_DIR"):
+    path = Path(effect) / path.name
 deadline = time.monotonic() + 25
 n = 0
-while time.monotonic() < deadline:
-    n += 1
-    path.write_text(str(n), encoding="utf-8")
-    time.sleep(0.05)
+with path.open("wb", buffering=0) as heartbeat:
+    while time.monotonic() < deadline:
+        heartbeat.write(b".")
+        n += 1
+        time.sleep(0.05)
 print(json.dumps({"beats": n}))
 """
 
@@ -132,13 +117,6 @@ def _read_ready_line(process: subprocess.Popen, sink: dict) -> None:
         sink["ready"] = None
 
 
-def _read_beats(path: Path) -> int:
-    try:
-        return int(path.read_text(encoding="utf-8").strip() or "0")
-    except (OSError, ValueError):
-        return 0
-
-
 def _request(
     method: str,
     url: str,
@@ -188,278 +166,120 @@ def _read_http_headers(sock: socket.socket) -> tuple[int, bytes]:
     return status, rest
 
 
-def main() -> dict[str, object]:
-    observed: dict[str, object] = {"family": "mcp-http-sse-progress-cancel"}
-    try:
-        import blackhole_agent.capability_service as service
-    except Exception as error:
-        observed["error"] = type(error).__name__
-        observed["detail"] = str(error)
-        return {"passed": False, "observed": observed}
+@contextmanager
+def _serving(root: Path):
+    from blackhole_agent import capability_service
 
-    src_root = Path(service.__file__).resolve().parents[1]
-    scratch = tempfile.TemporaryDirectory(prefix="mcp-http-sse-probe-", ignore_cleanup_errors=True)
-    try:
-        base = Path(scratch.name)
-        root = _build_fixture_root(base)
-        heartbeat = root / "capabilities" / "absorbed" / "heartbeat-hold" / "heartbeat.txt"
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(src_root)
-        env["PYTHONIOENCODING"] = "utf-8"
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "blackhole_agent.capability_service",
-                "serve",
-                "--port",
-                "0",
-                "--root",
-                str(root),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
-        sse_sock: socket.socket | None = None
-        collector: threading.Thread | None = None
-        stop_sse = threading.Event()
+    env = {**os.environ, "PYTHONPATH": str(Path(capability_service.__file__).resolve().parents[1]),
+           "PYTHONIOENCODING": "utf-8"}
+    command = [sys.executable, "-m", "blackhole_agent.capability_service", "serve", "--port", "0", "--root", str(root)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as process:
         try:
-            sink: dict[str, object] = {}
+            sink = {}
             reader = threading.Thread(target=_read_ready_line, args=(process, sink), daemon=True)
             reader.start()
-            reader.join(timeout=60)
+            reader.join(timeout=30)
             ready = sink.get("ready")
-            observed["ready"] = ready
             if not isinstance(ready, dict) or not ready.get("listening"):
-                err = process.stderr.read() if process.stderr else ""
-                observed["detail"] = "server never reported a listening port"
-                observed["stderr"] = err[-2000:] if isinstance(err, str) else ""
-                return {"passed": False, "observed": observed}
-
-            host = "127.0.0.1"
-            port = int(ready["listening"])
-            mcp = f"http://{host}:{port}/mcp"
-            status, handshake, headers = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": {"name": "mcp-sse-probe", "version": "1"},
-                    },
-                },
-            )
-            session = str(headers.get("mcp-session-id") or "")
-            result = handshake.get("result") if isinstance(handshake, dict) else None
-            observed["initialize_status"] = status
-            observed["mcp_session"] = session
-            initialize_ok = (
-                status == 200
-                and bool(session)
-                and isinstance(result, dict)
-                and "serverInfo" in result
-            )
-
-            status, missing, _ = _request("GET", mcp)
-            observed["missing_session_status"] = status
-            observed["missing_session_body"] = missing
-            session_required = status == 404
-
-            hdr = {"Mcp-Session-Id": session}
-            events: list[dict] = []
-            sse_status = 0
-            if session:
-                sse_sock = socket.create_connection((host, port), timeout=10)
-                sse_sock.sendall(
-                    (
-                        f"GET /mcp HTTP/1.1\r\n"
-                        f"Host: {host}:{port}\r\n"
-                        f"Accept: text/event-stream\r\n"
-                        f"Mcp-Session-Id: {session}\r\n"
-                        f"Connection: keep-alive\r\n"
-                        f"\r\n"
-                    ).encode("ascii")
-                )
-                sse_status, pending = _read_http_headers(sse_sock)
-                observed["sse_status"] = sse_status
-                if sse_status == 200:
-
-                    def _collect() -> None:
-                        buf = pending
-                        while not stop_sse.is_set() and sse_sock is not None:
-                            sse_sock.settimeout(0.4)
-                            try:
-                                chunk = sse_sock.recv(4096)
-                            except TimeoutError:
-                                continue
-                            except OSError:
-                                break
-                            if not chunk:
-                                break
-                            buf += chunk
-                            while b"\n\n" in buf:
-                                raw, buf = buf.split(b"\n\n", 1)
-                                data_lines = [
-                                    line[5:].lstrip()
-                                    for line in raw.decode("utf-8", errors="replace").splitlines()
-                                    if line.startswith("data:")
-                                ]
-                                if not data_lines:
-                                    continue
-                                try:
-                                    payload = json.loads("\n".join(data_lines))
-                                except json.JSONDecodeError:
-                                    continue
-                                if isinstance(payload, dict):
-                                    events.append(payload)
-
-                    collector = threading.Thread(target=_collect, daemon=True)
-                    collector.start()
-
-            call_box: dict[str, object] = {}
-
-            def _call() -> None:
-                call_box["status"], call_box["body"], _ = _request(
-                    "POST",
-                    mcp,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": CALL_ID,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "heartbeat-hold",
-                            "arguments": {"heartbeat_path": str(heartbeat)},
-                            "_meta": {"progressToken": PROGRESS_TOKEN},
-                        },
-                    },
-                    headers=hdr,
-                    timeout=40,
-                )
-
-            caller = threading.Thread(target=_call, daemon=True)
-            caller.start()
-            started = time.monotonic()
-            first_beat = 0
-            while time.monotonic() - started < 15:
-                first_beat = _read_beats(heartbeat)
-                if first_beat >= 1:
-                    break
-                time.sleep(0.05)
-            observed["first_beat"] = first_beat
-            progress_seen = any(
-                item.get("method") == "notifications/progress"
-                and (item.get("params") or {}).get("progressToken") == PROGRESS_TOKEN
-                for item in events
-            )
-            observed["progress_events"] = events[:8]
-            observed["progress_seen"] = progress_seen
-
-            cancel_status, cancel_body, _ = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "method": "notifications/cancelled",
-                    "params": {"requestId": CALL_ID},
-                },
-                headers=hdr,
-            )
-            observed["cancel_status"] = cancel_status
-            observed["cancel_body"] = cancel_body
-            caller.join(timeout=12)
-            call_status = call_box.get("status")
-            call_body = call_box.get("body")
-            observed["call_status"] = call_status
-            observed["call_body"] = call_body
-            cancelled_rpc = (
-                call_status == 200
-                and isinstance(call_body, dict)
-                and (call_body.get("error") or {}).get("code") == -32800
-            )
-
-            time.sleep(1.2)
-            sample_a = _read_beats(heartbeat)
-            time.sleep(0.8)
-            sample_b = _read_beats(heartbeat)
-            observed["sample_a"] = sample_a
-            observed["sample_b"] = sample_b
-            stopped = first_beat >= 1 and sample_b == sample_a
-
-            follow_status, follow, _ = _request(
-                "POST",
-                f"http://{host}:{port}/invoke",
-                {
-                    "capability_id": "capability.absorbed-text-reverser",
-                    "input": {"raw_text": PROBE_TEXT},
-                },
-            )
-            output = follow.get("output") if isinstance(follow, dict) else None
-            observed["follow_status"] = follow_status
-            observed["follow_output"] = output
-            follow_ok = (
-                follow_status == 200
-                and isinstance(output, dict)
-                and output.get("reversed_text") == EXPECTED
-            )
-
-            checks = {
-                "initialize": initialize_ok,
-                "get_without_session_404": session_required,
-                "sse_stream_open": sse_status == 200,
-                "progress_on_get_stream": progress_seen,
-                "tool_started": first_beat >= 1,
-                "cancelled_rpc_32800": cancelled_rpc,
-                "heartbeats_stopped_after_cancel": stopped,
-                "follow_up_invoke_ok": follow_ok,
-            }
-            observed["checks"] = checks
-            return {"passed": all(checks.values()), "observed": observed}
+                raise RuntimeError("service did not report its listening port")
+            yield ready
         finally:
-            stop_sse.set()
-            if sse_sock is not None:
-                try:
-                    sse_sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                try:
-                    sse_sock.close()
-                except OSError:
-                    pass
-            if collector is not None:
-                collector.join(timeout=2)
             process.terminate()
             try:
-                process.wait(timeout=10)
+                process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-    finally:
-        try:
-            scratch.cleanup()
-        except OSError:
-            pass
+
+
+def _progress_event(events):
+    for line in events:
+        if line.startswith(b"data:"):
+            message = json.loads(line[5:])
+            if (message.get("method") == "notifications/progress"
+                    and message.get("params", {}).get("progressToken") == PROGRESS_TOKEN):
+                return message
+    return None
+
+
+def _observe(root, ready, observed):
+    port = int(ready["listening"])
+    base = f"http://127.0.0.1:{port}"
+    mcp = base + "/mcp"
+    status, reply, headers = _request("POST", mcp, {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "mcp-sse-probe", "version": "1"},
+        },
+    })
+    token = headers.get("mcp-session-id", "")
+    observed.update(initialize_status=status, mcp_session=token, missing_session_status=_request("GET", mcp)[0])
+    initialized = status == 200 and bool(token) and isinstance(reply.get("result"), dict)
+    session_headers = {"Mcp-Session-Id": token}
+
+    # Older servers let the tool write into its directory. Sandboxed tools write into their invocation artifacts.
+    legacy_path = root / "capabilities/absorbed/heartbeat-hold/heartbeat.txt"
+
+    def beats():
+        artifacts = root.glob(".blackhole-agent/invocation-artifacts/*/heartbeat.txt")
+        return max((p.stat().st_size for p in (legacy_path, *artifacts) if p.is_file()), default=0)
+
+    def post(message):
+        return _request("POST", mcp, message, headers=session_headers)
+
+    with closing(HTTPConnection("127.0.0.1", port, timeout=12)) as stream, ThreadPoolExecutor(max_workers=1) as worker:
+        stream.request("GET", "/mcp", headers={**session_headers, "Accept": "text/event-stream"})
+        with stream.getresponse() as events:
+            observed["sse_status"] = events.status
+            call = worker.submit(post, {"jsonrpc": "2.0", "id": CALL_ID, "method": "tools/call", "params": {
+                "name": "heartbeat-hold", "arguments": {"heartbeat_path": str(legacy_path)},
+                "_meta": {"progressToken": PROGRESS_TOKEN},
+            }})
+            try:
+                event = _progress_event(events) if events.status == 200 else None
+                observed["progress_events"] = [event] if event else []
+                deadline = time.monotonic() + 10
+                while not (first := beats()) and not call.done() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                observed["first_beat"] = first
+            finally:
+                observed["cancel_status"], _, _ = post({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                                       "params": {"requestId": CALL_ID}})
+            observed["call_status"], body, _ = call.result(timeout=12)
+            observed["call_body"] = body
+
+    observed["sample_a"] = beats()
+    time.sleep(0.6)
+    observed["sample_b"] = beats()
+    code, reply, _ = _request("POST", base + "/invoke", {
+        "capability_id": "capability.absorbed-text-reverser", "input": {"raw_text": PROBE_TEXT},
+    })
+    observed.update(follow_status=code, follow_output=reply.get("output"))
+    checks = {
+        "initialize": initialized,
+        "get_without_session_404": observed["missing_session_status"] == 404,
+        "sse_stream_open": observed["sse_status"] == 200,
+        "progress_on_get_stream": bool(observed["progress_events"]),
+        "tool_started": observed["first_beat"] > 0,
+        "cancelled_rpc_32800": (observed["cancel_status"] == 202 and observed["call_status"] == 200
+                                and body.get("error", {}).get("code") == -32800),
+        "heartbeats_stopped_after_cancel": observed["sample_a"] == observed["sample_b"] >= observed["first_beat"] > 0,
+        "follow_up_invoke_ok": code == 200 and observed["follow_output"] == {"reversed_text": EXPECTED},
+    }
+    observed["checks"] = checks
+    return all(checks.values())
+
+
+def main():
+    observed = {"family": "mcp-http-sse-progress-cancel"}
+    try:
+        with tempfile.TemporaryDirectory(prefix="mcp-http-sse-probe-") as directory:
+            root = _build_fixture_root(Path(directory))
+            with _serving(root) as ready:
+                passed = _observe(root, ready, observed)
+    except Exception as error:
+        observed["error"] = f"{type(error).__name__}: {error}"
+        passed = False
+    return {"passed": passed, "observed": observed}
 
 
 if __name__ == "__main__":
-    try:
-        verdict = main()
-    except Exception as exc:
-        verdict = {
-            "passed": False,
-            "observed": {
-                "error": type(exc).__name__,
-                "detail": str(exc),
-                "family": "mcp-http-sse-progress-cancel",
-            },
-        }
-    print(json.dumps(verdict))
-    sys.exit(0)
+    print(json.dumps(main()))

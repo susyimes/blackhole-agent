@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from contextlib import AbstractContextManager, contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -2124,28 +2124,38 @@ def build_server(
 
     mcp_catalog = CapabilityCatalog(service_root)
     mcp_sessions: OrderedDict[str, McpHttpSession] = OrderedDict()
+    mcp_requests: Counter[str] = Counter()
     mcp_session_lock = threading.Lock()
 
     def _mint_mcp_session() -> str:
+        """Allocate under mcp_session_lock. Only idle sessions can surrender a slot."""
+        if len(mcp_sessions) >= MAX_MCP_HTTP_SESSIONS:
+            idle = next((key for key in mcp_sessions if key not in mcp_requests), None)
+            if idle is None:
+                return ""
+            mcp_sessions.pop(idle).close()
         token = uuid.uuid4().hex
-        state = McpHttpSession()
-        evicted: list[McpHttpSession] = []
-        with mcp_session_lock:
-            while len(mcp_sessions) >= MAX_MCP_HTTP_SESSIONS:
-                _, old = mcp_sessions.popitem(last=False)
-                evicted.append(old)
-            mcp_sessions[token] = state
-        for old in evicted:
-            old.close()
+        mcp_sessions[token] = McpHttpSession()
         return token
 
-    def _touch_mcp_session(token: str) -> McpHttpSession | None:
+    @contextmanager
+    def _use_mcp_session(token: str | None) -> Iterator[tuple[str, McpHttpSession | None]]:
+        """Pin a session from admission until the POST reply or GET stream finishes."""
         with mcp_session_lock:
+            if token is None:
+                token = _mint_mcp_session()
             state = mcp_sessions.get(token)
-            if state is None:
-                return None
-            mcp_sessions.move_to_end(token)
-            return state
+            if state is not None:
+                mcp_sessions.move_to_end(token)
+                mcp_requests[token] += 1
+        try:
+            yield token, state
+        finally:
+            if state is not None:
+                with mcp_session_lock:
+                    mcp_requests[token] -= 1
+                    if not mcp_requests[token]:
+                        del mcp_requests[token]
 
     def _drop_mcp_session(token: str) -> bool:
         with mcp_session_lock:
@@ -2613,55 +2623,11 @@ def build_server(
                 return
             if _mcp_http_path(path):
                 offered = str(self.headers.get("Mcp-Session-Id") or "").strip()
-                state = _touch_mcp_session(offered) if offered else None
-                if not offered or state is None:
-                    _json_response(self, 404, {"ok": False, "error": "mcp_session_unknown"})
-                    return
-                accept = (self.headers.get("Accept") or "").lower()
-                if "text/event-stream" not in accept:
-                    _json_response(
-                        self,
-                        406,
-                        {"ok": False, "error": "mcp_get_requires_event_stream"},
-                    )
-                    return
-                last_event_id = parse_last_event_id(self.headers.get("Last-Event-ID"))
-                listener = state.subscribe(last_event_id=last_event_id)
-                try:
-                    release_request_deadline(self)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "keep-alive")
-                    self.send_header("Mcp-Session-Id", offered)
-                    self.end_headers()
-                    try:
-                        self.wfile.flush()
-                    except OSError:
-                        return
-                    sock = getattr(self, "connection", None)
-                    while not state.closed:
-                        if http_client_disconnected(sock):
-                            break
-                        try:
-                            item = listener.get(timeout=DISCONNECT_POLL_SECONDS)
-                        except queue.Empty:
-                            continue
-                        if item is None:
-                            break
-                        if isinstance(item, tuple) and len(item) == 2:
-                            event_id, payload = item
-                        else:
-                            event_id, payload = None, item
-                        try:
-                            self.wfile.write(_encode_sse("message", payload, event_id=event_id))
-                            self.wfile.flush()
-                        except OSError:
-                            break
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    return
-                finally:
-                    state.unsubscribe(listener)
+                with _use_mcp_session(offered) as (_, state):
+                    if state is None:
+                        _json_response(self, 404, {"ok": False, "error": "mcp_session_unknown"})
+                    else:
+                        self._serve_mcp_events(offered, state)
                 return
             if path == "/capabilities":
                 _json_response(self, 200, capability_listing(service_root))
@@ -2954,6 +2920,35 @@ def build_server(
                 if stop_watch is not None:
                     stop_watch()
 
+        def _serve_mcp_events(self, token: str, state: McpHttpSession) -> None:
+            if "text/event-stream" not in (self.headers.get("Accept") or "").lower():
+                _json_response(self, 406, {"ok": False, "error": "mcp_get_requires_event_stream"})
+                return
+            listener = state.subscribe(last_event_id=parse_last_event_id(self.headers.get("Last-Event-ID")))
+            try:
+                release_request_deadline(self)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("Mcp-Session-Id", token)
+                self.end_headers()
+                self.wfile.flush()
+                while not state.closed and not http_client_disconnected(self.connection):
+                    try:
+                        item = listener.get(timeout=DISCONNECT_POLL_SECONDS)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        break
+                    event_id, payload = item if isinstance(item, tuple) and len(item) == 2 else (None, item)
+                    self.wfile.write(_encode_sse("message", payload, event_id=event_id))
+                    self.wfile.flush()
+            except OSError:
+                return
+            finally:
+                state.unsubscribe(listener)
+
         def _handle_mcp_post(self) -> None:
             raw = self._read_post_body()
             if raw is None:
@@ -2978,38 +2973,29 @@ def build_server(
                     status=400,
                 )
                 return
-            method = str(message.get("method") or "")
-            offered = str(self.headers.get("Mcp-Session-Id") or "").strip()
-            session = offered
-            session_state = None
-            if method == "initialize":
-                session = _mint_mcp_session()
-                session_state = _touch_mcp_session(session)
-            else:
-                session_state = _touch_mcp_session(offered) if offered else None
-                if session_state is None:
-                    _json_response(self, 404, {"ok": False, "error": "mcp_session_unknown"})
+            initialize = message.get("method") == "initialize"
+            offered = None if initialize else str(self.headers.get("Mcp-Session-Id") or "").strip()
+            with _use_mcp_session(offered) as (token, state):
+                if state is None:
+                    if initialize:
+                        _json_response(self, 503, {"ok": False, "error": "mcp_session_capacity"},
+                                       headers={"Retry-After": "1"})
+                    else:
+                        _json_response(self, 404, {"ok": False, "error": "mcp_session_unknown"})
                     return
-            cancel_event, stop_watch = arm_http_disconnect_cancel(self)
-            try:
+                cancel_event, stop_watch = arm_http_disconnect_cancel(self)
                 try:
-                    response = handle_http_rpc(
-                        mcp_catalog,
-                        message,
-                        cancel_event=cancel_event,
-                        session=session_state,
-                    )
+                    response = handle_http_rpc(mcp_catalog, message, cancel_event=cancel_event, session=state)
+                    if response is None:
+                        _write_mcp_accepted(self, session=token)
+                    else:
+                        _write_mcp_rpc(self, response, session=token)
                 except ProcessCancelled:
                     _write_cancelled(self)
+                except OSError:
                     return
-                if response is None:
-                    _write_mcp_accepted(self, session=session)
-                    return
-                _write_mcp_rpc(self, response, session=session)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                return
-            finally:
-                stop_watch()
+                finally:
+                    stop_watch()
 
     server = BoundedThreadingHTTPServer((host, port), CapabilityHandler)
     server.daemon_threads = True
