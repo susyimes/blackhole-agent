@@ -2139,6 +2139,35 @@ def test_recovery_finishes_at_original_destinations_after_reconfiguration(tmp_pa
         assert [lesson["source_digest_id"] for lesson in memory["lessons"]] == [digest["digest_id"]]
 
 
+def test_peer_memory_rebuild_finishes_another_cursors_publication(tmp_path, monkeypatch):
+    reports, cursor = tmp_path / "reports", tmp_path / "first.json"
+    with monkeypatch.context() as failure:
+        interrupt_after_replacement(failure, reports / "latest.json")
+        with pytest.raises(OSError, match="writer interrupted"):
+            poll_releases(tmp_path, "release", output_dir=reports, state_path=cursor)
+    rebuilt = tmp_path / "rebuilt.json"
+    github_growth.rebuild_growth_memory(reports, tmp_path / "standby.json", rebuilt)
+    assert json.loads(cursor.read_bytes())["seen_event_ids"] == ["release"]
+    assert rebuilt.read_bytes() == (reports / "memory.json").read_bytes()
+    assert json.loads(rebuilt.read_bytes())["repositories"]["example/repo"]["useful_signals"] == 1
+
+
+def test_old_report_directory_cannot_claim_a_reassigned_cursors_pending_batch(tmp_path, monkeypatch):
+    old, new = tmp_path / "old", tmp_path / "new"
+    cursor = tmp_path / "feed.json"
+    for directory, event in ((old, "one"), (new, "two")):
+        with monkeypatch.context() as failure:
+            interrupt_after_replacement(failure, directory / "latest.json")
+            with pytest.raises(OSError, match="writer interrupted"):
+                poll_releases(tmp_path, event, output_dir=directory, state_path=cursor)
+    poll_releases(tmp_path, "three", output_dir=old, state_path=tmp_path / "peer.json")
+    assert json.loads(cursor.read_bytes())["seen_event_ids"] == ["one"]
+    assert not (new / "memory.json").exists()
+    resumed = poll_releases(tmp_path, "two", output_dir=new, state_path=cursor)
+    assert not resumed.digest["items"]
+    assert json.loads(cursor.read_bytes())["seen_event_ids"] == ["one", "two"]
+
+
 def test_partial_digest_and_deferred_feeds_recover_together(tmp_path, monkeypatch):
     start = datetime(2026, 6, 1, tzinfo=timezone.utc)
     reset = start + timedelta(hours=2)

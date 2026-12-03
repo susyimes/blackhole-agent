@@ -1,15 +1,19 @@
-"""Publish one poll under its cursor lock. Prepared files stay on their destination volumes."""
+"""Publish a feed cursor and its shared report history as one recoverable batch."""
 
 import hashlib
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from itertools import count
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
-from blackhole_agent.file_guard import atomic_write_json, replace_file
+from blackhole_agent.file_guard import atomic_write_json, file_guard, replace_file
+
+PublishBatch = Callable[[list[tuple[Path, str]]], None]
 
 
 def next_digest_archive(output_dir: Path, timestamp: str) -> tuple[Path, str]:
@@ -102,13 +106,55 @@ def _draft(destination: Path, generation: UUID) -> Path:
     return destination.with_name(f".intake-{uuid5(generation, destination.name).hex}.tmp")
 
 
-def recover_intake_batch(cursor: Path) -> None:
-    journal = _journal(cursor)
+def _read_record(path: Path) -> dict | None:
     try:
-        record = json.loads(journal.read_bytes())
+        record = json.loads(path.read_bytes())
     except FileNotFoundError:
+        return None
+    if not isinstance(record, dict):
+        raise ValueError(f"Invalid intake record at {path}")
+    return record
+
+
+@contextmanager
+def intake_writer(output: Path, cursor: Path, memory: Path, archives: Iterable[Path] = ()) -> Iterator[PublishBatch]:
+    """Finish pending work for the shared archive and the individual cursor before reading either."""
+    coordination = (output / ".intake-publication.guard").resolve()
+    publisher = coordination / "owner.json"
+    cursor = cursor.parent.resolve() / cursor.name
+    for path in (cursor, cursor.with_name(cursor.name + ".guard"), memory, *archives):
+        if path.resolve().is_relative_to(coordination):
+            raise ValueError(f"Intake path overlaps publication storage: {path}")
+    coordination.mkdir(parents=True, exist_ok=True)
+    cursor.parent.mkdir(parents=True, exist_ok=True)
+    # Always take the history lock first and only one cursor lock at a time.
+    with file_guard(publisher):
+        if (owner := _read_record(publisher)) is not None:
+            previous = Path(owner["cursor"])
+            if not previous.is_absolute() or previous.resolve().is_relative_to(coordination):
+                raise ValueError(f"Invalid publication cursor in {publisher}")
+            generation = UUID(owner["generation"])
+            record = _read_record(_journal(previous))
+            if record is not None and record["generation"] == generation.hex:
+                if Path(record["publisher"]) != publisher:
+                    raise ValueError(f"Pending intake belongs to a different report directory: {previous}")
+                with file_guard(previous):
+                    recover_intake_batch(previous, expected=generation)
+            publisher.unlink()
+        with file_guard(cursor):
+            # A legacy writer or a previous --output-dir can also have left this cursor pending.
+            recover_intake_batch(cursor)
+            yield partial(publish_intake_batch, cursor, publisher=publisher)
+
+
+def recover_intake_batch(cursor: Path, *, expected: UUID | None = None) -> None:
+    journal = _journal(cursor)
+    record = _read_record(journal)
+    if record is None:
         return
     generation = UUID(record["generation"])
+    if expected is not None and generation != expected:
+        return  # The cursor has since been used for a different publication.
     targets = [Path(path) for path in record["targets"]]
     if record["phase"] == "staging":
         # No public file can have changed before all drafts were closed.
@@ -133,7 +179,7 @@ def recover_intake_batch(cursor: Path) -> None:
     journal.unlink()
 
 
-def publish_intake_batch(cursor: Path, files: list[tuple[Path, str]]) -> None:
+def publish_intake_batch(cursor: Path, files: list[tuple[Path, str]], *, publisher: Path | None = None) -> None:
     journal = _journal(cursor)
     generation = uuid4()
     # Resolve the parent, preserving replacement semantics for a symlink at the destination itself.
@@ -146,7 +192,12 @@ def publish_intake_batch(cursor: Path, files: list[tuple[Path, str]]) -> None:
         if path.is_dir() and not path.is_symlink():
             raise IsADirectoryError(str(path))
     record = {"generation": generation.hex, "targets": [str(path) for path in targets], "phase": "staging"}
+    if publisher is not None:
+        record["publisher"] = str(publisher)
     atomic_write_json(journal, record)
+    if publisher is not None:
+        # Both recovery paths are durable before any draft or public file changes.
+        atomic_write_json(publisher, {"cursor": str(cursor), "generation": generation.hex})
     digests = []
     for path, (_, text) in zip(targets, files):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -158,3 +209,5 @@ def publish_intake_batch(cursor: Path, files: list[tuple[Path, str]]) -> None:
     for path in targets:
         replace_file(_draft(path, generation), path)
     journal.unlink()
+    if publisher is not None:
+        publisher.unlink()

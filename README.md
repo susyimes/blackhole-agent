@@ -145,6 +145,15 @@ uv run blackhole --repos vpg/titon.cache --event-archive 2015-01-01-15.json.gz \
 
 Repeat `--event-archive` to read several plain or gzipped JSON Lines files in one batch. The default import runs offline. It adds unseen events that match the live digest rules and preserves the checkpoint for the next live poll.
 
+Independent feeds can use separate `--state` files with the same `--output-dir`
+and `--memory`. Their publications take turns and contribute to one learned
+history. If a writer exits after preparing a batch, the next poll, import,
+or memory rebuild in that directory finishes the batch first. A feed
+interrupted during staging can retry with its original cursor.
+Each cursor tracks its own event IDs. Keep the cursors and the report
+directory in place during recovery. When upgrading, finish any pending
+pre-upgrade batch with its original cursor before sharing the directory.
+
 Create an autonomous self-evolution plan without running Codex:
 
 ```bash
@@ -655,8 +664,8 @@ the directory that holds the published digests.
 uv run blackhole --rebuild-memory --output-dir .blackhole-agent/github-growth
 ```
 
-Use the poller's `--state` path if you set one. The rebuild takes the same lock as
-a poll and writes the recovered memory to `--memory`, which defaults to
+The rebuild shares the report directory's writer lock and accepts any participating
+`--state` path. It writes the recovered memory to `--memory`, which defaults to
 `<output-dir>/memory.json`. New digests record which publication they learned
 from. This preserves lesson order through clock changes and identifies the start
 of fresh memory after a reset. Keep the timestamped JSON digests and `latest.json`

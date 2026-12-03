@@ -25,15 +25,13 @@ import typer
 from rich.console import Console
 
 from blackhole_agent.experience_fuel import harvest_experience, merge_experience_into_proposals
-from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, file_guard, json_text
+from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, json_text
 from blackhole_agent.github_event_pages import UnmatchedEventPage, discard_partial_page_writes, get_event_page
 from blackhole_agent.github_quota import FeedBacklog, GitHubQuota
 from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt
 from blackhole_agent.growth_feedback import promotion_bias, promotion_outcomes
 from blackhole_agent.growth_recovery import prepare_edit_recovery
-from blackhole_agent.intake_publication import (
-    next_digest_archive, publish_intake_batch, published_memory_history, recover_intake_batch,
-)
+from blackhole_agent.intake_publication import PublishBatch, intake_writer, next_digest_archive, published_memory_history
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.kernels.grok_cli import GrokCliConfig, GrokCliKernel
 from blackhole_agent.kernels.kimi_cli import KimiCliConfig, KimiCliKernel, KimiCliRunResult
@@ -909,9 +907,7 @@ def rebuild_growth_memory(output: Path, cursor: Path, destination: Path, history
             or (entry.parent == output.resolve() and entry.match("github-growth-digest-*"))
             or any(p.is_symlink() and p.resolve() == target for p in archives)):
         raise ValueError(f"Memory destination overlaps intake storage: {destination}")
-    cursor.parent.mkdir(parents=True, exist_ok=True)
-    with file_guard(cursor):
-        recover_intake_batch(cursor)
+    with intake_writer(output, cursor, destination):
         memory = GrowthMemory()
         count = 0
         for digest in published_memory_history(output):
@@ -3461,11 +3457,7 @@ def run_intake_once(
     if proposal_mode is None:
         proposal_mode = "heuristic" if event_archives else DEFAULT_PROPOSAL_MODE
 
-    # A scheduler and a manual poll can share a cursor. Read it under the
-    # same lock that publishes the selected items and advances that cursor.
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    with file_guard(state_file):
-        recover_intake_batch(state_file)
+    with intake_writer(output_dir, state_file, memory_file, event_archives or ()) as publish:
         state = load_state(state_file)
         memory = load_memory(memory_file, latest=output_dir / "latest.json")
         _refresh_promotion_feedback(memory, output_dir, promotion_history)
@@ -3483,7 +3475,7 @@ def run_intake_once(
             if getattr(type(github), "_for_intake", None) is not None:
                 github = github._for_intake(state_file, memory_file, output_dir)
             batch = _poll_events(
-                github, normalized_repos, state, state_file, backlog, poll_started_at, trend_config=trend_config,
+                github, normalized_repos, state, publish, backlog, poll_started_at, trend_config=trend_config,
                 lookback=lookback_hours, page_size=max_events_per_repo, allow_partial=allow_partial_feeds,
             )
         signals = extract_growth_signals(batch.events, topics=topics or list(DEFAULT_TOPICS))
@@ -3519,7 +3511,7 @@ def run_intake_once(
         markdown_path = json_path.with_suffix(".md")
         digest_text = json_text(digest, ensure_ascii=True)
         markdown_text = render_markdown_digest(digest)
-        publish_intake_batch(state_file, [
+        publish([
             (json_path, digest_text), (markdown_path, markdown_text),
             (output_dir / "latest.json", digest_text), (output_dir / "latest.md", markdown_text),
             (state_file, json_text(state.to_dict())), (memory_file, json_text(memory.to_dict())),
@@ -3533,7 +3525,7 @@ def run_intake_once(
 
 
 def _poll_events(
-    github: GitHubEventsClient, repos: list[str], state: GrowthState, state_file: Path, backlog: FeedBacklog,
+    github: GitHubEventsClient, repos: list[str], state: GrowthState, publish: PublishBatch, backlog: FeedBacklog,
     started: datetime, *, trend_config: GitHubTrendConfig | None, lookback: int, page_size: int, allow_partial: bool,
 ) -> EventBatch:
     generated_at = started.isoformat().replace("+00:00", "Z")
@@ -3587,7 +3579,7 @@ def _poll_events(
     batch.backlog_updates = backlog.changes(pending)
     if batch.source is None and retry is not None and not events and len(batch.failures) == len(batch.repos):
         if batch.backlog_updates:
-            publish_intake_batch(state_file, batch.backlog_updates)
+            publish(batch.backlog_updates)
         raise retry
     if batch.source is not None:
         batch.source["event_fetch_errors"] = batch.failures

@@ -908,6 +908,21 @@ def _report_digest(report: Mapping[str, Any]) -> str:
     return _digest({key: value for key, value in report.items() if key not in {"generated_at", "report_digest"}})
 
 
+def _load_replay_apply_catalog(path: Path) -> dict[str, Any]:
+    payload = load_catalog(path)
+    payload["network_used"] = False
+    payload["replay"] = True
+    payload["live"] = False
+    payload["registries"] = sorted(
+        {
+            str(item.get("registry") or "")
+            for item in payload.get("items") or []
+            if str(item.get("registry") or "") in {"npm", "pypi"}
+        }
+    )
+    return payload
+
+
 def load_apply_catalog(path: Path | None = None) -> dict[str, Any]:
     """Load the hermetic application-growth forage catalog."""
 
@@ -1819,18 +1834,7 @@ def demo_application_live_growth_plane() -> dict[str, Any]:
 def load_registry_apply_catalog() -> dict[str, Any]:
     """Load the live-shaped catalog whose hits have no fixture overlay."""
 
-    payload = load_catalog(DEFAULT_REGISTRY_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_REGISTRY_CATALOG)
 
 
 def _registry_hide(repo_root: Path) -> tuple[str, ...]:
@@ -2240,18 +2244,7 @@ def demo_application_registry_growth_plane() -> dict[str, Any]:
 def load_live_fetch_apply_catalog() -> dict[str, Any]:
     """Load the live-shaped catalog whose hits have no stewardship archive."""
 
-    payload = load_catalog(DEFAULT_LIVE_FETCH_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_LIVE_FETCH_CATALOG)
 
 
 def _live_fetch_hide(repo_root: Path) -> tuple[str, ...]:
@@ -2700,18 +2693,7 @@ def demo_application_live_fetch_growth_plane() -> dict[str, Any]:
 def load_runtime_deps_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist is import-unclosed without deps."""
 
-    payload = load_catalog(DEFAULT_RUNTIME_DEPS_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_RUNTIME_DEPS_CATALOG)
 
 
 def _runtime_deps_hide(repo_root: Path) -> tuple[str, ...]:
@@ -3276,18 +3258,7 @@ def demo_application_runtime_deps_growth_plane() -> dict[str, Any]:
 def load_node_runtime_deps_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering npm tarball is import-unclosed without deps."""
 
-    payload = load_catalog(DEFAULT_NODE_RUNTIME_DEPS_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_NODE_RUNTIME_DEPS_CATALOG)
 
 
 def _node_runtime_deps_hide(repo_root: Path) -> tuple[str, ...]:
@@ -3926,18 +3897,7 @@ def node_export_plane(key: str) -> dict[str, Any] | None:
 
 
 def _load_node_export_catalog(spec: Mapping[str, Any]) -> dict[str, Any]:
-    payload = load_catalog(spec["catalog"])
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(spec["catalog"])
 
 
 def _node_export_hide(spec: Mapping[str, Any], repo_root: Path) -> tuple[str, ...]:
@@ -4528,18 +4488,7 @@ _install_node_export_planes()
 def load_node_class_static_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering npm tarball exposes class static methods."""
 
-    payload = load_catalog(DEFAULT_NODE_CLASS_STATIC_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_NODE_CLASS_STATIC_CATALOG)
 
 
 def _node_class_static_hide(repo_root: Path) -> tuple[str, ...]:
@@ -5028,18 +4977,7 @@ def demo_application_node_class_static_growth_plane() -> dict[str, Any]:
 def load_node_named_class_static_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering npm tarball exposes named class statics."""
 
-    payload = load_catalog(DEFAULT_NODE_NAMED_CLASS_STATIC_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_NODE_NAMED_CLASS_STATIC_CATALOG)
 
 
 def _node_named_class_static_hide(repo_root: Path) -> tuple[str, ...]:
@@ -5535,18 +5473,7 @@ def demo_application_node_named_class_static_growth_plane() -> dict[str, Any]:
 def load_node_named_class_instance_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering npm tarball exposes named class instance methods."""
 
-    payload = load_catalog(DEFAULT_NODE_NAMED_CLASS_INSTANCE_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_NODE_NAMED_CLASS_INSTANCE_CATALOG)
 
 
 def _node_named_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
@@ -6045,18 +5972,7 @@ def demo_application_node_named_class_instance_growth_plane() -> dict[str, Any]:
 def load_node_named_class_construct_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering npm tarball needs class construction."""
 
-    payload = load_catalog(DEFAULT_NODE_NAMED_CLASS_CONSTRUCT_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_NODE_NAMED_CLASS_CONSTRUCT_CATALOG)
 
 
 def _node_named_class_construct_hide(repo_root: Path) -> tuple[str, ...]:
@@ -6581,18 +6497,7 @@ def demo_application_node_named_class_construct_growth_plane() -> dict[str, Any]
 def load_python_class_instance_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes Python class instance methods."""
 
-    payload = load_catalog(DEFAULT_PYTHON_CLASS_INSTANCE_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_CLASS_INSTANCE_CATALOG)
 
 
 def _python_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
@@ -7105,18 +7010,7 @@ def demo_application_python_class_instance_growth_plane() -> dict[str, Any]:
 def load_python_class_static_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes Python class static methods."""
 
-    payload = load_catalog(DEFAULT_PYTHON_CLASS_STATIC_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_CLASS_STATIC_CATALOG)
 
 
 def _python_class_static_hide(repo_root: Path) -> tuple[str, ...]:
@@ -7636,18 +7530,7 @@ def demo_application_python_class_static_growth_plane() -> dict[str, Any]:
 def load_python_nested_namespace_class_static_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes nested-namespace class statics."""
 
-    payload = load_catalog(DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
 def _python_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
@@ -8199,18 +8082,7 @@ def demo_application_python_nested_namespace_class_static_growth_plane() -> dict
 def load_python_nested_namespace_class_instance_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes nested-namespace class instances."""
 
-    payload = load_catalog(DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
 
 
 def _python_nested_namespace_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
@@ -8775,18 +8647,7 @@ def demo_application_python_nested_namespace_class_instance_growth_plane() -> di
 def load_python_deep_nested_namespace_class_instance_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes two-level nested class instances."""
 
-    payload = load_catalog(DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
 
 
 def _python_deep_nested_namespace_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
@@ -9371,18 +9232,7 @@ def demo_application_python_deep_nested_namespace_class_instance_growth_plane() 
 def load_python_nested_namespace_function_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes nested-namespace functions."""
 
-    payload = load_catalog(DEFAULT_PYTHON_NESTED_NAMESPACE_FUNCTION_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_NESTED_NAMESPACE_FUNCTION_CATALOG)
 
 
 def _python_nested_namespace_function_hide(repo_root: Path) -> tuple[str, ...]:
@@ -9981,18 +9831,7 @@ def demo_application_python_nested_namespace_function_growth_plane() -> dict[str
 def load_python_deep_nested_namespace_function_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes two-level nested functions."""
 
-    payload = load_catalog(DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_CATALOG)
 
 
 def _python_deep_nested_namespace_function_hide(repo_root: Path) -> tuple[str, ...]:
@@ -10597,18 +10436,7 @@ def demo_application_python_deep_nested_namespace_function_growth_plane() -> dic
 def load_python_deep_nested_namespace_class_static_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes two-level nested class statics."""
 
-    payload = load_catalog(DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
 def _python_deep_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
@@ -11226,18 +11054,7 @@ def demo_application_python_deep_nested_namespace_class_static_growth_plane() ->
 def load_python_triple_nested_namespace_class_static_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes three-level nested class statics."""
 
-    payload = load_catalog(DEFAULT_PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
 def _python_triple_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
@@ -11869,18 +11686,7 @@ def demo_application_python_triple_nested_namespace_class_static_growth_plane() 
 def load_python_quadruple_nested_namespace_class_static_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes four-level nested class statics."""
 
-    payload = load_catalog(DEFAULT_PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
 def _python_quadruple_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
@@ -12531,18 +12337,7 @@ def demo_application_python_quadruple_nested_namespace_class_static_growth_plane
 def load_python_quintuple_nested_namespace_class_instance_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes five-level nested class instance methods."""
 
-    payload = load_catalog(DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
 
 
 def _python_quintuple_nested_namespace_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
@@ -13197,18 +12992,7 @@ def demo_application_python_quintuple_nested_namespace_class_instance_growth_pla
 def load_python_quintuple_nested_namespace_class_static_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes five-level nested class statics."""
 
-    payload = load_catalog(DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
 def _python_quintuple_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
@@ -13864,18 +13648,7 @@ def demo_application_python_quintuple_nested_namespace_class_static_growth_plane
 def load_python_sextuple_nested_namespace_class_static_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes six-level nested class statics."""
 
-    payload = load_catalog(DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_CATALOG)
 
 
 def _python_sextuple_nested_namespace_class_static_hide(repo_root: Path) -> tuple[str, ...]:
@@ -14504,18 +14277,7 @@ def demo_application_python_sextuple_nested_namespace_class_static_growth_plane(
 def load_python_sextuple_nested_namespace_class_instance_apply_catalog() -> dict[str, Any]:
     """Load the catalog whose covering sdist exposes six-level nested class instance methods."""
 
-    payload = load_catalog(DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
+    return _load_replay_apply_catalog(DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_CATALOG)
 
 
 def _python_sextuple_nested_namespace_class_instance_hide(repo_root: Path) -> tuple[str, ...]:
@@ -15060,21 +14822,6 @@ def _infer_synthetic_nested_codec(modules: Sequence[str], slug: str) -> dict[str
             hint="forage_ns",
             close_deps=False,
         )
-
-
-def _load_replay_apply_catalog(path: Path) -> dict[str, Any]:
-    payload = load_catalog(path)
-    payload["network_used"] = False
-    payload["replay"] = True
-    payload["live"] = False
-    payload["registries"] = sorted(
-        {
-            str(item.get("registry") or "")
-            for item in payload.get("items") or []
-            if str(item.get("registry") or "") in {"npm", "pypi"}
-        }
-    )
-    return payload
 
 
 def _replay_synthetic_nested_codec_instance_proof(
