@@ -48,17 +48,19 @@ def atomic_write_text(path: Path, text: str) -> None:
 
 
 @contextmanager
-def file_guard(path: Path, *, timeout: float | None = None, busy_message: str = "") -> Iterator[None]:
+def file_guard(path: Path, *, timeout: float | None = None, busy_message: str = "",
+               shared: bool = False) -> Iterator[None]:
     """Keep the sidecar inode stable. Closing its handle releases the OS lock, including on process exit."""
     deadline = None if timeout is None else time.monotonic() + timeout
-    with path.with_name(path.name + ".guard").open("a+b") as guard:
+    with path.with_name(path.name + ".guard").open("rb" if shared else "a+b") as guard:
         guard.seek(0)
         while True:
             try:
                 if os.name == "nt":
-                    msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+                    msvcrt.locking(guard.fileno(), msvcrt.LK_NBRLCK if shared else msvcrt.LK_NBLCK, 1)
                 else:
-                    fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    kind = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                    fcntl.flock(guard.fileno(), kind | fcntl.LOCK_NB)
                 break
             except OSError as error:
                 if error.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
@@ -69,7 +71,7 @@ def file_guard(path: Path, *, timeout: float | None = None, busy_message: str = 
                     raise
                 time.sleep(0.01)
         # Older loop controllers expect the locked byte to exist before they open the guard.
-        if guard.seek(0, os.SEEK_END) == 0:
+        if not shared and guard.seek(0, os.SEEK_END) == 0:
             guard.write(b"\0")
             guard.flush()
         yield

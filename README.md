@@ -724,15 +724,24 @@ Use `--memory <path>` to point the agent at a different durable memory file.
 
 ## Local Memory Tool
 
-The first-party `local_memory` tool route is separate from trend-selection
-memory. It stores operator-reviewable, non-secret notes in namespace-scoped JSON
-files under a caller-provided local root.
+The `local_memory` tool stores non-secret notes in a namespace-scoped JSON file
+under a caller-provided directory. Use `read`, `write`, and `delete` for individual
+notes. Use `list` for a consistent snapshot while other processes are writing.
+Its `revision` covers the whole namespace, including when the list is filtered by tag.
 
-Supported actions are `write`, `read`, `list`, and `delete`. Writes are rejected
-before persistence when the payload resembles credentials, private keys, email
-addresses, SSNs, or common token assignments. Namespaces, keys, and tags accept
-only compact identifier characters so one namespace cannot escape its configured
-storage root.
+Pass that revision to `apply` to change related notes together. Each key maps to
+a replacement note or to `null` for deletion.
+
+```json
+{"action":"apply","expected_revision":7,"changes":{"pending":null,"owner":{"value":"north","tags":["handoff"]}}}
+```
+
+Success returns `{"status":"applied","revision":8}`. On `conflict`, list again
+before revising the edit. An invalid note rejects the whole batch. Writes screen
+notes for credentials, private keys, email addresses, SSNs, and token assignments.
+Existing namespace files start at revision zero. Upgrade concurrent writers together.
+The tool uses a permanent guard file and a temporary undo record in the same directory.
+After a writer exits mid-update, the next tool read can restore the last committed JSON.
 
 ## Rollback First
 

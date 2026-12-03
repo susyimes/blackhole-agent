@@ -493,38 +493,59 @@ def _command_available(command: str, available_commands: set[str] | None) -> boo
     return shutil.which(command) is not None
 
 
+def _action_parameters(actions: list[str], properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {"action": {"type": "string", "enum": actions}, **properties},
+        "required": ["action"],
+        "additionalProperties": False,
+    }
+
+
+def _boolean_fields(*names: str) -> dict[str, dict[str, str]]:
+    return {name: {"type": "boolean"} for name in names}
+
+
+def _action_tool(provider: str, session_id: str | None, *, description: str,
+                 actions: list[str], properties: dict[str, Any]) -> ToolDescriptor:
+    """Actuation routes require an explicit provider opt-in to execute."""
+    return ToolDescriptor(
+        name=provider, provider=provider, session_id=session_id, tool_type="function",
+        description=description, parameters=_action_parameters(actions, properties),
+    )
+
+
 def local_memory_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
     """Descriptor for the local first-party memory route."""
+    from blackhole_agent.local_memory import KEY_PATTERN, NAMESPACE_PATTERN
 
+    identifier = {"type": "string", "pattern": KEY_PATTERN.pattern}
+    tags = {"type": "array", "items": identifier, "default": []}
+    note = {
+        "type": "object", "required": ["value"], "additionalProperties": False,
+        "properties": {"value": {"type": "string"}, "tags": tags},
+    }
+    parameters = _action_parameters(["write", "read", "list", "delete", "apply"], {
+        "namespace": {"type": "string", "pattern": NAMESPACE_PATTERN.pattern, "default": "agent"},
+        "key": identifier, "value": {"type": "string"}, "tags": tags, "tag": identifier,
+        "expected_revision": {"type": "integer", "minimum": 0},
+        "changes": {
+            "type": "object", "minProperties": 1, "propertyNames": identifier,
+            "additionalProperties": {"anyOf": [note, {"type": "null"}]},
+            "description": "Map each key to its replacement note, or to null to delete it.",
+        },
+    })
+    parameters["if"] = {"properties": {"action": {"const": "apply"}}}
+    parameters["then"] = {"required": ["expected_revision", "changes"]}
+    parameters["else"] = {"not": {"anyOf": [{"required": ["expected_revision"]}, {"required": ["changes"]}]}}
     return ToolDescriptor(
         name="local_memory",
         description=(
-            "Store and retrieve non-secret local agent memory in an isolated namespace. "
-            "Writes are rejected when they look like secrets, credentials, private keys, or personal data."
+            "Store non-secret notes in a local namespace. Writes reject credentials and personal data. "
+            "List returns the namespace revision. "
+            "Apply commits a batch of edits when expected_revision matches, or returns a conflict."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["write", "read", "list", "delete"]},
-                "namespace": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
-                    "default": "agent",
-                },
-                "key": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},
-                "value": {"type": "string"},
-                "tags": {
-                    "type": "array",
-                    "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},
-                    "default": [],
-                },
-                "tag": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
-        },
-        provider="local",
-        session_id=session_id,
+        parameters=parameters, provider="local", session_id=session_id,
     )
 
 
@@ -532,37 +553,21 @@ BROWSER_TOOL_PROVIDER = "browser"
 
 
 def browser_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party browser actuation route.
+    """Descriptor for the first-party browser actuation route."""
 
-    Provider ``browser`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live web session silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="browser",
+    return _action_tool(
+        BROWSER_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class browser session: navigate, click, type, submit, "
             "and read a local or opted-in page. Cookie-gated workflows stay "
             "sealed as digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["navigate", "click", "type", "submit", "read"],
-                },
-                "url": {"type": "string"},
-                "text": {"type": "string"},
-                "name": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["navigate", "click", "type", "submit", "read"],
+        properties={
+            "url": {"type": "string"},
+            "text": {"type": "string"},
+            "name": {"type": "string"},
         },
-        provider=BROWSER_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
@@ -570,41 +575,25 @@ GMAIL_TOOL_PROVIDER = "gmail"
 
 
 def gmail_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party Gmail inbox actuation route.
+    """Descriptor for the first-party Gmail inbox actuation route."""
 
-    Provider ``gmail`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live mailbox silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="gmail",
+    return _action_tool(
+        GMAIL_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class Gmail session: search, list labels, modify "
             "labels, draft, and read an opted-in mailbox. Label-gated drafts "
             "stay sealed as digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["search", "list_labels", "modify", "draft", "read"],
-                },
-                "query": {"type": "string"},
-                "messageId": {"type": "string"},
-                "addLabelIds": {"type": "array", "items": {"type": "string"}},
-                "to": {"type": "array", "items": {"type": "string"}},
-                "subject": {"type": "string"},
-                "body": {"type": "string"},
-                "inReplyTo": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["search", "list_labels", "modify", "draft", "read"],
+        properties={
+            "query": {"type": "string"},
+            "messageId": {"type": "string"},
+            "addLabelIds": {"type": "array", "items": {"type": "string"}},
+            "to": {"type": "array", "items": {"type": "string"}},
+            "subject": {"type": "string"},
+            "body": {"type": "string"},
+            "inReplyTo": {"type": "string"},
         },
-        provider=GMAIL_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
@@ -612,52 +601,36 @@ GODOT_TOOL_PROVIDER = "godot"
 
 
 def godot_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party Godot scene actuation route.
+    """Descriptor for the first-party Godot scene actuation route."""
 
-    Provider ``godot`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live engine session silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="godot",
+    return _action_tool(
+        GODOT_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class Godot session: list projects, inspect a "
             "project.godot, create a scene, add a node, save, run, and read "
             "debug output. Project-gated play-checks stay sealed as "
             "digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "list_projects",
-                        "get_project_info",
-                        "create_scene",
-                        "add_node",
-                        "save_scene",
-                        "run_project",
-                        "get_debug_output",
-                        "stop_project",
-                    ],
-                },
-                "directory": {"type": "string"},
-                "scenePath": {"type": "string"},
-                "scene": {"type": "string"},
-                "rootNodeType": {"type": "string"},
-                "parentNodePath": {"type": "string"},
-                "nodeType": {"type": "string"},
-                "nodeName": {"type": "string"},
-                "properties": {"type": "object"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=[
+            "list_projects",
+            "get_project_info",
+            "create_scene",
+            "add_node",
+            "save_scene",
+            "run_project",
+            "get_debug_output",
+            "stop_project",
+        ],
+        properties={
+            "directory": {"type": "string"},
+            "scenePath": {"type": "string"},
+            "scene": {"type": "string"},
+            "rootNodeType": {"type": "string"},
+            "parentNodePath": {"type": "string"},
+            "nodeType": {"type": "string"},
+            "nodeName": {"type": "string"},
+            "properties": {"type": "object"},
         },
-        provider=GODOT_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
@@ -665,44 +638,28 @@ GITHUB_TOOL_PROVIDER = "github"
 
 
 def github_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party GitHub issue/PR actuation route.
+    """Descriptor for the first-party GitHub issue/PR actuation route."""
 
-    Provider ``github`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live repository silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="github",
+    return _action_tool(
+        GITHUB_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class GitHub session: search issues, list labels, "
             "add a triage label, open a pull request, and read the sealed PR. "
             "Issue-gated pull requests stay sealed as digest-chained actuation "
             "traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["search", "list_labels", "add_label", "create_pr", "read_pr"],
-                },
-                "query": {"type": "string"},
-                "issueNumber": {"type": "integer"},
-                "labels": {"type": "array", "items": {"type": "string"}},
-                "title": {"type": "string"},
-                "body": {"type": "string"},
-                "head": {"type": "string"},
-                "base": {"type": "string"},
-                "closes": {"type": "integer"},
-                "prNumber": {"type": "integer"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["search", "list_labels", "add_label", "create_pr", "read_pr"],
+        properties={
+            "query": {"type": "string"},
+            "issueNumber": {"type": "integer"},
+            "labels": {"type": "array", "items": {"type": "string"}},
+            "title": {"type": "string"},
+            "body": {"type": "string"},
+            "head": {"type": "string"},
+            "base": {"type": "string"},
+            "closes": {"type": "integer"},
+            "prNumber": {"type": "integer"},
         },
-        provider=GITHUB_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
@@ -710,36 +667,20 @@ SQLITE_TOOL_PROVIDER = "sqlite"
 
 
 def sqlite_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party SQLite schema-gated storage route.
+    """Descriptor for the first-party SQLite schema-gated storage route."""
 
-    Provider ``sqlite`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live database silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="sqlite",
+    return _action_tool(
+        SQLITE_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class SQLite session: open a database file, apply a "
             "schema migration, insert inside a transaction, commit or roll back, "
             "and query the sealed beacon. Schema-gated writes stay sealed as "
             "digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["open", "migrate", "insert", "commit", "rollback", "query", "close"],
-                },
-                "token": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["open", "migrate", "insert", "commit", "rollback", "query", "close"],
+        properties={
+            "token": {"type": "string"},
         },
-        provider=SQLITE_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
@@ -747,37 +688,21 @@ WEBHOOK_TOOL_PROVIDER = "webhook"
 
 
 def webhook_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party HMAC-gated inbound webhook route.
+    """Descriptor for the first-party HMAC-gated inbound webhook route."""
 
-    Provider ``webhook`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live listener silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="webhook",
+    return _action_tool(
+        WEBHOOK_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class webhook session: bind a loopback HTTP listener, "
             "receive an inbound POST, verify X-Hub-Signature-256, ack the sealed "
             "payload, and read it back. HMAC-gated deliveries stay sealed as "
             "digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "receive", "verify", "ack", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "signed": {"type": "boolean"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "receive", "verify", "ack", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            "signed": {"type": "boolean"},
         },
-        provider=WEBHOOK_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
@@ -785,38 +710,22 @@ SMTP_TOOL_PROVIDER = "smtp"
 
 
 def smtp_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party envelope-gated outbound SMTP route.
+    """Descriptor for the first-party envelope-gated outbound SMTP route."""
 
-    Provider ``smtp`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live listener silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="smtp",
+    return _action_tool(
+        SMTP_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class SMTP session: bind a loopback SMTP listener, "
             "AUTH PLAIN, land a MAIL FROM / RCPT TO / DATA transaction, and "
             "read the sealed mailbox. Envelope-gated deliveries stay sealed as "
             "digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "send", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "password": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "send", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            "authenticate": {"type": "boolean"},
+            "password": {"type": "string"},
         },
-        provider=SMTP_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
@@ -824,39 +733,22 @@ IMAP_TOOL_PROVIDER = "imap"
 
 
 def imap_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party UID/IDLE-gated inbound IMAP route.
+    """Descriptor for the first-party UID/IDLE-gated inbound IMAP route."""
 
-    Provider ``imap`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live listener silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="imap",
+    return _action_tool(
+        IMAP_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class IMAP session: bind a loopback IMAP4rev1 listener, "
             "AUTHENTICATE PLAIN, SELECT INBOX, IDLE until EXISTS, UID FETCH the "
             "newly arrived message, and read the sealed inbox. UID-gated inbound "
             "mail stays sealed as digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "fetch", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "idle": {"type": "boolean"},
-                "password": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "fetch", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields("authenticate", "idle"),
+            "password": {"type": "string"},
         },
-        provider=IMAP_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
@@ -872,52 +764,30 @@ AMQP_TOOL_PROVIDER = "amqp"
 
 
 def redis_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party BLPOP-gated Redis work-queue route.
+    """Descriptor for the first-party BLPOP-gated Redis work-queue route."""
 
-    Provider ``redis`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live listener silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="redis",
+    return _action_tool(
+        REDIS_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class Redis session: bind a loopback RESP listener, "
             "AUTH with requirepass, SELECT a logical database, BLPOP a newly "
             "RPUSH'd job, and read the sealed queue. BLPOP-gated work stays "
             "sealed as digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "pop", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "blpop": {"type": "boolean"},
-                "password": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "pop", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields("authenticate", "blpop"),
+            "password": {"type": "string"},
         },
-        provider=REDIS_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
 def mqtt_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party retained-topic MQTT fanout route.
+    """Descriptor for the first-party retained-topic MQTT fanout route."""
 
-    Provider ``mqtt`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live listener silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="mqtt",
+    return _action_tool(
+        MQTT_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class MQTT session: bind a loopback MQTT 3.1.1 "
             "listener, CONNECT with a password, PUBLISH a retained topic, "
@@ -925,38 +795,20 @@ def mqtt_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
             "and read the sealed fanout. Retained-topic deliveries stay sealed "
             "as digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "receive", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "subscribe": {"type": "boolean"},
-                "retain": {"type": "boolean"},
-                "password": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "receive", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields("authenticate", "subscribe", "retain"),
+            "password": {"type": "string"},
         },
-        provider=MQTT_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
 def ldap_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party BIND/ADD/SEARCH LDAP directory route.
+    """Descriptor for the first-party BIND/ADD/SEARCH LDAP directory route."""
 
-    Provider ``ldap`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live directory silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="ldap",
+    return _action_tool(
+        LDAP_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class LDAP session: bind a loopback LDAP v3 "
             "directory, simple BIND as the directory manager, ADD a "
@@ -965,39 +817,20 @@ def ldap_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
             "sealed DIT. BIND-gated identity entries stay sealed as "
             "digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "publish", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "add": {"type": "boolean"},
-                "search": {"type": "boolean"},
-                "password": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "publish", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields("authenticate", "add", "search"),
+            "password": {"type": "string"},
         },
-        provider=LDAP_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
 def postgres_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party Startup/Password/SimpleQuery PostgreSQL route.
+    """Descriptor for the first-party Startup/Password/SimpleQuery PostgreSQL route."""
 
-    Provider ``postgres`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live relational-wire listener silently executable — a caller must opt
-    the provider in.
-    """
-
-    return ToolDescriptor(
-        name="postgres",
+    return _action_tool(
+        POSTGRES_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class PostgreSQL session: bind a loopback v3 "
             "frontend/backend listener, send a StartupMessage, cleartext "
@@ -1006,39 +839,20 @@ def postgres_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor
             "read the sealed result. Password-gated relational rows stay "
             "sealed as digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "publish", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "insert": {"type": "boolean"},
-                "query": {"type": "boolean"},
-                "password": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "publish", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields("authenticate", "insert", "query"),
+            "password": {"type": "string"},
         },
-        provider=POSTGRES_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
 def s3_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party SigV4 S3 object-store route.
+    """Descriptor for the first-party SigV4 S3 object-store route."""
 
-    Provider ``s3`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live object-store listener silently executable — a caller must opt the
-    provider in.
-    """
-
-    return ToolDescriptor(
-        name="s3",
+    return _action_tool(
+        S3_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class S3 session: bind a loopback path-style "
             "listener, sign AWS4-HMAC-SHA256, PutObject a beacon, GetObject "
@@ -1047,40 +861,20 @@ def s3_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
             "object-store payloads stay sealed as digest-chained actuation "
             "traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "publish", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "put": {"type": "boolean"},
-                "get": {"type": "boolean"},
-                "list_bucket": {"type": "boolean"},
-                "secret": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "publish", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields("authenticate", "put", "get", "list_bucket"),
+            "secret": {"type": "string"},
         },
-        provider=S3_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
 def watch_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party filesystem path-watch mutation route.
+    """Descriptor for the first-party filesystem path-watch mutation route."""
 
-    Provider ``watch`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live filesystem observer silently executable — a caller must opt the
-    provider in.
-    """
-
-    return ToolDescriptor(
-        name="watch",
+    return _action_tool(
+        WATCH_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class path-watch session: bind an on-disk watch "
             "root, subscribe an independent observer, CREATE a beacon, "
@@ -1089,39 +883,20 @@ def watch_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
             "digest. Path-watch mutations stay sealed as digest-chained "
             "actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "publish", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "create": {"type": "boolean"},
-                "modify": {"type": "boolean"},
-                "consume": {"type": "boolean"},
-                "secret": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "publish", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields("authenticate", "create", "modify", "consume"),
+            "secret": {"type": "string"},
         },
-        provider=WATCH_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
 def ssh_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party SSH-2.0 binary-packet exec route.
+    """Descriptor for the first-party SSH-2.0 binary-packet exec route."""
 
-    Provider ``ssh`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live ssh daemon silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="ssh",
+    return _action_tool(
+        SSH_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class SSH-2.0 session: bind a loopback daemon, "
             "IDENTIFY SSH-2.0, complete group14 DH KEXINIT, password "
@@ -1130,44 +905,20 @@ def ssh_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
             "sealed stdout digest. Password-gated exec output stays sealed "
             "as digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "publish", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "identify": {"type": "boolean"},
-                "kex": {"type": "boolean"},
-                "mac": {"type": "boolean"},
-                "channel": {"type": "boolean"},
-                "exec": {"type": "boolean"},
-                "receive": {"type": "boolean"},
-                "replay": {"type": "boolean"},
-                "password": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "publish", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields("authenticate", "identify", "kex", "mac", "channel", "exec", "receive", "replay"),
+            "password": {"type": "string"},
         },
-        provider=SSH_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
 def grpc_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party HTTP/2 gRPC length-prefixed RPC route.
+    """Descriptor for the first-party HTTP/2 gRPC length-prefixed RPC route."""
 
-    Provider ``grpc`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live HTTP/2 listener silently executable — a caller must opt the
-    provider in.
-    """
-
-    return ToolDescriptor(
-        name="grpc",
+    return _action_tool(
+        GRPC_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class HTTP/2 gRPC session: bind a loopback "
             "listener, complete the connection preface, SETTINGS, HPACK "
@@ -1176,42 +927,20 @@ def grpc_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
             "stream, and read the sealed status digest. Metadata-gated RPC "
             "output stays sealed as digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "publish", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "preface": {"type": "boolean"},
-                "settings": {"type": "boolean"},
-                "headers": {"type": "boolean"},
-                "data": {"type": "boolean"},
-                "trailers": {"type": "boolean"},
-                "replay": {"type": "boolean"},
-                "secret": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "publish", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields("authenticate", "preface", "settings", "headers", "data", "trailers", "replay"),
+            "secret": {"type": "string"},
         },
-        provider=GRPC_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
 def amqp_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
-    """Descriptor for the first-party AMQP 0-9-1 work-queue delivery route.
+    """Descriptor for the first-party AMQP 0-9-1 work-queue delivery route."""
 
-    Provider ``amqp`` is deliberately absent from
-    ``DEFAULT_EXECUTABLE_TOOL_PROVIDERS``: importing the tool never makes a
-    live broker silently executable — a caller must opt the provider in.
-    """
-
-    return ToolDescriptor(
-        name="amqp",
+    return _action_tool(
+        AMQP_TOOL_PROVIDER, session_id,
         description=(
             "Drive a first-class AMQP 0-9-1 session: bind a loopback broker, "
             "speak the protocol header, CONNECTION-START/TUNE/OPEN, "
@@ -1221,30 +950,14 @@ def amqp_tool_descriptor(*, session_id: str | None = None) -> ToolDescriptor:
             "delivery-tag digest. PLAIN-gated work-queue deliveries stay "
             "sealed as digest-chained actuation traces."
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["bind", "publish", "read", "close"],
-                },
-                "token": {"type": "string"},
-                "authenticate": {"type": "boolean"},
-                "protocol": {"type": "boolean"},
-                "connection": {"type": "boolean"},
-                "channel": {"type": "boolean"},
-                "declare": {"type": "boolean"},
-                "publish": {"type": "boolean"},
-                "consume": {"type": "boolean"},
-                "replay": {"type": "boolean"},
-                "password": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
+        actions=["bind", "publish", "read", "close"],
+        properties={
+            "token": {"type": "string"},
+            **_boolean_fields(
+                "authenticate", "protocol", "connection", "channel", "declare", "publish", "consume", "replay",
+            ),
+            "password": {"type": "string"},
         },
-        provider=AMQP_TOOL_PROVIDER,
-        session_id=session_id,
-        tool_type="function",
     )
 
 
