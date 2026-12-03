@@ -203,6 +203,18 @@
   default 8). `GET /health` reports occupancy. A full budget returns
   `429 admission_limited` and `Retry-After` before execution. Clients can
   retry a refused invoke with its original idempotency key when a slot becomes available.
+- Before stopping replicas for maintenance, send `{"action":"drain"}` to
+  `POST /admission` using the operator identity. Already admitted work can
+  finish, including saving keyed results. Poll `GET /health` until
+  `admission_state` changes from `draining` to `drained` and `inflight`
+  is zero. An idle root reports `drained`
+  immediately. New JSON invocations receive HTTP 429 with `admission_draining`.
+  Completed keys can still replay their results. Accepted webhooks and due
+  schedules wait for a slot.
+  The drain persists across process restarts. Send `{"action":"resume"}` to
+  the same endpoint to reopen admission, deliver queued work, and retry
+  refused requests with their original keys. Every replica serving the root
+  must support the drain before using it for maintenance.
 - Captured tool stdout and stderr are size-capped, not just the child's
   job RAM: `POST /invoke` (and solve/session/MCP `tools/call`) never
   loads more than `BLACKHOLE_MAX_OUTPUT_BYTES` (default 1 MiB) of either

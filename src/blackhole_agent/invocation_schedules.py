@@ -385,8 +385,8 @@ class SchedulePlane:
             )
 
         try:
-            try:
-                with slot:
+            with slot:
+                try:
                     args = (self.root, record["capability_id"], record["input"])
                     if self._invoke is not None:
                         commit(self._invoke(*args, cancel_event=None))
@@ -394,11 +394,11 @@ class SchedulePlane:
                         self._durable_invoke(*args, cancel_event=None, commit_result=commit)
                     else:
                         raise ScheduleError(500, "schedule_invoke_unbound")
-            except Exception as exc:
-                if committing:
-                    raise  # A persistence error cannot certify a failed tool invocation.
-                error = str(getattr(exc, "error", None) or f"{type(exc).__name__}: {exc}")
-                self._finish(fire_id, status="failed", error=error[:400])
+                except Exception as exc:
+                    if committing:
+                        raise  # A persistence error cannot certify a failed tool invocation.
+                    error = str(getattr(exc, "error", None) or f"{type(exc).__name__}: {exc}")
+                    self._finish(fire_id, status="failed", error=error[:400])
         finally:
             with self._lock:
                 self._in_flight.discard(schedule_id)

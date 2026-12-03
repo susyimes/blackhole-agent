@@ -37,6 +37,7 @@ from blackhole_agent.capability_service import (
 from blackhole_agent.durable_state import durable_read_path, durable_write_path
 from blackhole_agent.file_guard import atomic_write_json as write_step_receipt
 from blackhole_agent.file_guard import file_guard, try_file_guard
+from blackhole_agent.invocation_admission import ADMISSION
 from blackhole_agent.process_capture import CancellationSignal, ProcessCancelled
 from blackhole_agent.session_notify import (
     MAX_NOTIFY_ATTEMPTS,
@@ -690,6 +691,7 @@ class SessionManager:
                 self._persist(record)
 
         try:
+            lease.enter_context(ADMISSION.sequence(self.root))
             record = self._current(session_id)
             invocable = load_invocable_capabilities(self.root)
             state = record["state"]

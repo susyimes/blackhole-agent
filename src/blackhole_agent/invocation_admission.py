@@ -28,17 +28,19 @@ class AdmissionError(Exception):
 
 
 class AdmissionLimited(AdmissionError):
-    """The plane already owns the maximum number of untrusted tool trees."""
+    """Temporary refusal before a tool has acquired an execution slot."""
 
     status = 429
     violation = ADMISSION_VIOLATION
 
-    def __init__(self, max_inflight: int, inflight: int) -> None:
+    def __init__(self, max_inflight: int, inflight: int, *, draining: bool = False) -> None:
         self.max_inflight = int(max_inflight)
         self.inflight = int(inflight)
-        super().__init__(
-            f"too many in-flight tool executions ({self.inflight}/{self.max_inflight})"
-        )
+        if draining:
+            self.violation = "admission_draining"
+            super().__init__("tool admission is paused for maintenance")
+        else:
+            super().__init__(f"too many in-flight tool executions ({self.inflight}/{self.max_inflight})")
 
     def payload(self) -> dict[str, object]:
         return {
@@ -61,8 +63,10 @@ def parse_max_inflight(raw: str | None) -> int:
     return value
 
 
-def _shared_slots(root: Path, requested: int, owner: ExitStack | None = None) -> tuple[int, int]:
-    """Count live leases and optionally take one under the same short index lock.
+def _shared_slots(
+    root: Path, requested: int, owner: ExitStack | None = None, *, local_inflight: int = 0, drain: bool | None = None,
+) -> tuple[int, int, bool]:
+    """Observe occupancy, change the drain setting or reserve a slot under one index lock.
 
     Each lease name carries its owner's ceiling. A rolling configuration
     change must respect every active owner's limit until that work finishes.
@@ -70,16 +74,17 @@ def _shared_slots(root: Path, requested: int, owner: ExitStack | None = None) ->
     """
     directory = Path(root) / ".blackhole-agent" / "invocation-slots"
     try:
-        if owner is None:
+        if owner is None and not drain:
             try:
                 directory.stat()
             except FileNotFoundError:
-                return 0, requested
+                return 0, requested, False
         else:
             directory.mkdir(parents=True, exist_ok=True)
         with file_guard(directory / "index", timeout=5):
             used, ceiling = 0, requested
-            for path in list(directory.iterdir()):
+            entries = list(directory.iterdir())
+            for path in entries:
                 if not path.name.endswith(".slot.guard"):
                     continue
                 vacant = try_file_guard(path.with_suffix(""))
@@ -89,11 +94,23 @@ def _shared_slots(root: Path, requested: int, owner: ExitStack | None = None) ->
                 else:
                     vacant.close()
                     path.unlink()
+            marker = directory / "draining"
+            draining = marker in entries
+            if drain is not None and drain != draining:
+                if drain:
+                    marker.touch(exist_ok=False)
+                else:
+                    marker.unlink()
+                draining = drain
             if owner is not None:
+                if draining:
+                    raise AdmissionLimited(ceiling, used, draining=True)
+                if local_inflight >= requested:
+                    raise AdmissionLimited(requested, local_inflight)
                 if used >= ceiling:
                     raise AdmissionLimited(ceiling, used)
                 owner.enter_context(file_guard(directory / f"{requested}.{uuid4().hex}.slot", timeout=0))
-            return used, ceiling
+            return used, ceiling, draining
     except (OSError, ValueError) as exc:
         raise AdmissionError("admission_store_unavailable") from exc
 
@@ -156,8 +173,16 @@ class AdmissionLimiter:
         with self._lock:
             count, cap = self._inflight, self.max_inflight()
         if root is not None:
-            count, cap = _shared_slots(root, cap)
+            count, cap, _ = _shared_slots(root, cap)
         return {"inflight": count, "max_inflight": cap}
+
+    def root_status(self, root: Path, *, drain: bool | None = None) -> dict[str, int | str]:
+        """Return shared occupancy and optionally set the root's persistent maintenance state."""
+        used, ceiling, draining = _shared_slots(root, self.max_inflight(), drain=drain)
+        state = "open"
+        if draining:
+            state = "draining" if used else "drained"
+        return {"inflight": used, "max_inflight": ceiling, "admission_state": state}
 
     def acquire(self) -> None:
         self._reserve(None, None)
@@ -165,10 +190,10 @@ class AdmissionLimiter:
     def _reserve(self, root: Path | None, owner: ExitStack | None) -> None:
         with self._lock:
             cap = self.max_inflight()
-            if self._inflight >= cap:
-                raise AdmissionLimited(cap, self._inflight)
             if root is not None:
-                _shared_slots(root, cap, owner)
+                _shared_slots(root, cap, owner, local_inflight=self._inflight)
+            elif self._inflight >= cap:
+                raise AdmissionLimited(cap, self._inflight)
             self._inflight += 1
 
     def release(self) -> None:

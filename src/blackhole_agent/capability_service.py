@@ -1741,7 +1741,7 @@ def http_occupancy_health() -> dict[str, Any]:
 def _service_health(root: Path, server: BoundedThreadingHTTPServer) -> dict[str, Any]:
     """Use the same live budget for the readiness line and subsequent health reads."""
     try:
-        budget = ADMISSION.snapshot(root)
+        budget = ADMISSION.root_status(root)
     except AdmissionError as exc:
         return {"ok": False, "error": str(exc), **exc.payload()}
     return {
@@ -2778,18 +2778,23 @@ def build_server(
                 parts = rest.split("/")
                 if len(parts) == 2 and parts[0] and parts[1] in {"input", "resume"}:
                     session_id, session_action = parts[0], parts[1]
-            if path not in {"/invoke", "/contract", "/solve", "/reproof", "/sessions", "/bundles"} and not (
-                session_id and session_action
-            ):
+            if path in {"/admission", "/contract", "/reproof", "/sessions", "/bundles"} or session_action:
+                if not self._require_operator():
+                    return
+            elif path not in {"/invoke", "/solve"}:
                 _drain_request_body(self)
                 _json_response(self, 404, {"ok": False, "error": f"unknown path: {self.path}"})
                 return
-            if path in {"/contract", "/reproof", "/sessions", "/bundles"} or session_action:
-                if not self._require_operator():
-                    return
             body = self._read_json_object()
             if body is None:
                 return
+            # Acquire lazily on the first governed step and retain it through result delivery.
+            with ADMISSION.sequence(service_root):
+                self._execute_post(path, body, session_id, session_action)
+
+        def _execute_post(
+            self, path: str, body: dict[str, Any], session_id: str | None, session_action: str | None,
+        ) -> None:
             keys = self.headers.get_all("Idempotency-Key", [])
             if keys:
                 if path not in {"/invoke", "/solve"} or len(keys) != 1:
@@ -2816,21 +2821,19 @@ def build_server(
             stop_watch: Callable[[], None] | None = None
             if path in {"/invoke", "/solve"} and not dry_run:
                 cancel_event, stop_watch = arm_http_disconnect_cancel(self)
+
+            def execute_tool_request() -> dict[str, Any]:
+                if path == "/solve":
+                    return _solve_http_request(service_root, body, cancel_event=cancel_event, dry_run=dry_run)
+                return invoke_capability(
+                    service_root, body.get("capability_id"), body.get("input"), cancel_event=cancel_event,
+                )
+
             try:
                 if keys:
                     def operation() -> tuple[int, dict[str, Any]]:
                         try:
-                            if path == "/solve":
-                                with ADMISSION.sequence(service_root):
-                                    return 200, _solve_http_request(
-                                        service_root, body, cancel_event=cancel_event, dry_run=dry_run,
-                                    )
-                            return 200, invoke_capability(
-                                service_root,
-                                body.get("capability_id"),
-                                body.get("input"),
-                                cancel_event=cancel_event,
-                            )
+                            return 200, execute_tool_request()
                         except InvocationError as exc:
                             return exc.status, {"ok": False, "error": exc.error, **exc.extra}
 
@@ -2858,15 +2861,13 @@ def build_server(
                     _stream_live_invoke(self, service_root, body, cancel_event)
                     return
                 try:
-                    if path == "/contract":
+                    if path == "/admission":
+                        action = body.get("action")
+                        if action not in ("drain", "resume"):
+                            raise InvocationError(400, "action must be drain or resume")
+                        result = {"ok": True, **ADMISSION.root_status(service_root, drain=action == "drain")}
+                    elif path == "/contract":
                         result = evaluate_contract_request(service_root, body.get("done_when"))
-                    elif path == "/solve":
-                        result = _solve_http_request(
-                            service_root,
-                            body,
-                            cancel_event=cancel_event,
-                            dry_run=dry_run,
-                        )
                     elif path == "/reproof":
                         result = reproof_capability(service_root, body.get("capability_id"))
                     elif path == "/bundles":
@@ -2890,12 +2891,10 @@ def build_server(
                             session_id, interruption_id=body.get("interruption_id"), resolution=body.get("resolution"),
                         )
                     else:
-                        result = invoke_capability(
-                            service_root,
-                            body.get("capability_id"),
-                            body.get("input"),
-                            cancel_event=cancel_event,
-                        )
+                        result = execute_tool_request()
+                except AdmissionError as exc:
+                    _json_response(self, exc.status, {"ok": False, "error": str(exc), **exc.payload()})
+                    return
                 except InvocationError as exc:
                     _invocation_error_response(self, exc)
                     return
@@ -3196,6 +3195,14 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
     try:
         port = server.server_address[1]
         base = f"http://127.0.0.1:{port}"
+
+        def post(path, payload, **options):
+            return _http_request("POST", base + path, payload, **options)
+
+        def refused(path, payload, expected_status):
+            status, body = post(path, payload)
+            return status == expected_status and isinstance(body, dict) and not body.get("ok")
+
         status, listing = _http_request("GET", f"{base}/capabilities")
         target_id = capability_id_for_slug("text-reverser")
         listed = {
@@ -3204,33 +3211,19 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
         checks["listing_ok"] = status == 200 and isinstance(listing, dict) and listing.get("ok")
         checks["text_reverser_listed"] = target_id in listed
         checks["contract_exposed"] = listed.get(target_id, {}).get("requires") == ["raw_text"]
-        status, invoked = _http_request(
-            "POST",
-            f"{base}/invoke",
-            {"capability_id": target_id, "input": {"raw_text": "blackhole"}},
-        )
+        initial = {"raw_text": "blackhole"}
+        status, invoked = post("/invoke", {"capability_id": target_id, "input": initial})
         checks["invoke_ok"] = (
             status == 200
             and isinstance(invoked, dict)
             and invoked.get("output", {}).get("reversed_text") == "elohkcalb"
         )
         detail["invoked"] = invoked
-        status, refused = _http_request(
-            "POST",
-            f"{base}/invoke",
-            {"capability_id": "capability.absorbed-does-not-exist", "input": {}},
-        )
-        checks["unknown_refused"] = status == 404 and isinstance(refused, dict) and not refused.get("ok")
-        status, bad_keys = _http_request(
-            "POST",
-            f"{base}/invoke",
-            {"capability_id": target_id, "input": {"wrong_key": "x"}},
-        )
-        checks["bad_input_refused"] = status == 422 and isinstance(bad_keys, dict) and not bad_keys.get("ok")
-        status, contract = _http_request(
-            "POST",
-            f"{base}/contract",
-            {"done_when": "program_passes:capability.ledger-inventory;no_skill_route"},
+        unknown = "capability.absorbed-does-not-exist"
+        checks["unknown_refused"] = refused("/invoke", {"capability_id": unknown, "input": {}}, 404)
+        checks["bad_input_refused"] = refused("/invoke", {"capability_id": target_id, "input": {"wrong_key": "x"}}, 422)
+        status, contract = post(
+            "/contract", {"done_when": "program_passes:capability.ledger-inventory;no_skill_route"},
             timeout=CONTRACT_TIMEOUT_SECONDS + 30,
         )
         checks["contract_met"] = (
@@ -3241,31 +3234,14 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
             and bool(contract.get("contract_digest"))
         )
         detail["contract"] = contract
-        status, unmet = _http_request(
-            "POST",
-            f"{base}/contract",
-            {"done_when": "program_passes:capability.absorbed-does-not-exist;no_skill_route"},
-        )
+        status, unmet = post("/contract", {"done_when": f"program_passes:{unknown};no_skill_route"})
         checks["unmet_contract_reported"] = (
             status == 200 and isinstance(unmet, dict) and unmet.get("met") is False
         )
-        status, refused_contract = _http_request("POST", f"{base}/contract", {"done_when": "  "})
-        checks["empty_contract_refused"] = (
-            status == 422
-            and isinstance(refused_contract, dict)
-            and not refused_contract.get("ok")
-        )
-        status, free_text = _http_request(
-            "POST", f"{base}/contract", {"done_when": "the ledger is healthy"}
-        )
-        checks["non_machine_contract_refused"] = (
-            status == 422 and isinstance(free_text, dict) and not free_text.get("ok")
-        )
-        status, solved = _http_request(
-            "POST",
-            f"{base}/solve",
-            {"initial_state": {"raw_text": "blackhole"}, "goal": ["reversed_text"]},
-        )
+        checks["empty_contract_refused"] = refused("/contract", {"done_when": "  "}, 422)
+        checks["non_machine_contract_refused"] = refused("/contract", {"done_when": "the ledger is healthy"}, 422)
+        goal = {"initial_state": initial, "goal": ["reversed_text"]}
+        status, solved = post("/solve", goal)
         checks["solve_derives_and_executes"] = (
             status == 200
             and isinstance(solved, dict)
@@ -3276,22 +3252,14 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
             and len(solved.get("steps") or []) == 1
         )
         detail["solved"] = solved
-        status, unsolved = _http_request(
-            "POST",
-            f"{base}/solve",
-            {"initial_state": {"raw_text": "blackhole"}, "goal": ["no_such_key"]},
-        )
+        status, unsolved = post("/solve", {**goal, "goal": ["no_such_key"]})
         checks["unsolvable_goal_honest"] = (
             status == 200
             and isinstance(unsolved, dict)
             and unsolved.get("solved") is False
             and unsolved.get("plan") is None
         )
-        status, satisfied = _http_request(
-            "POST",
-            f"{base}/solve",
-            {"initial_state": {"reversed_text": "elohkcalb"}, "goal": ["reversed_text"]},
-        )
+        status, satisfied = post("/solve", {**goal, "initial_state": {"reversed_text": "elohkcalb"}})
         checks["satisfied_goal_empty_plan"] = (
             status == 200
             and isinstance(satisfied, dict)
@@ -3299,90 +3267,32 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
             and satisfied.get("plan") == []
             and satisfied.get("steps") == []
         )
-        status, malformed = _http_request(
-            "POST", f"{base}/solve", {"initial_state": {}, "goal": []}
-        )
-        checks["malformed_solve_refused"] = (
-            status == 422 and isinstance(malformed, dict) and not malformed.get("ok")
-        )
+        checks["malformed_solve_refused"] = refused("/solve", {"initial_state": {}, "goal": []}, 422)
         status, health = _http_request("GET", f"{base}/health")
-        checks["solve_plan_preview_health"] = (
-            status == 200 and isinstance(health, dict) and health.get("solve_plan_preview") is True
-        )
-        checks["solve_forage_health_default"] = (
-            status == 200 and isinstance(health, dict) and health.get("solve_forage") is False
-        )
-        checks["bundle_import_health_default"] = (
-            status == 200 and isinstance(health, dict) and health.get("bundle_import") is False
-        )
-        checks["token_scopes_health_default"] = (
-            status == 200 and isinstance(health, dict) and health.get("token_scopes") is False
-        )
-        checks["oauth_protected_resource_health_default"] = (
-            status == 200
-            and isinstance(health, dict)
-            and health.get("oauth_protected_resource") is False
-        )
-        checks["webhook_hooks_health_default"] = (
-            status == 200 and isinstance(health, dict) and health.get("webhook_hooks") is False
-        )
-        checks["webhook_replay_guard_health_default"] = (
-            status == 200 and isinstance(health, dict) and health.get("webhook_replay_guard") is False
-        )
-        checks["schedules_health_default"] = (
-            status == 200 and isinstance(health, dict) and health.get("schedules") is False
-        )
+        if status != 200 or not isinstance(health, dict):
+            health = {}
+        for feature in ("solve_plan_preview", "vendored_tree_readonly", "invocation_artifacts", "mcp_completions",
+                        "mcp_resource_subscribe", "mcp_logging", "loopback_host_origin"):
+            checks[f"{feature}_health"] = health.get(feature) is True
+        for feature in ("solve_forage", "bundle_import", "token_scopes", "oauth_protected_resource",
+                        "webhook_hooks", "webhook_replay_guard", "schedules"):
+            checks[f"{feature}_health_default"] = health.get(feature) is False
+        checks["admission_open_health"] = health.get("admission_state") == "open"
+        checks["http_tls_health"] = health.get("tls") is False
+        checks["scratch_cap_health"] = int(health.get("max_scratch_bytes") or 0) > 0
         checks["failure_circuit_health"] = (
-            status == 200
-            and isinstance(health, dict)
-            and health.get("failure_circuit") is True
+            health.get("failure_circuit") is True
             and health.get("failure_circuit_threshold") == 3
             and health.get("failure_circuit_open") == 0
             and health.get("failure_circuit_counts_timeout") is True
             and health.get("failure_circuit_counts_undeclared_output") is True
         )
-        checks["vendored_tree_readonly_health"] = (
-            status == 200 and isinstance(health, dict) and health.get("vendored_tree_readonly") is True
-        )
-        checks["scratch_cap_health"] = (
-            status == 200
-            and isinstance(health, dict)
-            and int(health.get("max_scratch_bytes") or 0) > 0
-        )
-        checks["invocation_artifacts_health"] = (
-            status == 200 and isinstance(health, dict) and health.get("invocation_artifacts") is True
-        )
-        checks["mcp_completions_health"] = (
-            status == 200 and isinstance(health, dict) and health.get("mcp_completions") is True
-        )
-        checks["mcp_resource_subscribe_health"] = (
-            status == 200 and isinstance(health, dict) and health.get("mcp_resource_subscribe") is True
-        )
-        checks["mcp_logging_health"] = (
-            status == 200 and isinstance(health, dict) and health.get("mcp_logging") is True
-        )
-        checks["http_tls_health"] = (
-            status == 200 and isinstance(health, dict) and health.get("tls") is False
-        )
-        checks["loopback_host_origin_health"] = (
-            status == 200 and isinstance(health, dict) and health.get("loopback_host_origin") is True
-        )
         checks["http_connection_limits_health"] = (
-            status == 200
-            and isinstance(health, dict)
-            and health.get("http_connection_limits") is True
+            health.get("http_connection_limits") is True
             and int(health.get("http_request_timeout_seconds") or 0) > 0
             and int(health.get("max_http_connections") or 0) > 0
         )
-        status, preview = _http_request(
-            "POST",
-            f"{base}/solve",
-            {
-                "initial_state": {"raw_text": "blackhole"},
-                "goal": ["reversed_text"],
-                "dry_run": True,
-            },
-        )
+        status, preview = post("/solve", {**goal, "dry_run": True})
         checks["solve_plan_preview"] = (
             status == 200
             and isinstance(preview, dict)
@@ -3392,12 +3302,7 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
             and preview.get("steps") == []
             and "outcome" not in preview
         )
-        status, preview_header = _http_request(
-            "POST",
-            f"{base}/solve",
-            {"initial_state": {"raw_text": "blackhole"}, "goal": ["reversed_text"]},
-            headers={"Prefer": "solve=preview"},
-        )
+        status, preview_header = post("/solve", goal, headers={"Prefer": "solve=preview"})
         checks["solve_plan_preview_prefer"] = (
             status == 200
             and isinstance(preview_header, dict)
@@ -3405,21 +3310,16 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
             and preview_header.get("plan") == [target_id]
             and preview_header.get("steps") == []
         )
-        mcp_url = f"{base}{MCP_HTTP_PATH}"
-        status, handshake, mcp_headers = _http_request_ex(
-            "POST",
-            mcp_url,
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "capability-service-proof", "version": "1"},
-                },
-            },
-        )
+
+        def rpc(request_id, method, params, session=None):
+            payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+            headers = {"Mcp-Session-Id": session} if session else None
+            return _http_request_ex("POST", base + MCP_HTTP_PATH, payload, headers=headers)
+
+        status, handshake, mcp_headers = rpc(1, "initialize", {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "capability-service-proof", "version": "1"},
+        })
         mcp_session = str(mcp_headers.get("mcp-session-id") or "")
         handshake_result = handshake.get("result") if isinstance(handshake, dict) else None
         checks["mcp_initialize"] = (
@@ -3439,21 +3339,10 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
         checks["mcp_logging_advertised"] = (
             isinstance(advertised, dict) and advertised.get("logging") == {}
         )
-        mcp_hdr = {"Mcp-Session-Id": mcp_session} if mcp_session else None
-        status, completed = _http_request(
-            "POST",
-            mcp_url,
-            {
-                "jsonrpc": "2.0",
-                "id": 20,
-                "method": "completion/complete",
-                "params": {
-                    "ref": {"type": "ref/prompt", "name": "prepare_capability_call"},
-                    "argument": {"name": "capability_id", "value": "text"},
-                },
-            },
-            headers=mcp_hdr,
-        )
+        status, completed, _ = rpc(20, "completion/complete", {
+            "ref": {"type": "ref/prompt", "name": "prepare_capability_call"},
+            "argument": {"name": "capability_id", "value": "text"},
+        }, mcp_session)
         completion = (completed.get("result") or {}).get("completion") if isinstance(completed, dict) else None
         checks["mcp_completions"] = (
             status == 200
@@ -3465,12 +3354,7 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
         list_status = 0
         for page_id in range(16):
             params: dict[str, Any] = {"cursor": cursor} if cursor else {}
-            list_status, listed_rpc = _http_request(
-                "POST",
-                mcp_url,
-                {"jsonrpc": "2.0", "id": 2 + page_id, "method": "tools/list", "params": params},
-                headers=mcp_hdr,
-            )
+            list_status, listed_rpc, _ = rpc(2 + page_id, "tools/list", params, mcp_session)
             page = listed_rpc.get("result") if isinstance(listed_rpc, dict) else None
             listed_tools = page.get("tools") if isinstance(page, dict) else None
             if isinstance(listed_tools, list):
@@ -3484,20 +3368,9 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
                 break
         checks["mcp_lists_reverser"] = list_status == 200 and "text-reverser" in tool_names
         probe_text = "mcp-http-plane"
-        status, called = _http_request(
-            "POST",
-            mcp_url,
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "text-reverser",
-                    "arguments": {"raw_text": probe_text},
-                },
-            },
-            headers=mcp_hdr,
-        )
+        status, called, _ = rpc(3, "tools/call", {
+            "name": "text-reverser", "arguments": {"raw_text": probe_text},
+        }, mcp_session)
         call_result = called.get("result") if isinstance(called, dict) else None
         structured = (
             call_result.get("structuredContent") if isinstance(call_result, dict) else None
@@ -3509,50 +3382,22 @@ def builtin_capability_service_proof(root: Path | None = None) -> dict[str, Any]
             and call_result.get("isError") is False
         )
         detail["mcp_call"] = called
-        status, unknown_tool = _http_request(
-            "POST",
-            mcp_url,
-            {
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {"name": "not-a-real-tool", "arguments": {}},
-            },
-            headers=mcp_hdr,
-        )
+        status, unknown_tool, _ = rpc(4, "tools/call", {"name": "not-a-real-tool", "arguments": {}}, mcp_session)
         unknown_error = unknown_tool.get("error") if isinstance(unknown_tool, dict) else None
         checks["mcp_unknown_tool_rpc"] = (
             status == 200
             and isinstance(unknown_error, dict)
             and unknown_error.get("code") == -32602
         )
-        status, missing_session = _http_request(
-            "POST",
-            mcp_url,
-            {"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
-        )
+        status, missing_session, _ = rpc(5, "tools/list", {})
         checks["mcp_session_required"] = (
             status == 404
             and isinstance(missing_session, dict)
             and missing_session.get("error") == "mcp_session_unknown"
         )
-        status, solved_mcp = _http_request(
-            "POST",
-            mcp_url,
-            {
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": {
-                    "name": "solve_goal",
-                    "arguments": {
-                        "initial_state": {"raw_text": probe_text},
-                        "goal": ["reversed_text"],
-                    },
-                },
-            },
-            headers=mcp_hdr,
-        )
+        status, solved_mcp, _ = rpc(6, "tools/call", {
+            "name": "solve_goal", "arguments": {**goal, "initial_state": {"raw_text": probe_text}},
+        }, mcp_session)
         solve_structured = (
             (solved_mcp.get("result") or {}).get("structuredContent")
             if isinstance(solved_mcp, dict)

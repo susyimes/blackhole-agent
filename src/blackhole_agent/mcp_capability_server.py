@@ -115,7 +115,6 @@ import re
 import sys
 import threading
 from collections import deque
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
@@ -1285,21 +1284,17 @@ def run_governed_tools_call(
             on_complete()
         return result
 
-    if not idempotency_key:
-        return body(), False
-
-    receipts = InvocationReceipts(catalog.root)
-    payload = arguments if isinstance(arguments, Mapping) else {}
-
     def operation() -> tuple[int, dict[str, Any]]:
-        with ADMISSION.sequence(catalog.root) if name == SOLVE_TOOL_NAME else nullcontext():
-            result = body()
+        result = body()
         admission = result.get("_meta", {}).get("admission", {})
         return (429 if result.get("isError") and admission.get("status") == 429 else 200), result
 
-    _status, result, replayed = receipts.execute_digest(
-        idempotency_key, mcp_call_digest(name, payload), operation
-    )
+    with ADMISSION.sequence(catalog.root):
+        if not idempotency_key:
+            return body(), False
+        receipts = InvocationReceipts(catalog.root)
+        payload = arguments if isinstance(arguments, Mapping) else {}
+        _status, result, replayed = receipts.execute_digest(idempotency_key, mcp_call_digest(name, payload), operation)
     if replayed and isinstance(result, dict):
         meta = dict(result.get("_meta") or {})
         meta["idempotencyReplayed"] = True
