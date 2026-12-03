@@ -132,9 +132,13 @@ from blackhole_agent.kernel_salvage import (
     PROCESS_CLEANUP_RECEIPT,
     TURN_STATUSES as TURN_STATUSES,
     FallbackSession,
+    KernelTurnResult,
+    TurnDecision,
     execute_kernel_turn_with_salvage,
     extract_json_decision as extract_json_decision,
-    recognized_turn_status,
+    normalize_evidence as normalize_evidence,
+    normalize_validation as normalize_validation,
+    recognized_turn_status as recognized_turn_status,
 )
 from blackhole_agent.kernels.codex_cli import CodexCliConfig, CodexCliKernel
 from blackhole_agent.capability_repair import run_repair_plane
@@ -169,6 +173,9 @@ KERNEL_CHOICES = frozenset({*KERNELS, AUTO_KERNEL, LOCAL_KERNEL})
 RECENT_TURN_LIMIT = 8
 STATE_HISTORY_LIMIT = 50
 PROMPT_TEXT_LIMIT = 12_000
+PENDING_VALIDATION = "pending-validation.json"
+_KERNEL_ROUTE = ("kernel", "model", "session_id", "session_started", "return_kernel", "return_model",
+                 "fallback_session", "decision_only_resume")
 NON_BEHAVIOR_PREFIXES = (
     ".blackhole-agent/",
     "artifacts/",
@@ -234,52 +241,6 @@ class UnboundMission:
 
 
 @dataclass(frozen=True)
-class TurnDecision:
-    """Structured decision returned by the single execution agent."""
-
-    status: str
-    summary: str
-    strategy: str
-    next_step: str
-    capability_delta: str
-    outcome_evidence: tuple[str, ...]
-    validation: tuple[dict[str, Any], ...]
-    done_when_met: bool
-    commit_message: str
-    mission_goal: str
-    done_when: str
-    acceptance_probe: str = ""
-
-    @classmethod
-    def from_payload(cls, payload: dict[str, Any]) -> "TurnDecision":
-        return cls(
-            status=recognized_turn_status(payload.get("status")) or "continue",
-            summary=str(payload.get("summary") or "").strip(),
-            strategy=str(payload.get("strategy") or "").strip(),
-            next_step=str(payload.get("next_step") or "").strip(),
-            capability_delta=str(payload.get("capability_delta") or "").strip(),
-            outcome_evidence=tuple(normalize_evidence(payload.get("outcome_evidence"))),
-            validation=tuple(normalize_validation(payload.get("validation"))),
-            done_when_met=payload.get("done_when_met") is True,
-            commit_message=str(payload.get("commit_message") or "").strip(),
-            mission_goal=str(payload.get("mission_goal") or "").strip(),
-            done_when=str(payload.get("done_when") or "").strip(),
-            acceptance_probe=str(payload.get("acceptance_probe") or "").strip(),
-        )
-
-
-@dataclass(frozen=True)
-class KernelTurnResult:
-    """Provider-neutral result used by the mission controller."""
-
-    kernel: str
-    last_message: str
-    session_id: str
-    command: tuple[str, ...]
-    result_path: str
-
-
-@dataclass(frozen=True)
 class MilestoneGate:
     """Outcome-level milestone decision."""
 
@@ -306,53 +267,6 @@ def compact_utc_timestamp() -> str:
 def slugify(value: str, *, limit: int = 48) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
     return (slug[:limit].rstrip("-") or "mission")
-
-
-def normalize_evidence(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [value.strip()] if value.strip() else []
-    if not isinstance(value, list):
-        return []
-    normalized: list[str] = []
-    for item in value:
-        if isinstance(item, str):
-            text = item.strip()
-        elif isinstance(item, dict):
-            text = json.dumps(item, sort_keys=True, ensure_ascii=False)
-        else:
-            text = str(item).strip()
-        if text:
-            normalized.append(text)
-    return normalized
-
-
-def normalize_validation(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    normalized: list[dict[str, Any]] = []
-    for item in value:
-        if isinstance(item, str):
-            if item.strip():
-                normalized.append({"command": "", "exit_code": None, "summary": item.strip()})
-            continue
-        if not isinstance(item, dict):
-            continue
-        exit_code = item.get("exit_code")
-        if not isinstance(exit_code, int):
-            exit_code = None
-        row = {
-            "command": str(item.get("command") or "").strip(),
-            "exit_code": exit_code,
-            "summary": str(item.get("summary") or item.get("result") or "").strip(),
-        }
-        witness_command = str(item.get("witness_command") or "").strip()
-        if witness_command:
-            row["witness_command"] = witness_command
-        witness_receipt = str(item.get("witness_receipt") or "").strip()
-        if witness_receipt:
-            row["witness_receipt"] = witness_receipt
-        normalized.append(row)
-    return normalized
 
 
 def load_mission(state_path: Path) -> UnboundMission:
@@ -1775,6 +1689,7 @@ def _persist_unbound_turn(
     with file_guard(state_path):
         if event_offset is None:
             event_offset = checkpoint_turn(state_path, turn_dir / PENDING_TURN, asdict(state), record)
+        (turn_dir / PENDING_VALIDATION).unlink(missing_ok=True)  # The journal checkpoint now owns recovery.
         state.status = status if status in {"complete", "blocked"} else load_mission(state_path).status
         milestone = None
         if commit:
@@ -1853,6 +1768,72 @@ def _recover_milestone_commit(receipt: dict[str, Any], state: UnboundMission, co
     return head
 
 
+def _request_turn_decision(
+    state: UnboundMission, state_path: Path, turn_dir: Path,
+    kernel_runner: Callable[..., KernelTurnResult], command_runner: Callable[..., Any],
+) -> tuple[KernelTurnResult, TurnDecision, dict[str, Any], str]:
+    workspace = Path(state.workspace_path)
+    context = _prepare_turn_prompt(state, state_path)
+
+    def fresh_prompt(*, handoff: bool = True) -> str:
+        try:
+            snapshot = repository_snapshot(
+                state, command_runner=command_runner, handoff_dir=turn_dir if handoff else None,
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            snapshot = {"error": type(error).__name__}
+        return context.render(snapshot, limit=PROMPT_TEXT_LIMIT, handoff=handoff)
+
+    paths = changed_paths_since(workspace, state.last_milestone_head, command_runner=command_runner)
+    before = content_fingerprint(workspace, filter(is_behavior_path, paths))
+    prompt = decision_only_prompt(state) if state.decision_only_resume else fresh_prompt(handoff=False)
+    (turn_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+    result, decision, salvage = execute_kernel_turn_with_salvage(
+        state, prompt, turn_dir, kernel_runner=kernel_runner, command_runner=command_runner, refresh_prompt=fresh_prompt,
+    )
+    return result, decision, salvage, before
+
+
+def _review_checkout(workspace: Path, runner: Callable[..., Any]) -> tuple[str, str, str]:
+    ref = git_text(workspace, ["git", "rev-parse", "--symbolic-full-name", "HEAD"], command_runner=runner)
+    return ref, *preview_milestone_tree(workspace, runner)
+
+
+@dataclass(frozen=True)
+class _ValidationSubmission:
+    checkout: tuple[str, str, str]
+    started_at: str
+    before_fingerprint: str
+    kernel_result: KernelTurnResult
+    decision: TurnDecision
+    salvage: dict[str, Any]
+    route: dict[str, Any]
+
+
+def _validation_submission(
+    path: Path, context: dict[str, Any], workspace: Path, runner: Callable[..., Any],
+) -> _ValidationSubmission | None:
+    try:
+        contents = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        saved = json.loads(contents)
+        if saved.pop("context") == context and tuple(saved["checkout"]) == _review_checkout(workspace, runner):
+            saved["checkout"] = tuple(saved["checkout"])
+            kernel = saved["kernel_result"]
+            saved["kernel_result"] = KernelTurnResult(**{**kernel, "command": tuple(kernel["command"])})
+            saved["decision"] = TurnDecision.from_payload(saved["decision"])
+            saved["route"] = {key: saved["route"][key] for key in _KERNEL_ROUTE}
+            if saved["decision"].status in {"milestone", "complete"} and isinstance(saved["salvage"], dict):
+                return _ValidationSubmission(**saved)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass  # Keep an unreadable submission for inspection and request a fresh decision.
+    # A crash during fresh review must not revive the old answer.
+    path.replace(path.with_name("superseded-validation.json"))
+    return None
+
+
 def run_unbound_turn(
     state_path: Path,
     *,
@@ -1909,30 +1890,23 @@ def run_unbound_turn(
                 reclaim_published_checkouts_on_turn(controller)
             except Exception:
                 pass
-        context = _prepare_turn_prompt(state, state_path)
-
-        def fresh_prompt(*, handoff: bool = True) -> str:
-            try:
-                snapshot = repository_snapshot(
-                    state, command_runner=command_runner, handoff_dir=turn_dir if handoff else None,
-                )
-            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-                snapshot = {"error": type(error).__name__}
-            return context.render(snapshot, limit=PROMPT_TEXT_LIMIT, handoff=handoff)
-
-        before_paths = changed_paths_since(workspace, state.last_milestone_head, command_runner=command_runner)
-        before_fingerprint = content_fingerprint(workspace, [p for p in before_paths if is_behavior_path(p)])
-        prompt = decision_only_prompt(state) if state.decision_only_resume else fresh_prompt(handoff=False)
-        (turn_dir / "prompt.md").write_text(prompt, encoding="utf-8")
-
-        kernel_result, decision, salvage_meta = execute_kernel_turn_with_salvage(
-            state,
-            prompt,
-            turn_dir,
-            kernel_runner=kernel_runner,
-            command_runner=command_runner,
-            refresh_prompt=fresh_prompt,
-        )
+        submission_path = turn_dir / PENDING_VALIDATION
+        binding = {key: getattr(state, key) for key in (
+            "mission_id", "iteration", "repo_path", "workspace_path", "branch", "target_branch",
+            "last_milestone_head", "milestone_count",
+            "goal", "done_when", "operator_supplied", "stage", "selection_checked", "profile", *_KERNEL_ROUTE,
+        )}
+        saved = _validation_submission(submission_path, binding, workspace, command_runner)
+        if saved is None:
+            kernel_result, decision, salvage_meta, before_fingerprint = _request_turn_decision(
+                state, state_path, turn_dir, kernel_runner, command_runner,
+            )
+        else:
+            kernel_result, decision = saved.kernel_result, saved.decision
+            salvage_meta = {**saved.salvage, "resumed_validation": True}
+            started_at, before_fingerprint = saved.started_at, saved.before_fingerprint
+            for key, value in saved.route.items():
+                setattr(state, key, value)
         if salvage_meta.get("class_id") == PROCESS_CLEANUP_FAILED:
             return _persist_process_cleanup_block(state_path, state, cleanup_receipt)
         if salvage_meta.get("ok") is True:
@@ -1975,13 +1949,20 @@ def run_unbound_turn(
             state.last_milestone_head,
             command_runner=command_runner,
         )
-        expected = capture_error = None
+        expected = review_ref = capture_error = None
         if (not preflight_reasons and decision.status in {"milestone", "complete"}
                 and any(map(is_behavior_path, changed_paths))):
             try:
-                expected = preview_milestone_tree(workspace, command_runner)
+                review_ref, parent, tree = saved.checkout if saved else _review_checkout(workspace, command_runner)
+                expected = (parent, tree)
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 capture_error = str(error)
+            if expected and saved is None:
+                submission = _ValidationSubmission(
+                    (review_ref, *expected), started_at, before_fingerprint, kernel_result, decision, salvage_meta,
+                    {key: getattr(state, key) for key in _KERNEL_ROUTE},
+                )
+                atomic_write_json(submission_path, {"context": binding, **asdict(submission)})
         gate = evaluate_milestone(
             decision,
             changed_paths=changed_paths,
@@ -2061,6 +2042,8 @@ def run_unbound_turn(
                 trailer = f"Blackhole-Milestone: {uuid.uuid4().hex}"
                 branch = git_text(workspace, ["git", "rev-parse", "--symbolic-full-name", "HEAD"],
                                   command_runner=command_runner)
+                if review_ref is not None and branch != review_ref:
+                    raise RuntimeError("The checkout changed branches during milestone validation.")
                 record["progress_watchdog"] = record_local_progress(
                     state, kernel=kernel_result.kernel, before=before_fingerprint,
                     after=after_fingerprint, milestone=True,

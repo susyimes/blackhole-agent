@@ -61,8 +61,13 @@ its per-provider lock so the next mission can try.
 mission turn. The owner keeps an OS lock on `turn.lock.guard` through checkpoint publication.
 A competing call leaves the checkpoint and journal intact. Other missions
 can run, and the continuous loop retries the busy mission at its next wake.
-After an owner exits, the next tick can publish its saved decision. For
-older numeric PID markers, the controller checks whether the process
+If the worker exits during milestone validation, the next tick reuses the provider's
+decision for the same mission, branch, parent commit, and candidate tree. It reruns
+acceptance and every validation command before committing. Changed work requires a
+fresh provider decision. An interruption after approval resumes publication from the
+journal checkpoint.
+
+For older numeric PID markers, the controller checks whether the process
 exited or started after the marker was written before reclaiming the turn.
 A blank legacy PID file or an inaccessible process keeps the turn busy.
 

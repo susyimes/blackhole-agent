@@ -274,6 +274,96 @@ def recognized_turn_status(value: Any) -> str | None:
     return status if status in TURN_STATUSES else None
 
 
+def normalize_evidence(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if not isinstance(value, list):
+        return []
+    normalized: list[str] = []
+    for item in value:
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, dict):
+            text = json.dumps(item, sort_keys=True, ensure_ascii=False)
+        else:
+            text = str(item).strip()
+        if text:
+            normalized.append(text)
+    return normalized
+
+
+def normalize_validation(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for item in value:
+        if isinstance(item, str):
+            if item.strip():
+                normalized.append({"command": "", "exit_code": None, "summary": item.strip()})
+            continue
+        if not isinstance(item, dict):
+            continue
+        exit_code = item.get("exit_code")
+        if not isinstance(exit_code, int):
+            exit_code = None
+        row = {
+            "command": str(item.get("command") or "").strip(),
+            "exit_code": exit_code,
+            "summary": str(item.get("summary") or item.get("result") or "").strip(),
+        }
+        for field in ("witness_command", "witness_receipt"):
+            if witness := str(item.get(field) or "").strip():
+                row[field] = witness
+        normalized.append(row)
+    return normalized
+
+
+@dataclass(frozen=True)
+class TurnDecision:
+    """Structured decision returned by the single execution agent."""
+
+    status: str
+    summary: str
+    strategy: str
+    next_step: str
+    capability_delta: str
+    outcome_evidence: tuple[str, ...]
+    validation: tuple[dict[str, Any], ...]
+    done_when_met: bool
+    commit_message: str
+    mission_goal: str
+    done_when: str
+    acceptance_probe: str = ""
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> "TurnDecision":
+        return cls(
+            status=recognized_turn_status(payload.get("status")) or "continue",
+            summary=str(payload.get("summary") or "").strip(),
+            strategy=str(payload.get("strategy") or "").strip(),
+            next_step=str(payload.get("next_step") or "").strip(),
+            capability_delta=str(payload.get("capability_delta") or "").strip(),
+            outcome_evidence=tuple(normalize_evidence(payload.get("outcome_evidence"))),
+            validation=tuple(normalize_validation(payload.get("validation"))),
+            done_when_met=payload.get("done_when_met") is True,
+            commit_message=str(payload.get("commit_message") or "").strip(),
+            mission_goal=str(payload.get("mission_goal") or "").strip(),
+            done_when=str(payload.get("done_when") or "").strip(),
+            acceptance_probe=str(payload.get("acceptance_probe") or "").strip(),
+        )
+
+
+@dataclass(frozen=True)
+class KernelTurnResult:
+    """Provider-neutral result used by the mission controller."""
+
+    kernel: str
+    last_message: str
+    session_id: str
+    command: tuple[str, ...]
+    result_path: str
+
+
 def extract_json_decision(message: str) -> dict[str, Any]:
     """Read the last decision, skipping any status records inside its evidence."""
     decoder = json.JSONDecoder()
@@ -779,7 +869,6 @@ def execute_kernel_turn_with_salvage(
         disabled_peer_probe_report,
         probe_half_open_peer_kernels,
     )
-    from blackhole_agent.unbound import KernelTurnResult, TurnDecision, extract_json_decision
 
     turn_dir = Path(turn_dir)
     cleanup_receipt = turn_dir / PROCESS_CLEANUP_RECEIPT
@@ -1057,7 +1146,6 @@ def builtin_kernel_decision_salvage_proof() -> dict[str, Any]:
     """Hermetic proof: the harvested 402 cannot stall a turn without a decision."""
 
     from blackhole_agent.pattern_register import classify_unbound_turn
-    from blackhole_agent.unbound import KernelTurnResult, TurnDecision
 
     checks: dict[str, bool] = {}
     harvested = classify_run_artifact(HARVESTED_GROK_402, error="Grok CLI failed with exit code 1")
