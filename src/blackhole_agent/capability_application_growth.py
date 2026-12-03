@@ -12,7 +12,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 from blackhole_agent.capability_absorption import (
     _digest,
@@ -16049,6 +16049,19 @@ _install_uniform_nested_instance_planes()
 _UNIFORM_NESTED_INSTANCE_BY_LATIN = {
     record["latin"]: record for record in _UNIFORM_NESTED_INSTANCE_PLANES
 }
+
+
+class _GrowthCommands(NamedTuple):
+    prefix: str
+    title: str
+    description: str
+    directory: Path
+    run: Callable[..., dict[str, Any]]
+    register: Callable[[], dict[str, Any]]
+    prove: Callable[[], dict[str, Any]]
+    verify: Callable[[Path], dict[str, Any]]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Application-growth forage plane")
     sub = parser.add_subparsers(dest="command_name", required=True)
@@ -16057,391 +16070,263 @@ def main(argv: Sequence[str] | None = None) -> int:
     grow_parser.add_argument("--goal", action="append", required=True, help="goal key the task must cover")
     grow_parser.add_argument("--text", default="Hello World", help="initial text state for unary string goals")
 
-    plane_parser = sub.add_parser("plane", help="run the sealed hermetic plane")
-    plane_parser.add_argument("--no-forage", action="store_true", help="match only; do not forage")
-
-    live_parser = sub.add_parser("live-plane", help="grow from a replayed npm+pypi catalog")
-    live_parser.add_argument("--no-forage", action="store_true", help="match only; do not forage")
-
-    registry_parser = sub.add_parser("registry-plane", help="grow from registry hits with no fixture overlay")
-    registry_parser.add_argument("--no-forage", action="store_true", help="match only; do not forage")
-
-    live_fetch_parser = sub.add_parser(
-        "live-fetch-plane", help="grow from live-fetched registry hits with no stewardship archive"
+    # Each standard plane has four public commands. Keep their handlers together.
+    commands = (
+        _GrowthCommands(
+            "", "",
+            "run the sealed hermetic plane",
+            DEFAULT_ARTIFACT_DIR,
+            run_application_growth_plane, register_application_growth_plane_capability,
+            builtin_application_growth_plane_proof, verify_application_growth_plane,
+        ),
+        _GrowthCommands(
+            "live-", "live-registry",
+            "grow from a replayed npm+pypi catalog",
+            DEFAULT_LIVE_ARTIFACT_DIR,
+            run_application_live_growth_plane, register_application_live_growth_plane_capability,
+            builtin_application_live_growth_plane_proof, verify_application_live_growth_plane,
+        ),
+        _GrowthCommands(
+            "registry-", "registry-archive",
+            "grow from registry hits with no fixture overlay",
+            DEFAULT_REGISTRY_ARTIFACT_DIR,
+            run_application_registry_growth_plane, register_application_registry_growth_plane_capability,
+            builtin_application_registry_growth_plane_proof, verify_application_registry_growth_plane,
+        ),
+        _GrowthCommands(
+            "live-fetch-", "live-fetch",
+            "grow from live-fetched registry hits with no stewardship archive",
+            DEFAULT_LIVE_FETCH_ARTIFACT_DIR,
+            run_application_live_fetch_growth_plane, register_application_live_fetch_growth_plane_capability,
+            builtin_application_live_fetch_growth_plane_proof, verify_application_live_fetch_growth_plane,
+        ),
+        _GrowthCommands(
+            "runtime-deps-", "runtime-deps",
+            "grow from an import-unclosed sdist by vendoring runtime deps",
+            DEFAULT_RUNTIME_DEPS_ARTIFACT_DIR,
+            run_application_runtime_deps_growth_plane, register_application_runtime_deps_growth_plane_capability,
+            builtin_application_runtime_deps_growth_plane_proof, verify_application_runtime_deps_growth_plane,
+        ),
+        _GrowthCommands(
+            "node-runtime-deps-", "node runtime-deps",
+            "grow from an import-unclosed npm tarball by vendoring package.json deps",
+            DEFAULT_NODE_RUNTIME_DEPS_ARTIFACT_DIR,
+            run_application_node_runtime_deps_growth_plane,
+            register_application_node_runtime_deps_growth_plane_capability,
+            builtin_application_node_runtime_deps_growth_plane_proof,
+            verify_application_node_runtime_deps_growth_plane,
+        ),
+        _GrowthCommands(
+            "node-default-export-", "node default-export",
+            "grow from a default-export-only npm tarball by reflecting the default export",
+            DEFAULT_NODE_DEFAULT_EXPORT_ARTIFACT_DIR,
+            globals()["run_application_node_default_export_growth_plane"],
+            globals()["register_application_node_default_export_growth_plane_capability"],
+            globals()["builtin_application_node_default_export_growth_plane_proof"],
+            globals()["verify_application_node_default_export_growth_plane"],
+        ),
+        _GrowthCommands(
+            "node-default-export-object-", "node default-export-object",
+            "grow from a default-exported-object npm tarball by reflecting namespace methods",
+            DEFAULT_NODE_DEFAULT_EXPORT_OBJECT_ARTIFACT_DIR,
+            globals()["run_application_node_default_export_object_growth_plane"],
+            globals()["register_application_node_default_export_object_growth_plane_capability"],
+            globals()["builtin_application_node_default_export_object_growth_plane_proof"],
+            globals()["verify_application_node_default_export_object_growth_plane"],
+        ),
+        _GrowthCommands(
+            "node-default-export-class-", "node default-export-class",
+            "grow from a default-exported-class npm tarball by reflecting instance methods",
+            DEFAULT_NODE_DEFAULT_EXPORT_CLASS_ARTIFACT_DIR,
+            globals()["run_application_node_default_export_class_growth_plane"],
+            globals()["register_application_node_default_export_class_growth_plane_capability"],
+            globals()["builtin_application_node_default_export_class_growth_plane_proof"],
+            globals()["verify_application_node_default_export_class_growth_plane"],
+        ),
+        _GrowthCommands(
+            "node-class-static-", "node class-static",
+            "grow from a class-static npm tarball by reflecting Class.method callables",
+            DEFAULT_NODE_CLASS_STATIC_ARTIFACT_DIR,
+            run_application_node_class_static_growth_plane,
+            register_application_node_class_static_growth_plane_capability,
+            builtin_application_node_class_static_growth_plane_proof,
+            verify_application_node_class_static_growth_plane,
+        ),
+        _GrowthCommands(
+            "node-named-class-static-", "node named class-static",
+            "grow from a named class-static npm tarball by reflecting Base64.encode callables",
+            DEFAULT_NODE_NAMED_CLASS_STATIC_ARTIFACT_DIR,
+            run_application_node_named_class_static_growth_plane,
+            register_application_node_named_class_static_growth_plane_capability,
+            builtin_application_node_named_class_static_growth_plane_proof,
+            verify_application_node_named_class_static_growth_plane,
+        ),
+        _GrowthCommands(
+            "node-named-class-instance-", "node named class-instance",
+            "grow from a named class-instance npm tarball by reflecting new Class().method",
+            DEFAULT_NODE_NAMED_CLASS_INSTANCE_ARTIFACT_DIR,
+            run_application_node_named_class_instance_growth_plane,
+            register_application_node_named_class_instance_growth_plane_capability,
+            builtin_application_node_named_class_instance_growth_plane_proof,
+            verify_application_node_named_class_instance_growth_plane,
+        ),
+        _GrowthCommands(
+            "node-named-class-construct-", "node named class-construct",
+            "grow from a named class npm tarball by constructing new Class(options).method",
+            DEFAULT_NODE_NAMED_CLASS_CONSTRUCT_ARTIFACT_DIR,
+            run_application_node_named_class_construct_growth_plane,
+            register_application_node_named_class_construct_growth_plane_capability,
+            builtin_application_node_named_class_construct_growth_plane_proof,
+            verify_application_node_named_class_construct_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-class-instance-", "python class-instance",
+            "grow from a Python sdist by constructing Class(opts).method",
+            DEFAULT_PYTHON_CLASS_INSTANCE_ARTIFACT_DIR,
+            run_application_python_class_instance_growth_plane,
+            register_application_python_class_instance_growth_plane_capability,
+            builtin_application_python_class_instance_growth_plane_proof,
+            verify_application_python_class_instance_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-class-static-", "python class-static",
+            "grow from a Python sdist by reflecting Class.method callables",
+            DEFAULT_PYTHON_CLASS_STATIC_ARTIFACT_DIR,
+            run_application_python_class_static_growth_plane,
+            register_application_python_class_static_growth_plane_capability,
+            builtin_application_python_class_static_growth_plane_proof,
+            verify_application_python_class_static_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-nested-namespace-class-static-", "python nested-namespace class-static",
+            "grow from a Python sdist by reflecting package.submodule.Class.method",
+            DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
+            run_application_python_nested_namespace_class_static_growth_plane,
+            register_application_python_nested_namespace_class_static_growth_plane_capability,
+            builtin_application_python_nested_namespace_class_static_growth_plane_proof,
+            verify_application_python_nested_namespace_class_static_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-nested-namespace-class-instance-", "python nested-namespace class-instance",
+            "grow from a Python sdist by constructing package.submodule.Class(opts).method",
+            DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_ARTIFACT_DIR,
+            run_application_python_nested_namespace_class_instance_growth_plane,
+            register_application_python_nested_namespace_class_instance_growth_plane_capability,
+            builtin_application_python_nested_namespace_class_instance_growth_plane_proof,
+            verify_application_python_nested_namespace_class_instance_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-deep-nested-instance-", "python deep nested-namespace class-instance",
+            "grow from a Python sdist by constructing package.subpackage.submodule.Class(opts).method",
+            DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_ARTIFACT_DIR,
+            run_application_python_deep_nested_namespace_class_instance_growth_plane,
+            register_application_python_deep_nested_namespace_class_instance_growth_plane_capability,
+            builtin_application_python_deep_nested_namespace_class_instance_growth_plane_proof,
+            verify_application_python_deep_nested_namespace_class_instance_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-nested-function-", "python nested-namespace function",
+            "grow from a Python sdist by reflecting package.submodule.func",
+            DEFAULT_PYTHON_NESTED_NAMESPACE_FUNCTION_ARTIFACT_DIR,
+            run_application_python_nested_namespace_function_growth_plane,
+            register_application_python_nested_namespace_function_growth_plane_capability,
+            builtin_application_python_nested_namespace_function_growth_plane_proof,
+            verify_application_python_nested_namespace_function_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-deep-nested-function-", "python deep nested-namespace function",
+            "grow from a Python sdist by reflecting package.subpackage.submodule.func",
+            DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_ARTIFACT_DIR,
+            run_application_python_deep_nested_namespace_function_growth_plane,
+            register_application_python_deep_nested_namespace_function_growth_plane_capability,
+            builtin_application_python_deep_nested_namespace_function_growth_plane_proof,
+            verify_application_python_deep_nested_namespace_function_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-deep-nested-class-static-", "python deep nested-namespace class-static",
+            "grow from a Python sdist by reflecting package.subpackage.submodule.Class.method",
+            DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
+            run_application_python_deep_nested_namespace_class_static_growth_plane,
+            register_application_python_deep_nested_namespace_class_static_growth_plane_capability,
+            builtin_application_python_deep_nested_namespace_class_static_growth_plane_proof,
+            verify_application_python_deep_nested_namespace_class_static_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-triple-nested-class-static-", "python triple nested-namespace class-static",
+            "grow from a Python sdist by reflecting package.subpackage.subpackage.submodule.Class.method",
+            DEFAULT_PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
+            run_application_python_triple_nested_namespace_class_static_growth_plane,
+            register_application_python_triple_nested_namespace_class_static_growth_plane_capability,
+            builtin_application_python_triple_nested_namespace_class_static_growth_plane_proof,
+            verify_application_python_triple_nested_namespace_class_static_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-quadruple-nested-class-static-", "python quadruple nested-namespace class-static",
+            "grow from a Python sdist by reflecting package.subpackage.subpackage.subpackage.submodule.Class.method",
+            DEFAULT_PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
+            run_application_python_quadruple_nested_namespace_class_static_growth_plane,
+            register_application_python_quadruple_nested_namespace_class_static_growth_plane_capability,
+            builtin_application_python_quadruple_nested_namespace_class_static_growth_plane_proof,
+            verify_application_python_quadruple_nested_namespace_class_static_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-quintuple-nested-instance-", "python quintuple nested-namespace class-instance",
+            "grow from a Python sdist by constructing package.subpackage.subpackage.subpackage.subpackage.submodule.Class(opts).method",
+            DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_ARTIFACT_DIR,
+            run_application_python_quintuple_nested_namespace_class_instance_growth_plane,
+            register_application_python_quintuple_nested_namespace_class_instance_growth_plane_capability,
+            builtin_application_python_quintuple_nested_namespace_class_instance_growth_plane_proof,
+            verify_application_python_quintuple_nested_namespace_class_instance_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-quintuple-nested-class-static-", "python quintuple nested-namespace class-static",
+            "grow from a Python sdist by reflecting a cwd-independent five-level Class.method static",
+            DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
+            run_application_python_quintuple_nested_namespace_class_static_growth_plane,
+            register_application_python_quintuple_nested_namespace_class_static_growth_plane_capability,
+            builtin_application_python_quintuple_nested_namespace_class_static_growth_plane_proof,
+            verify_application_python_quintuple_nested_namespace_class_static_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-sextuple-nested-class-static-", "python sextuple nested-namespace class-static",
+            "grow from a Python sdist by reflecting a cwd-independent six-level Class.method static",
+            DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
+            run_application_python_sextuple_nested_namespace_class_static_growth_plane,
+            register_application_python_sextuple_nested_namespace_class_static_growth_plane_capability,
+            builtin_application_python_sextuple_nested_namespace_class_static_growth_plane_proof,
+            verify_application_python_sextuple_nested_namespace_class_static_growth_plane,
+        ),
+        _GrowthCommands(
+            "python-sextuple-nested-instance-", "python sextuple nested-namespace class-instance",
+            "grow from a Python sdist by constructing package.subpackage.subpackage.subpackage.subpackage.subpackage.submodule.Class().method",
+            DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_ARTIFACT_DIR,
+            run_application_python_sextuple_nested_namespace_class_instance_growth_plane,
+            register_application_python_sextuple_nested_namespace_class_instance_growth_plane_capability,
+            replay_application_python_sextuple_nested_namespace_class_instance_growth_plane_proof,
+            verify_application_python_sextuple_nested_namespace_class_instance_growth_plane,
+        ),
     )
-    live_fetch_parser.add_argument("--no-forage", action="store_true", help="match only; do not forage")
-
-    runtime_deps_parser = sub.add_parser(
-        "runtime-deps-plane", help="grow from an import-unclosed sdist by vendoring runtime deps"
-    )
-    runtime_deps_parser.add_argument("--no-forage", action="store_true", help="match only; do not forage")
-
-    node_runtime_deps_parser = sub.add_parser(
-        "node-runtime-deps-plane",
-        help="grow from an import-unclosed npm tarball by vendoring package.json deps",
-    )
-    node_runtime_deps_parser.add_argument("--no-forage", action="store_true", help="match only; do not forage")
-
-    node_default_export_parser = sub.add_parser(
-        "node-default-export-plane",
-        help="grow from a default-export-only npm tarball by reflecting the default export",
-    )
-    node_default_export_parser.add_argument("--no-forage", action="store_true", help="match only; do not forage")
-
-    node_default_export_object_parser = sub.add_parser(
-        "node-default-export-object-plane",
-        help="grow from a default-exported-object npm tarball by reflecting namespace methods",
-    )
-    node_default_export_object_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    node_default_export_class_parser = sub.add_parser(
-        "node-default-export-class-plane",
-        help="grow from a default-exported-class npm tarball by reflecting instance methods",
-    )
-    node_default_export_class_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    node_class_static_parser = sub.add_parser(
-        "node-class-static-plane",
-        help="grow from a class-static npm tarball by reflecting Class.method callables",
-    )
-    node_class_static_parser.add_argument("--no-forage", action="store_true", help="match only; do not forage")
-
-    node_named_class_static_parser = sub.add_parser(
-        "node-named-class-static-plane",
-        help="grow from a named class-static npm tarball by reflecting Base64.encode callables",
-    )
-    node_named_class_static_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    node_named_class_instance_parser = sub.add_parser(
-        "node-named-class-instance-plane",
-        help="grow from a named class-instance npm tarball by reflecting new Class().method",
-    )
-    node_named_class_instance_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    node_named_class_construct_parser = sub.add_parser(
-        "node-named-class-construct-plane",
-        help="grow from a named class npm tarball by constructing new Class(options).method",
-    )
-    node_named_class_construct_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_class_instance_parser = sub.add_parser(
-        "python-class-instance-plane",
-        help="grow from a Python sdist by constructing Class(opts).method",
-    )
-    python_class_instance_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_class_static_parser = sub.add_parser(
-        "python-class-static-plane",
-        help="grow from a Python sdist by reflecting Class.method callables",
-    )
-    python_class_static_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_nested_namespace_class_static_parser = sub.add_parser(
-        "python-nested-namespace-class-static-plane",
-        help="grow from a Python sdist by reflecting package.submodule.Class.method",
-    )
-    python_nested_namespace_class_static_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_nested_namespace_class_instance_parser = sub.add_parser(
-        "python-nested-namespace-class-instance-plane",
-        help="grow from a Python sdist by constructing package.submodule.Class(opts).method",
-    )
-    python_nested_namespace_class_instance_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_deep_nested_namespace_class_instance_parser = sub.add_parser(
-        "python-deep-nested-instance-plane",
-        help="grow from a Python sdist by constructing package.subpackage.submodule.Class(opts).method",
-    )
-    python_deep_nested_namespace_class_instance_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_nested_namespace_function_parser = sub.add_parser(
-        "python-nested-function-plane",
-        help="grow from a Python sdist by reflecting package.submodule.func",
-    )
-    python_nested_namespace_function_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_deep_nested_namespace_function_parser = sub.add_parser(
-        "python-deep-nested-function-plane",
-        help="grow from a Python sdist by reflecting package.subpackage.submodule.func",
-    )
-    python_deep_nested_namespace_function_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_deep_nested_namespace_class_static_parser = sub.add_parser(
-        "python-deep-nested-class-static-plane",
-        help="grow from a Python sdist by reflecting package.subpackage.submodule.Class.method",
-    )
-    python_deep_nested_namespace_class_static_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_triple_nested_namespace_class_static_parser = sub.add_parser(
-        "python-triple-nested-class-static-plane",
-        help="grow from a Python sdist by reflecting package.subpackage.subpackage.submodule.Class.method",
-    )
-    python_triple_nested_namespace_class_static_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_quadruple_nested_namespace_class_static_parser = sub.add_parser(
-        "python-quadruple-nested-class-static-plane",
-        help="grow from a Python sdist by reflecting package.subpackage.subpackage.subpackage.submodule.Class.method",
-    )
-    python_quadruple_nested_namespace_class_static_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_quintuple_nested_namespace_class_instance_parser = sub.add_parser(
-        "python-quintuple-nested-instance-plane",
-        help="grow from a Python sdist by constructing package.subpackage.subpackage.subpackage.subpackage.submodule.Class(opts).method",
-    )
-    python_quintuple_nested_namespace_class_instance_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_quintuple_nested_namespace_class_static_parser = sub.add_parser(
-        "python-quintuple-nested-class-static-plane",
-        help="grow from a Python sdist by reflecting a cwd-independent five-level Class.method static",
-    )
-    python_quintuple_nested_namespace_class_static_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_sextuple_nested_namespace_class_static_parser = sub.add_parser(
-        "python-sextuple-nested-class-static-plane",
-        help="grow from a Python sdist by reflecting a cwd-independent six-level Class.method static",
-    )
-    python_sextuple_nested_namespace_class_static_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
-
-    python_sextuple_nested_namespace_class_instance_parser = sub.add_parser(
-        "python-sextuple-nested-instance-plane",
-        help="grow from a Python sdist by constructing package.subpackage.subpackage.subpackage.subpackage.subpackage.submodule.Class().method",
-    )
-    python_sextuple_nested_namespace_class_instance_parser.add_argument(
-        "--no-forage", action="store_true", help="match only; do not forage"
-    )
+    for entry in commands:
+        plane = sub.add_parser(entry.prefix + "plane", help=entry.description)
+        plane.add_argument("--no-forage", action="store_true", help="match only; do not forage")
+        plane.set_defaults(run_plane=entry.run)
     _add_synthetic_nested_instance_cli(sub)
 
-    # Keep each submitted growth proof beside the bounded report verifier used by replay.
-    # Milestone replay can verify a sealed report for each of these proof commands.
-    proof_commands = (
-        ("", "", DEFAULT_ARTIFACT_DIR,
-         builtin_application_growth_plane_proof,
-         verify_application_growth_plane),
-        ("live-", "live-registry", DEFAULT_LIVE_ARTIFACT_DIR,
-         builtin_application_live_growth_plane_proof,
-         verify_application_live_growth_plane),
-        ("registry-", "registry-archive", DEFAULT_REGISTRY_ARTIFACT_DIR,
-         builtin_application_registry_growth_plane_proof,
-         verify_application_registry_growth_plane),
-        ("live-fetch-", "live-fetch", DEFAULT_LIVE_FETCH_ARTIFACT_DIR,
-         builtin_application_live_fetch_growth_plane_proof,
-         verify_application_live_fetch_growth_plane),
-        ("runtime-deps-", "runtime-deps", DEFAULT_RUNTIME_DEPS_ARTIFACT_DIR,
-         builtin_application_runtime_deps_growth_plane_proof,
-         verify_application_runtime_deps_growth_plane),
-        ("node-runtime-deps-", "node runtime-deps", DEFAULT_NODE_RUNTIME_DEPS_ARTIFACT_DIR,
-         builtin_application_node_runtime_deps_growth_plane_proof,
-         verify_application_node_runtime_deps_growth_plane),
-        ("node-default-export-", "node default-export", DEFAULT_NODE_DEFAULT_EXPORT_ARTIFACT_DIR,
-         globals()["builtin_application_node_default_export_growth_plane_proof"],
-         globals()["verify_application_node_default_export_growth_plane"]),
-        ("node-default-export-object-", "node default-export-object", DEFAULT_NODE_DEFAULT_EXPORT_OBJECT_ARTIFACT_DIR,
-         globals()["builtin_application_node_default_export_object_growth_plane_proof"],
-         globals()["verify_application_node_default_export_object_growth_plane"]),
-        ("node-default-export-class-", "node default-export-class", DEFAULT_NODE_DEFAULT_EXPORT_CLASS_ARTIFACT_DIR,
-         globals()["builtin_application_node_default_export_class_growth_plane_proof"],
-         globals()["verify_application_node_default_export_class_growth_plane"]),
-        ("node-class-static-", "node class-static", DEFAULT_NODE_CLASS_STATIC_ARTIFACT_DIR,
-         builtin_application_node_class_static_growth_plane_proof,
-         verify_application_node_class_static_growth_plane),
-        ("node-named-class-static-", "node named class-static", DEFAULT_NODE_NAMED_CLASS_STATIC_ARTIFACT_DIR,
-         builtin_application_node_named_class_static_growth_plane_proof,
-         verify_application_node_named_class_static_growth_plane),
-        ("node-named-class-instance-", "node named class-instance", DEFAULT_NODE_NAMED_CLASS_INSTANCE_ARTIFACT_DIR,
-         builtin_application_node_named_class_instance_growth_plane_proof,
-         verify_application_node_named_class_instance_growth_plane),
-        ("node-named-class-construct-", "node named class-construct", DEFAULT_NODE_NAMED_CLASS_CONSTRUCT_ARTIFACT_DIR,
-         builtin_application_node_named_class_construct_growth_plane_proof,
-         verify_application_node_named_class_construct_growth_plane),
-        ("python-class-instance-", "python class-instance", DEFAULT_PYTHON_CLASS_INSTANCE_ARTIFACT_DIR,
-         builtin_application_python_class_instance_growth_plane_proof,
-         verify_application_python_class_instance_growth_plane),
-        ("python-class-static-", "python class-static", DEFAULT_PYTHON_CLASS_STATIC_ARTIFACT_DIR,
-         builtin_application_python_class_static_growth_plane_proof,
-         verify_application_python_class_static_growth_plane),
-        ("python-nested-namespace-class-static-", "python nested-namespace class-static",
-         DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
-         builtin_application_python_nested_namespace_class_static_growth_plane_proof,
-         verify_application_python_nested_namespace_class_static_growth_plane),
-        ("python-nested-namespace-class-instance-", "python nested-namespace class-instance",
-         DEFAULT_PYTHON_NESTED_NAMESPACE_CLASS_INSTANCE_ARTIFACT_DIR,
-         builtin_application_python_nested_namespace_class_instance_growth_plane_proof,
-         verify_application_python_nested_namespace_class_instance_growth_plane),
-        ("python-deep-nested-instance-", "python deep nested-namespace class-instance",
-         DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_INSTANCE_ARTIFACT_DIR,
-         builtin_application_python_deep_nested_namespace_class_instance_growth_plane_proof,
-         verify_application_python_deep_nested_namespace_class_instance_growth_plane),
-        ("python-nested-function-", "python nested-namespace function",
-         DEFAULT_PYTHON_NESTED_NAMESPACE_FUNCTION_ARTIFACT_DIR,
-         builtin_application_python_nested_namespace_function_growth_plane_proof,
-         verify_application_python_nested_namespace_function_growth_plane),
-        ("python-deep-nested-function-", "python deep nested-namespace function",
-         DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_FUNCTION_ARTIFACT_DIR,
-         builtin_application_python_deep_nested_namespace_function_growth_plane_proof,
-         verify_application_python_deep_nested_namespace_function_growth_plane),
-        ("python-deep-nested-class-static-", "python deep nested-namespace class-static",
-         DEFAULT_PYTHON_DEEP_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
-         builtin_application_python_deep_nested_namespace_class_static_growth_plane_proof,
-         verify_application_python_deep_nested_namespace_class_static_growth_plane),
-        ("python-triple-nested-class-static-", "python triple nested-namespace class-static",
-         DEFAULT_PYTHON_TRIPLE_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
-         builtin_application_python_triple_nested_namespace_class_static_growth_plane_proof,
-         verify_application_python_triple_nested_namespace_class_static_growth_plane),
-        ("python-quadruple-nested-class-static-", "python quadruple nested-namespace class-static",
-         DEFAULT_PYTHON_QUADRUPLE_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
-         builtin_application_python_quadruple_nested_namespace_class_static_growth_plane_proof,
-         verify_application_python_quadruple_nested_namespace_class_static_growth_plane),
-        ("python-quintuple-nested-instance-", "python quintuple nested-namespace class-instance",
-         DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_ARTIFACT_DIR,
-         builtin_application_python_quintuple_nested_namespace_class_instance_growth_plane_proof,
-         verify_application_python_quintuple_nested_namespace_class_instance_growth_plane),
-        ("python-quintuple-nested-class-static-", "python quintuple nested-namespace class-static",
-         DEFAULT_PYTHON_QUINTUPLE_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
-         builtin_application_python_quintuple_nested_namespace_class_static_growth_plane_proof,
-         verify_application_python_quintuple_nested_namespace_class_static_growth_plane),
-        ("python-sextuple-nested-class-static-", "python sextuple nested-namespace class-static",
-         DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_STATIC_ARTIFACT_DIR,
-         builtin_application_python_sextuple_nested_namespace_class_static_growth_plane_proof,
-         verify_application_python_sextuple_nested_namespace_class_static_growth_plane),
-        ("python-sextuple-nested-instance-", "python sextuple nested-namespace class-instance",
-         DEFAULT_PYTHON_SEXTUPLE_NESTED_NAMESPACE_CLASS_INSTANCE_ARTIFACT_DIR,
-         replay_application_python_sextuple_nested_namespace_class_instance_growth_plane_proof,
-         verify_application_python_sextuple_nested_namespace_class_instance_growth_plane),
-    )
-    for prefix, title, _directory, prove, _verify in proof_commands:
-        subject = f"{title} application-growth" if prefix else "application-growth-plane"
-        proof = sub.add_parser(prefix + "proof", help=f"run the registered {subject} proof")
-        proof.set_defaults(run_proof=prove)
+    for entry in commands:
+        subject = f"{entry.title} application-growth" if entry.prefix else "application-growth-plane"
+        proof = sub.add_parser(entry.prefix + "proof", help=f"run the registered {subject} proof")
+        proof.set_defaults(action=entry.prove)
 
-    sub.add_parser("register", help="register and prove the plane in the live ledger")
-    sub.add_parser("live-register", help="register and prove the live-registry plane")
-    sub.add_parser("registry-register", help="register and prove the registry-archive plane")
-    sub.add_parser("live-fetch-register", help="register and prove the live-fetch plane")
-    sub.add_parser("runtime-deps-register", help="register and prove the runtime-deps plane")
-    sub.add_parser("node-runtime-deps-register", help="register and prove the node runtime-deps plane")
-    sub.add_parser("node-default-export-register", help="register and prove the node default-export plane")
-    sub.add_parser(
-        "node-default-export-object-register",
-        help="register and prove the node default-export-object plane",
-    )
-    sub.add_parser(
-        "node-default-export-class-register",
-        help="register and prove the node default-export-class plane",
-    )
-    sub.add_parser(
-        "node-class-static-register",
-        help="register and prove the node class-static plane",
-    )
-    sub.add_parser(
-        "node-named-class-static-register",
-        help="register and prove the node named class-static plane",
-    )
-    sub.add_parser(
-        "node-named-class-instance-register",
-        help="register and prove the node named class-instance plane",
-    )
-    sub.add_parser(
-        "node-named-class-construct-register",
-        help="register and prove the node named class-construct plane",
-    )
-    sub.add_parser(
-        "python-class-instance-register",
-        help="register and prove the python class-instance plane",
-    )
-    sub.add_parser(
-        "python-class-static-register",
-        help="register and prove the python class-static plane",
-    )
-    sub.add_parser(
-        "python-nested-namespace-class-static-register",
-        help="register and prove the python nested-namespace class-static plane",
-    )
-    sub.add_parser(
-        "python-nested-namespace-class-instance-register",
-        help="register and prove the python nested-namespace class-instance plane",
-    )
-    sub.add_parser(
-        "python-deep-nested-instance-register",
-        help="register and prove the python deep nested-namespace class-instance plane",
-    )
-    sub.add_parser(
-        "python-nested-function-register",
-        help="register and prove the python nested-namespace function plane",
-    )
-    sub.add_parser(
-        "python-deep-nested-function-register",
-        help="register and prove the python deep nested-namespace function plane",
-    )
-    sub.add_parser(
-        "python-deep-nested-class-static-register",
-        help="register and prove the python deep nested-namespace class-static plane",
-    )
-    sub.add_parser(
-        "python-triple-nested-class-static-register",
-        help="register and prove the python triple nested-namespace class-static plane",
-    )
-    sub.add_parser(
-        "python-quadruple-nested-class-static-register",
-        help="register and prove the python quadruple nested-namespace class-static plane",
-    )
-    sub.add_parser(
-        "python-quintuple-nested-instance-register",
-        help="register and prove the python quintuple nested-namespace class-instance plane",
-    )
-    sub.add_parser(
-        "python-quintuple-nested-class-static-register",
-        help="register and prove the python quintuple nested-namespace class-static plane",
-    )
-    sub.add_parser(
-        "python-sextuple-nested-class-static-register",
-        help="register and prove the python sextuple nested-namespace class-static plane",
-    )
-    sub.add_parser(
-        "python-sextuple-nested-instance-register",
-        help="register and prove the python sextuple nested-namespace class-instance plane",
-    )
+    for entry in commands:
+        subject = f"{entry.title} plane" if entry.prefix else "plane in the live ledger"
+        register = sub.add_parser(entry.prefix + "register", help=f"register and prove the {subject}")
+        register.set_defaults(action=entry.register)
 
-    for prefix, title, directory, _prove, verify in proof_commands:
-        report = f"{title} growth" if prefix else "application-growth"
-        command = sub.add_parser(prefix + "verify", help=f"verify a sealed {report} report")
-        command.add_argument("--report-dir", type=Path, default=directory)
-        command.set_defaults(verify_report=verify)
+    for entry in commands:
+        report = f"{entry.title} growth" if entry.prefix else "application-growth"
+        verify = sub.add_parser(entry.prefix + "verify", help=f"verify a sealed {report} report")
+        verify.add_argument("--report-dir", type=Path, default=entry.directory)
+        verify.set_defaults(verify_report=entry.verify)
 
     args = parser.parse_args(argv)
     dispatched = _dispatch_synthetic_nested_instance_cli(str(args.command_name or ""))
@@ -16457,134 +16342,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             oracle={},
         )
         result = grow_application_task(task)
-    elif args.command_name == "plane":
-        result = run_application_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "live-plane":
-        result = run_application_live_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "registry-plane":
-        result = run_application_registry_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "live-fetch-plane":
-        result = run_application_live_fetch_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "runtime-deps-plane":
-        result = run_application_runtime_deps_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "node-runtime-deps-plane":
-        result = run_application_node_runtime_deps_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "node-default-export-plane":
-        result = globals()["run_application_node_default_export_growth_plane"](forage=not args.no_forage)
-    elif args.command_name == "node-default-export-object-plane":
-        result = globals()["run_application_node_default_export_object_growth_plane"](forage=not args.no_forage)
-    elif args.command_name == "node-default-export-class-plane":
-        result = globals()["run_application_node_default_export_class_growth_plane"](forage=not args.no_forage)
-    elif args.command_name == "node-class-static-plane":
-        result = run_application_node_class_static_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "node-named-class-static-plane":
-        result = run_application_node_named_class_static_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "node-named-class-instance-plane":
-        result = run_application_node_named_class_instance_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "node-named-class-construct-plane":
-        result = run_application_node_named_class_construct_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "python-class-instance-plane":
-        result = run_application_python_class_instance_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "python-class-static-plane":
-        result = run_application_python_class_static_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "python-nested-namespace-class-static-plane":
-        result = run_application_python_nested_namespace_class_static_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "python-nested-namespace-class-instance-plane":
-        result = run_application_python_nested_namespace_class_instance_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "python-deep-nested-instance-plane":
-        result = run_application_python_deep_nested_namespace_class_instance_growth_plane(
-            forage=not args.no_forage
-        )
-    elif args.command_name == "python-nested-function-plane":
-        result = run_application_python_nested_namespace_function_growth_plane(forage=not args.no_forage)
-    elif args.command_name == "python-deep-nested-function-plane":
-        result = run_application_python_deep_nested_namespace_function_growth_plane(
-            forage=not args.no_forage
-        )
-    elif args.command_name == "python-deep-nested-class-static-plane":
-        result = run_application_python_deep_nested_namespace_class_static_growth_plane(
-            forage=not args.no_forage
-        )
-    elif args.command_name == "python-triple-nested-class-static-plane":
-        result = run_application_python_triple_nested_namespace_class_static_growth_plane(
-            forage=not args.no_forage
-        )
-    elif args.command_name == "python-quadruple-nested-class-static-plane":
-        result = run_application_python_quadruple_nested_namespace_class_static_growth_plane(
-            forage=not args.no_forage
-        )
-    elif args.command_name == "python-quintuple-nested-instance-plane":
-        result = run_application_python_quintuple_nested_namespace_class_instance_growth_plane(
-            forage=not args.no_forage
-        )
-    elif args.command_name == "python-quintuple-nested-class-static-plane":
-        result = run_application_python_quintuple_nested_namespace_class_static_growth_plane(
-            forage=not args.no_forage
-        )
-    elif args.command_name == "python-sextuple-nested-class-static-plane":
-        result = run_application_python_sextuple_nested_namespace_class_static_growth_plane(
-            forage=not args.no_forage
-        )
-    elif args.command_name == "python-sextuple-nested-instance-plane":
-        result = run_application_python_sextuple_nested_namespace_class_instance_growth_plane(
-            forage=not args.no_forage
-        )
-    elif hasattr(args, "run_proof"):
-        result = args.run_proof()
-    elif args.command_name == "register":
-        result = register_application_growth_plane_capability()
-    elif args.command_name == "live-register":
-        result = register_application_live_growth_plane_capability()
-    elif args.command_name == "registry-register":
-        result = register_application_registry_growth_plane_capability()
-    elif args.command_name == "live-fetch-register":
-        result = register_application_live_fetch_growth_plane_capability()
-    elif args.command_name == "runtime-deps-register":
-        result = register_application_runtime_deps_growth_plane_capability()
-    elif args.command_name == "node-runtime-deps-register":
-        result = register_application_node_runtime_deps_growth_plane_capability()
-    elif args.command_name == "node-default-export-register":
-        result = globals()["register_application_node_default_export_growth_plane_capability"]()
-    elif args.command_name == "node-default-export-object-register":
-        result = globals()["register_application_node_default_export_object_growth_plane_capability"]()
-    elif args.command_name == "node-default-export-class-register":
-        result = globals()["register_application_node_default_export_class_growth_plane_capability"]()
-    elif args.command_name == "node-class-static-register":
-        result = register_application_node_class_static_growth_plane_capability()
-    elif args.command_name == "node-named-class-static-register":
-        result = register_application_node_named_class_static_growth_plane_capability()
-    elif args.command_name == "node-named-class-instance-register":
-        result = register_application_node_named_class_instance_growth_plane_capability()
-    elif args.command_name == "node-named-class-construct-register":
-        result = register_application_node_named_class_construct_growth_plane_capability()
-    elif args.command_name == "python-class-instance-register":
-        result = register_application_python_class_instance_growth_plane_capability()
-    elif args.command_name == "python-class-static-register":
-        result = register_application_python_class_static_growth_plane_capability()
-    elif args.command_name == "python-nested-namespace-class-static-register":
-        result = register_application_python_nested_namespace_class_static_growth_plane_capability()
-    elif args.command_name == "python-nested-namespace-class-instance-register":
-        result = register_application_python_nested_namespace_class_instance_growth_plane_capability()
-    elif args.command_name == "python-deep-nested-instance-register":
-        result = register_application_python_deep_nested_namespace_class_instance_growth_plane_capability()
-    elif args.command_name == "python-nested-function-register":
-        result = register_application_python_nested_namespace_function_growth_plane_capability()
-    elif args.command_name == "python-deep-nested-function-register":
-        result = register_application_python_deep_nested_namespace_function_growth_plane_capability()
-    elif args.command_name == "python-deep-nested-class-static-register":
-        result = register_application_python_deep_nested_namespace_class_static_growth_plane_capability()
-    elif args.command_name == "python-triple-nested-class-static-register":
-        result = register_application_python_triple_nested_namespace_class_static_growth_plane_capability()
-    elif args.command_name == "python-quadruple-nested-class-static-register":
-        result = register_application_python_quadruple_nested_namespace_class_static_growth_plane_capability()
-    elif args.command_name == "python-quintuple-nested-instance-register":
-        result = register_application_python_quintuple_nested_namespace_class_instance_growth_plane_capability()
-    elif args.command_name == "python-quintuple-nested-class-static-register":
-        result = register_application_python_quintuple_nested_namespace_class_static_growth_plane_capability()
-    elif args.command_name == "python-sextuple-nested-class-static-register":
-        result = register_application_python_sextuple_nested_namespace_class_static_growth_plane_capability()
-    elif args.command_name == "python-sextuple-nested-instance-register":
-        result = register_application_python_sextuple_nested_namespace_class_instance_growth_plane_capability()
+    elif hasattr(args, "run_plane"):
+        result = args.run_plane(forage=not args.no_forage)
+    elif hasattr(args, "action"):
+        result = args.action()
     else:
         result = args.verify_report(args.report_dir)
     print(json.dumps(result, indent=2, sort_keys=True, default=str))

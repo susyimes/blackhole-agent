@@ -18,7 +18,7 @@ from difflib import SequenceMatcher
 from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, TypeVar
 
 from blackhole_agent.file_guard import replace_file
 from blackhole_agent.process_capture import run_captured_process
@@ -35,6 +35,7 @@ _PYTEST_LAUNCH = re.compile(
     r"""(?:(?:"[^"]+"|'[^']+'|\S+)\s+-m\s+)?["']?(?:[^"'\s]+[/\\])?pytest(?:\.exe)?["']?(?=\s|$)""", re.I)
 _CHECKOUT_TIMEOUT = 15 * 60
 _BUNDLE_REF = "refs/blackhole-agent/replay/v1"
+_Item = TypeVar("_Item", str, int)
 
 
 def _project_path(name: str) -> bool:
@@ -160,8 +161,10 @@ retain_rejected_pytest_snapshot = retain_rejected_snapshot
 
 
 def _run_pytest(tree: Path, env: dict, python: Path | None, timeout: float, request: dict):
+    state = tree.parent / "state"
+    state.mkdir(exist_ok=True)
     env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree))),
-               BLACKHOLE_DURABLE_ROOT=str(tree.parent / "state"))
+               BLACKHOLE_DURABLE_ROOT=str(state))
     command = [str(python or sys.executable), "-I"]
     if python is None:
         # Legacy receipts use installed tools, without editable .pth files.
@@ -178,10 +181,15 @@ def _run_pytest(tree: Path, env: dict, python: Path | None, timeout: float, requ
 def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
              context: _CheckSelection | None = None, candidate_tree: str | None = None,
              deadline: float = float("inf"), watch_timeout: bool = False,
-             identify_tests: bool = False, test_order: list[str] | None = None) -> dict[str, Any]:
+             identify_tests: bool = False, test_order: list[str] | None = None,
+             predecessors: tuple[_CheckSelection, ...] = ()) -> dict[str, Any]:
     result = {"tree": candidate_tree, "cases": {}} if candidate_tree else {"commit": revision, "cases": {}}
     try:
         with _checkout(repo, revision, timeout, candidate_tree=candidate_tree, deadline=deadline) as (tree, env, python):
+            for selection in predecessors:
+                process = _run_recorded_check(tree, env, python, min(timeout, deadline - time.monotonic()), selection)
+                if process.returncode:
+                    raise ValueError(f"preceding {selection.tool} check exited {process.returncode} during replay")
             files = context.files if context else list(dict.fromkeys(row.partition("::")[0] for row in rows))
             available = [name for name in files if (tree / name).is_file() and (tree / name).resolve().is_relative_to(tree)]
             if context is not None and available != files:
@@ -194,6 +202,7 @@ def _observe(repo: Path, revision: str, rows: list[str], timeout: float, *,
                            filters=context.filters if context else (), contextual=context is not None,
                            watch_timeout=watch_timeout, test_order=test_order)
             output = tree.parent / "results.json"
+            output.unlink(missing_ok=True)
             try:
                 process = _run_pytest(tree, env, python, min(timeout, deadline - time.monotonic()), request)
             except subprocess.TimeoutExpired as exc:
@@ -562,6 +571,15 @@ def _deferred_selection(row: dict) -> _CheckSelection | None:
     return None
 
 
+def _run_recorded_check(tree: Path, env: dict, python: Path | None, timeout: float, selection: _CheckSelection):
+    if any(not (tree / name).resolve().is_relative_to(tree) for name in selection.files):
+        raise ValueError("recorded path resolves outside the candidate checkout")
+    args = [*selection.filters, "--", *selection.targets]
+    if selection.tool == "pytest":
+        return _run_pytest(tree, env, python, timeout, {"argv": args})
+    return _run_ruff(tree, env, python, timeout, args, read_output=_output_tail)
+
+
 def _run_deferred_checks(repo: Path, baseline: str, candidate: str, replays: list[dict], timeout: float) -> dict:
     checks = []
     for row in replays:
@@ -575,13 +593,7 @@ def _run_deferred_checks(repo: Path, baseline: str, candidate: str, replays: lis
         try:
             # A previous validator may have written files. Start each observation at the recorded tree.
             with _checkout(repo, baseline, timeout, candidate_tree=candidate) as (tree, env, python):
-                if any(not (tree / name).resolve().is_relative_to(tree) for name in selection.files):
-                    raise ValueError("recorded path resolves outside the candidate checkout")
-                args = [*selection.filters, "--", *selection.targets]
-                if selection.tool == "pytest":
-                    run = _run_pytest(tree, env, python, timeout, {"argv": args})
-                else:
-                    run = _run_ruff(tree, env, python, timeout, args, read_output=_output_tail)
+                run = _run_recorded_check(tree, env, python, timeout, selection)
                 result.update(exit_code=run.returncode, status="failed" if run.returncode else "passed",
                               stdout_tail=run.stdout, stderr_tail=run.stderr)
         except subprocess.TimeoutExpired as exc:
@@ -606,12 +618,25 @@ def _archived_call(checks, node):
     return None
 
 
-def _unbound_context(replays: list[dict], node: str = "") -> tuple[_CheckSelection, list[dict]]:
-    for row in replays:
-        if selection := _failed_pytest_selection(row):
-            checks = [{**row, "returncode": row["reproduced_exit_code"]}]
-            if not node or (node.partition("::")[0] in selection.files and _archived_call(checks, node)):
-                return selection, checks
+def _unbound_context(replays: list[dict], node: str = "", *, by_order: bool = False):
+    commands = [row for row in replays if row.get("command") != "controller:behavior-acceptance"]
+    fallback = None
+    for position, row in enumerate(commands):
+        selection = _failed_pytest_selection(row)
+        if not selection or (node and node.partition("::")[0] not in selection.files):
+            continue
+        checks = [{**row, "returncode": row["reproduced_exit_code"]}]
+        context = selection, checks, commands[:position + 1]
+        if not node or _archived_call(checks, node):
+            return context
+        if by_order:
+            cases, _ = _recorded_cases(checks, row, selection.files)
+            if any(name == node or name.startswith(node + " - ") for _, name in cases):
+                return context
+            if fallback is None:
+                fallback = context
+    if fallback is not None:
+        return fallback
     raise ValueError("no failed standalone pytest replay with supported test selectors in receipt")
 
 
@@ -684,7 +709,7 @@ def _verify_pytest_batch(repo: Path, baseline: str, tree: str, repair: str, repl
             "checks": checks, "cases": cases}
 
 
-def _removals(items: list[str], *, keep: str | None = None, grouped: bool = True):
+def _removals(items: list[_Item], *, keep: _Item | None = None, grouped: bool = True):
     removable = [item for item in items if item != keep]
     width = max(1, len(removable) // 2) if grouped else 1
     while width:
@@ -692,6 +717,22 @@ def _removals(items: list[str], *, keep: str | None = None, grouped: bool = True
             excluded = set(removable[start:start + width])
             yield [item for item in items if item not in excluded]
         width //= 2
+
+
+def _reduce_order(items: list[_Item], victim: _Item, verdict: Callable[[list[_Item]], str], *, grouped: bool = True):
+    """Keep the original order and require a passing control for each remaining predecessor."""
+    while True:
+        for subset in chain(([victim],), _removals(items, keep=victim, grouped=grouped)):
+            if subset == items:
+                continue
+            status = verdict(subset)
+            if status == "matched":
+                items = subset
+                break
+            if status != "passed":
+                return items, False
+        else:
+            return items, True
 
 
 def _isolate_changes(repo: Path, baseline: str, candidate: str, tree: str | None, node: str, row: str,
@@ -773,7 +814,7 @@ def _isolate_changes(repo: Path, baseline: str, candidate: str, tree: str | None
 
 
 def _isolate_context(node: str, selection: _CheckSelection, rows: list[tuple[str, str]],
-                     observe: Callable[..., dict], *, by_node: bool, original: dict) -> dict:
+                     observe: Callable[..., dict], *, by_node: bool, original: dict, commands: list[dict]) -> dict:
     """Minimize a reproduced failure with ordered tests or with whole modules."""
     victim, separator, case_name = node.partition("::")
     files = selection.files
@@ -789,6 +830,8 @@ def _isolate_context(node: str, selection: _CheckSelection, rows: list[tuple[str
     if not failure:
         if archived and phases and all(item["status"] == "passed" for item in phases):
             result["status"] = "not_reproduced"
+            if by_node and len(commands) > 1:
+                return _isolate_command_order(node, selection, original, observe, commands, full)
         return {**result, **({"error": full["error"]} if "error" in full else {})}
     phase, fingerprint = failure["phase"], failure["failure"]
     message = original.get((phase, node), {}).get("message")
@@ -822,22 +865,77 @@ def _isolate_context(node: str, selection: _CheckSelection, rows: list[tuple[str
             return result
         result[field] = prefix
 
-    while True:
-        witness = result[field]
-        # End with single removals so every remaining predecessor has a passing control.
-        for subset in chain(([victim],), _removals(witness, keep=victim, grouped=by_node)):
-            if subset == witness:
-                continue
-            observation = trial(subset)
-            if observation.get("nodeid") == node and observation.get("failure") == fingerprint:
-                result[field] = subset
-                break
-            if observation.get("nodeid") != node or observation.get("status") != "passed":
-                return result
-        else:
-            local, dependent = ("test_local", "order_dependent") if by_node else ("module_local", "cross_module")
-            result["status"] = local if witness == [victim] else dependent
-            return result
+    def verdict(subset):
+        observation = trial(subset)
+        if observation.get("nodeid") != node:
+            return "inconclusive"
+        return "matched" if observation.get("failure") == fingerprint else observation["status"]
+
+    witness, proved = _reduce_order(result[field], victim, verdict, grouped=by_node)
+    result[field] = witness
+    if proved:
+        local, dependent = ("test_local", "order_dependent") if by_node else ("module_local", "cross_module")
+        result["status"] = local if witness == [victim] else dependent
+    return result
+
+
+def _isolate_command_order(node: str, selection: _CheckSelection, original: dict,
+                           observe: Callable[..., dict], commands: list[dict], alone: dict) -> dict:
+    target = len(commands)
+    trials = []
+    result = {"nodeid": node, "status": "inconclusive", "trials": trials}
+    messages = {phase: row["message"] for (phase, name), row in original.items()
+                if name == node and row.get("message")}
+    if not messages:
+        return {**result, "error": "command isolation requires the archived failure phase and message"}
+    predecessors = {}
+    for index, row in enumerate(commands[:-1], 1):
+        if row.get("not_run"):
+            continue
+        check = _recorded_selection(row.get("command"))
+        if check is None or row.get("reproduced_exit_code") != 0 or row.get("ok") is False or row.get("timed_out"):
+            return {**result, "error": f"cannot reconstruct preceding validation command {index}"}
+        predecessors[index] = check
+
+    def outcome(run):
+        cases = [_case_observation(run, node, phase) for phase in ("setup", "call", "teardown")]
+        for case in cases:
+            if (case.get("failure") and case.get("message") == messages.get(case["phase"])
+                    and case.get("nodeid") == node and run.get("exit_code") == commands[-1]["reproduced_exit_code"]):
+                return case
+        if run.get("exit_code") == 0 and all(c.get("nodeid") == node and c["status"] == "passed" for c in cases):
+            return cases[1]
+        return {"status": "inconclusive", "error": run.get("error") or "the archived failure did not match"}
+
+    cache = {}
+
+    def trial(positions):
+        key = tuple(positions)
+        if key not in cache and len(cache) < 32:
+            run = alone if positions == [target] else observe(
+                [node], context=selection, predecessors=tuple(predecessors[i] for i in positions[:-1]))
+            cache[key] = {"positions": positions, **outcome(run)}
+            trials.append(cache[key])
+        return cache.get(key, {"status": "inconclusive"})
+
+    if trial([target])["status"] != "passed":
+        return {**result, "error": "the target validation did not pass on its own"}
+    positions = [*predecessors, target]
+    full = trial(positions)
+    if full["status"] == "passed":
+        return {**result, "status": "not_reproduced"}
+    if not (fingerprint := full.get("failure")):
+        return {**result, "error": full.get("error", "the original command sequence was inconclusive")}
+
+    def verdict(subset):
+        observed = trial(subset)
+        return "matched" if observed.get("failure") == fingerprint else observed["status"]
+
+    witness, proved = _reduce_order(positions, target, verdict)
+    if not proved:
+        return {**result, "error": "an omitted-command control did not establish necessity"}
+    return {**result, "status": "cross_command", "phase": full["phase"], "failure": fingerprint,
+            "positions": witness, "commands": [commands[i - 1]["command"] for i in witness]}
 
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "",
@@ -874,7 +972,7 @@ def _diagnose(repo: Path, record: dict, timeout: float, *, isolate_node: str, re
             return _run_deferred_checks(repo, target_id, candidate_tree, replays, timeout)
         if repair_commit:
             return _verify_pytest_batch(repo, target_id, candidate_tree, repair_commit, replays, timeout)
-        context, checks = _unbound_context(replays, change_node)
+        context, checks, commands = _unbound_context(replays, change_node or order_node, by_order=bool(order_node))
         candidate_id = target_id
     else:
         if isolate_node or order_node or repair_commit:
@@ -909,7 +1007,7 @@ def _diagnose(repo: Path, record: dict, timeout: float, *, isolate_node: str, re
         field = "test_order_isolation" if order_node else "module_isolation"
         bounded = partial(observe, deadline=time.monotonic() + timeout)
         isolation = _isolate_context(isolate_node or order_node, context, rows, bounded,
-                                     by_node=bool(order_node), original=original)
+                                     by_node=bool(order_node), original=original, commands=commands)
         return {**identity, "candidate": {"tree": candidate_tree}, "cases": [], field: isolation,
                 "ok": isolation["status"] not in {"inconclusive", "not_reproduced"}}
     candidate = None

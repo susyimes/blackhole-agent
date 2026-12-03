@@ -533,7 +533,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     replay_mode.add_argument("--isolate-pytest-modules", metavar="NODEID", default="",
                              help="reduce a reproduced Unbound test failure to its necessary pytest modules")
     replay_mode.add_argument("--isolate-pytest-order", metavar="NODEID", default="",
-                             help="find the preceding tests needed to reproduce an archived failure")
+                             help="find the preceding tests or validation commands needed to reproduce an archived failure")
     replay_mode.add_argument("--isolate-changes", metavar="NODEID", default="",
                              help="find the file changes sufficient to reproduce an archived pytest failure")
     replay_mode.add_argument("--verify-pytest-repair", metavar="COMMIT", default="",

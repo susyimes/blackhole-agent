@@ -867,6 +867,15 @@ keep both snapshots reachable across Git garbage collection using local
 `refs/blackhole-agent/rejected/` refs. The receipt lists the retained refs or records a retention
 error. Older receipts can be replayed while their Git objects are still available.
 
+Use `--isolate-pytest-order NODEID` when a test passes on its own. If the
+original pytest command also passes alone, replay tries the preceding successful
+pytest and Ruff commands in separate processes sharing one temporary checkout
+and durable state directory per trial. A `cross_command` result lists the commands
+in execution order. The `trials` show the archived phase and message recurring
+and the test passing when each prerequisite is omitted. Positions start at one
+among the submitted validation commands. An unsupported predecessor or a
+different failure leaves the attribution inconclusive.
+
 To investigate a rejected Unbound turn on another machine, export a Git bundle while the
 author's repository still has the recorded objects. Copy the bundle to a clone containing
 the baseline commit and run the same replay command there.
