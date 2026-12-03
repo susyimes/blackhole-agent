@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 
-from blackhole_agent.revision_checkout import disabled_git_filters, parse_worktrees
+from blackhole_agent.revision_checkout import disabled_git_filters, local_object_env, parse_worktrees
 from blackhole_agent.storage_budget import checkout_gaps, checkout_tree_inventory
 
 IndexEntries = tuple[Path, list[bytes]]
@@ -107,10 +107,7 @@ def _recover_worktree(worktree: Path, entries: list[bytes], wanted: set[str], re
 
 def repair_checkout_blobs(repo: Path, revision: str) -> dict:
     """Restore verified Git objects and identify any missing directory IDs or file paths."""
-    selectors = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_ATTR_SOURCE"}
-    env = {key: value for key, value in os.environ.items() if key not in selectors}
-    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
+    env = local_object_env()
     git = partial(_git, repo, env=env)
     commit = git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}").decode("ascii").strip()
     trees, missing = checkout_gaps(repo, commit, env)

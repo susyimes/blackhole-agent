@@ -97,6 +97,14 @@ def _restore_checkout_files(
         return headers.issubset(final) and all(record.startswith("# ") for record in final)
 
 
+def local_object_env() -> dict[str, str]:
+    """Read the named repository's local objects without replacements or lazy fetches."""
+    selectors = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_ATTR_SOURCE", "GIT_NAMESPACE"}
+    env = {key: value for key, value in os.environ.items() if key not in selectors}
+    return dict(env, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
+
+
 def disabled_git_filters(git: Callable[..., bytes], operation: str) -> list[str]:
     """Keep Git's built-in conversions and refuse files requiring an external driver."""
     try:

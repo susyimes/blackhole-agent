@@ -41140,7 +41140,7 @@
         "capability.goal-watchdog",
         "capability.synthesis-plane"
       ],
-      "description": "The goal-directed stack is proven on pristine checkouts, not just this worktree: git archive materializes the tracked source of HEAD into a temp directory, and the goal watchdog, the application plane, and the synthesis plane run there via PYTHONPATH isolation - imports, ledger, fixtures, persisted synthesized steps, and reports all resolve against the pristine tree. Two independent pristine checkouts must produce identical watchdog, application, and synthesis digests (cross-checkout determinism), so the full synthesize-plan cycle reproduces from tracked content alone, and a checkout whose ledger stamps domain.tool-routing red must flag routed-triage-record as drift with a non-zero exit - portability failures are reported, never rounded up. Reports are digest-sealed; verification recomputes the grade from the recorded checkout summaries and rejects tampered summaries and rounded-up grades.",
+      "description": "The portability check runs the goal watchdog, application and synthesis on independent copies of one Git commit. It compares the clean results and checks that marking domain.tool-routing red produces routed-triage-record drift. The sealed report records the source commit and can be regraded from the saved observations. The capability_portability CLI can also export the committed source and assets from a named revision.",
       "entry": "blackhole_agent.capability_portability:builtin_portability_plane",
       "id": "capability.portability-proof",
       "kind": "python",

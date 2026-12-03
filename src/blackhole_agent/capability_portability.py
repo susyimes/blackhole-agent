@@ -12,12 +12,13 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
-from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Mapping, Sequence
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any, BinaryIO, Iterator, Mapping, Sequence
 
 from blackhole_agent.capability_compounder import (
     atomic_write_json,
@@ -25,6 +26,7 @@ from blackhole_agent.capability_compounder import (
     utc_now_iso,
 )
 from blackhole_agent.durable_state import durable_read_path
+from blackhole_agent.revision_checkout import local_object_env
 
 SCHEMA_VERSION = 1
 
@@ -35,12 +37,9 @@ LATEST_POINTER = REPO_ROOT / DEFAULT_ARTIFACT_DIR / "latest-portability.json"
 ARCHIVE_PATHS = ("src", "tests", "capabilities", "schemas", "pyproject.toml")
 
 
-def _canonical(payload: Any) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
 def _digest(payload: Any) -> str:
-    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _native_path(path: Path) -> Path:
@@ -52,150 +51,133 @@ def _native_path(path: Path) -> Path:
     return Path(absolute)
 
 
-def _safe_member_parts(name: str) -> tuple[str, ...] | None:
-    """Relative path parts of an archive member, or None when unsafe."""
-
-    path = PurePosixPath(name)
-    parts = path.parts
-    if (
-        not parts
-        or path.is_absolute()
-        or "\\" in name
-        or any(part == ".." or ":" in part for part in parts)
-    ):
-        return None
-    return parts
-
-
-def _extract_archive(stream: BinaryIO, dest: Path) -> int:
-    """Stream Git's tar output with Unicode and long path support on Windows."""
-    root = _native_path(dest)
-    root.mkdir(parents=True, exist_ok=True)
-    if any(root.iterdir()):
-        raise FileExistsError("pristine checkout destination must be empty")
-    file_count = 0
-    with tarfile.open(fileobj=stream, mode="r|") as bundle:
-        while member := bundle.next():
-            # Forward-only readers on older Python versions still cache member headers.
-            bundle.members.clear()
-            parts = _safe_member_parts(member.name)
-            if parts is None or member.islnk() or member.issym():
-                raise ValueError(f"unsupported archive path or link: {member.name!r}")
-            if not (member.isdir() or member.isreg()):
-                raise ValueError(f"unsupported archive member: {member.name!r}")
-            # The root starts empty and archive links are rejected, so validated
-            # relative components cannot traverse a pre-existing symlink. Avoid
-            # resolving every member through the filesystem in large vendor trees.
-            target = root.joinpath(*parts)
-            if member.isdir():
-                os.makedirs(target, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            source = bundle.extractfile(member)
-            if source is None:
-                raise ValueError(f"archive member has no data: {member.name!r}")
-            with source, target.open("xb") as out:
-                shutil.copyfileobj(source, out)
-            if os.name != "nt":
-                os.chmod(target, member.mode & 0o777)
-            file_count += 1
-    return file_count
+def _tree_entries(listing: BinaryIO) -> Iterator[tuple[bytes, bytes, str]]:
+    tail = b""
+    while chunk := listing.read(65536):
+        *entries, tail = (tail + chunk).split(b"\0")
+        for entry in entries:
+            meta, raw = entry.split(b"\t", 1)
+            mode, _, oid = meta.split()
+            name = os.fsdecode(raw)
+            if "\\" in name or ":" in name or any(p in {"", ".", ".."} for p in name.split("/")):
+                raise ValueError(f"unsupported snapshot path: {name!r}")
+            yield mode, oid, name
+    if tail:
+        raise ValueError("incomplete Git tree listing")
 
 
-def checkout_pristine_source(dest: Path) -> dict[str, Any]:
-    """Materialize tracked HEAD and install the checkout after Git succeeds."""
-    root = _native_path(dest)
-    if root.exists() and (not root.is_dir() or any(root.iterdir())):
-        raise FileExistsError("pristine checkout destination must be empty")
+def _write_blob(stream: BinaryIO, oid: bytes, path: Path) -> None:
+    header = stream.readline(256).split()
+    if len(header) != 3 or header[:2] != [oid, b"blob"] or not header[2].isdigit():
+        raise ValueError(f"Git blob unavailable for {path.name!r}: {oid.decode()}")
+    remaining = int(header[2])
+    with path.open("xb") as out:
+        while remaining:
+            chunk = stream.read(min(262144, remaining))
+            if not chunk:
+                raise ValueError(f"incomplete Git blob {oid.decode()}")
+            out.write(chunk)
+            remaining -= len(chunk)
+    if stream.read(1) != b"\n":
+        raise ValueError(f"incomplete Git blob {oid.decode()}")
+
+
+def _export_tree(stage: Path, git: list[str], env: dict[str, str], commit: str) -> int:
+    count = 0
+    missing = set(ARCHIVE_PATHS)
+    # Spool both lists so Git can stream ahead without buffering a vendor tree in Python.
+    with tempfile.TemporaryFile() as listing, tempfile.TemporaryFile() as requests:
+        subprocess.run([*git, "ls-tree", "--full-tree", "-rtz", commit, "--", *ARCHIVE_PATHS],
+                       env=env, stdout=listing, check=True)
+        listing.seek(0)
+        for mode, oid, name in _tree_entries(listing):
+            missing.discard(name)
+            if mode in (b"040000", b"160000"):
+                (stage / name).mkdir()  # A gitlink is an uninitialized directory.
+            elif mode in (b"100644", b"100755"):
+                requests.write(oid + b"\n")
+                count += 1
+            else:
+                raise ValueError(f"unsupported snapshot mode {mode.decode()} for {name!r}")
+        if missing:
+            raise ValueError(f"missing snapshot paths: {', '.join(sorted(missing))}")
+        listing.seek(0)
+        requests.seek(0)
+        command = [*git, "cat-file", "--batch", "--buffer"]
+        with subprocess.Popen(command, env=env, stdin=requests, stdout=subprocess.PIPE) as blobs:
+            assert blobs.stdout is not None
+            for mode, oid, name in _tree_entries(listing):
+                if mode in (b"100644", b"100755"):
+                    target = stage / name
+                    _write_blob(blobs.stdout, oid, target)
+                    if mode == b"100755" and os.name != "nt":
+                        target.chmod(0o755)
+            if code := blobs.wait():
+                raise subprocess.CalledProcessError(code, command)
+    return count
+
+
+def checkout_pristine_source(dest: Path, *, repo: Path | None = None, revision: str = "HEAD") -> dict[str, Any]:
+    """Install raw blobs from one immutable commit, including archive-excluded inputs."""
+    root = _native_path(dest.parent) / dest.name
+    if os.path.lexists(root):
+        info = root.lstat()
+        linked = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        if linked or not stat.S_ISDIR(info.st_mode) or any(root.iterdir()):
+            raise FileExistsError("pristine checkout destination must be empty")
+    git = ["git", "-C", str(repo or REPO_ROOT)]
+    env = local_object_env()
+    commit = subprocess.check_output([*git, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"],
+                                     env=env).decode("ascii").strip()
     root.parent.mkdir(parents=True, exist_ok=True)
-    command = ["git", "archive", "HEAD", *ARCHIVE_PATHS]
-    with tempfile.TemporaryDirectory(prefix=".pristine-", dir=root.parent) as work, tempfile.TemporaryFile() as errors:
+    with tempfile.TemporaryDirectory(prefix=".pristine-", dir=root.parent) as work:
         stage = Path(work) / "tree"
-        with subprocess.Popen(command, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=errors) as archive:
-            assert archive.stdout is not None
-            try:
-                file_count = _extract_archive(archive.stdout, stage)
-                while archive.stdout.read(65536):  # Drain padding left after the end of the tar.
-                    pass
-            except tarfile.ReadError:
-                archive.stdout.close()
-                if archive.wait() == 0:
-                    raise
-            except BaseException:
-                archive.kill()
-                raise
-            if returncode := archive.wait():
-                errors.seek(0)
-                raise subprocess.CalledProcessError(returncode, command, stderr=errors.read())
+        stage.mkdir()
+        count = _export_tree(stage, git, env, commit)
         if root.exists():
             root.rmdir()
         stage.rename(root)
-    return {"dest": str(dest), "file_count": file_count}
+    return {"dest": str(dest), "file_count": count, "commit": commit}
 
 
-def _run_module(checkout: Path, module: str) -> dict[str, Any]:
-    """Run ``python -m <module> --run`` against a pristine checkout."""
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(checkout / "src")
-    completed = subprocess.run(
-        [sys.executable, "-m", module, "--run"],
-        cwd=str(checkout),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-    )
-    stdout = (completed.stdout or "").strip()
-    summary: dict[str, Any] = {}
-    if stdout:
-        try:
-            summary = json.loads(stdout)
-        except ValueError:
+def _module_summary(checkout: Path, plane: str, fields: tuple[str, ...], grade_fields: tuple[str, ...] = ()) -> dict:
+    src = checkout / "src"
+    package = src / "blackhole_agent"
+    module = f"capability_{plane}"
+    summary = {}
+    code = 1
+    # A release missing the implementation must not run the installed controller's copy.
+    if (package / "__init__.py").is_file() and (package / f"{module}.py").is_file():
+        run = subprocess.run([sys.executable, "-m", f"blackhole_agent.{module}", "--run"], cwd=checkout,
+                             env=dict(os.environ, PYTHONPATH=str(src), PYTHONIOENCODING="utf-8"),
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=180)
+        code = run.returncode
+        stdout = run.stdout.strip()
+        for output in (stdout, stdout.rpartition("\n")[2]):
             try:
-                summary = json.loads(stdout.splitlines()[-1])
+                parsed = json.loads(output)
             except ValueError:
-                summary = {}
-    return {"exit_code": completed.returncode, "summary": summary, "stderr_tail": (completed.stderr or "")[-300:]}
+                continue
+            if isinstance(parsed, dict):
+                summary = parsed
+                break
+    grade = summary.get(plane) or {}
+    return {"exit_code": code, "ok": bool(summary.get("ok")), **{key: summary.get(key) for key in fields},
+            **{key: grade.get(key) for key in grade_fields}}
 
 
 def _watchdog_summary(checkout: Path) -> dict[str, Any]:
-    result = _run_module(checkout, "blackhole_agent.capability_watchdog")
-    summary = result["summary"]
-    return {
-        "exit_code": result["exit_code"],
-        "ok": bool(summary.get("ok")),
-        "healthy_count": summary.get("healthy_count"),
-        "goal_count": summary.get("goal_count"),
-        "drifted_goals": sorted(summary.get("drifted_goals") or []),
-        "report_digest": summary.get("report_digest"),
-    }
+    result = _module_summary(checkout, "watchdog", ("healthy_count", "goal_count", "drifted_goals", "report_digest"))
+    result["drifted_goals"] = sorted(result["drifted_goals"] or [])
+    return result
 
 
 def _application_summary(checkout: Path) -> dict[str, Any]:
-    result = _run_module(checkout, "blackhole_agent.capability_application")
-    summary = result["summary"]
-    grade = summary.get("application") or {}
-    return {
-        "exit_code": result["exit_code"],
-        "ok": bool(summary.get("ok")),
-        "application_score": grade.get("application_score"),
-        "task_count": grade.get("task_count"),
-        "unsolvable_count": grade.get("unsolvable_count"),
-    }
+    return _module_summary(checkout, "application", (), ("application_score", "task_count", "unsolvable_count"))
 
 
 def _synthesis_summary(checkout: Path) -> dict[str, Any]:
-    result = _run_module(checkout, "blackhole_agent.capability_synthesis")
-    summary = result["summary"]
-    grade = summary.get("synthesis") or {}
-    return {
-        "exit_code": result["exit_code"],
-        "ok": bool(summary.get("ok")),
-        "synthesis_score": grade.get("synthesis_score"),
-        "task_count": grade.get("task_count"),
-        "report_digest": summary.get("report_digest"),
-    }
+    return _module_summary(checkout, "synthesis", ("report_digest",), ("synthesis_score", "task_count"))
 
 
 def _stamp_capability_red(checkout: Path, capability_id: str) -> None:
@@ -206,8 +188,8 @@ def _stamp_capability_red(checkout: Path, capability_id: str) -> None:
     ledger_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def run_portability_plane() -> dict[str, Any]:
-    """Prove the goal stack on pristine checkouts, plus a corrupted one."""
+def run_portability_plane(*, repo: Path | None = None, revision: str = "HEAD") -> dict[str, Any]:
+    """Run both clean trials and the drift control on one resolved release."""
 
     with tempfile.TemporaryDirectory(
         prefix="capability-portability-", dir=_native_path(Path(tempfile.gettempdir()))
@@ -217,87 +199,35 @@ def run_portability_plane() -> dict[str, Any]:
         checkout_b = base / "checkout-b"
         checkout_c = base / "checkout-c"
 
-        archive_a = checkout_pristine_source(checkout_a)
+        snapshot = checkout_pristine_source(checkout_a, repo=repo, revision=revision)
         shutil.copytree(checkout_a, checkout_b)
         shutil.copytree(checkout_a, checkout_c)
-        watchdog_a = _watchdog_summary(checkout_a)
-        application_a = _application_summary(checkout_a)
-        synthesis_a = _synthesis_summary(checkout_a)
-
-        watchdog_b = _watchdog_summary(checkout_b)
-        application_b = _application_summary(checkout_b)
-        synthesis_b = _synthesis_summary(checkout_b)
-
+        checkouts = {
+            name: {"watchdog": _watchdog_summary(path), "application": _application_summary(path),
+                   "synthesis": _synthesis_summary(path)}
+            for name, path in (("pristine_a", checkout_a), ("pristine_b", checkout_b))
+        }
+        checkouts["pristine_a"]["archive"] = snapshot
         _stamp_capability_red(checkout_c, "domain.tool-routing")
-        watchdog_c = _watchdog_summary(checkout_c)
-
-    pristine_ok = (
-        watchdog_a["ok"]
-        and watchdog_a["healthy_count"] == watchdog_a["goal_count"]
-        and application_a["ok"]
-        and application_a["application_score"] == 1.0
-        and application_a["unsolvable_count"] == 0
-        and synthesis_a["ok"]
-        and synthesis_a["synthesis_score"] == 1.0
-    )
-    cross_checkout_determinism = (
-        watchdog_a["report_digest"] == watchdog_b["report_digest"]
-        and application_a["application_score"] == application_b["application_score"]
-        and synthesis_a["report_digest"] == synthesis_b["report_digest"]
-    )
-    corruption_detected = (
-        not watchdog_c["ok"]
-        and watchdog_c["exit_code"] != 0
-        and watchdog_c["drifted_goals"] == ["routed-triage-record"]
-    )
-
-    checkouts = {
-        "pristine_a": {
-            "archive": archive_a,
-            "watchdog": watchdog_a,
-            "application": application_a,
-            "synthesis": synthesis_a,
-        },
-        "pristine_b": {"watchdog": watchdog_b, "application": application_b, "synthesis": synthesis_b},
-        "corrupted": {"watchdog": watchdog_c},
-    }
-    grade = {
-        "pristine_ok": pristine_ok,
-        "cross_checkout_determinism": cross_checkout_determinism,
-        "corruption_detected": corruption_detected,
-        "goal_count": watchdog_a["goal_count"],
-        "application_score": application_a["application_score"],
-        "synthesis_score": synthesis_a["synthesis_score"],
-    }
-    checkouts_digest = _digest(checkouts)
-    grade_digest = _digest(grade)
-    report_digest = hashlib.sha256(
-        f"portability:{checkouts_digest}:{grade_digest}".encode("utf-8")
-    ).hexdigest()
+        checkouts["corrupted"] = {"watchdog": _watchdog_summary(checkout_c)}
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "capability_portability_plane",
         "run_at": utc_now_iso(),
         "checkouts": checkouts,
-        "portability": grade,
-        "checkouts_digest": checkouts_digest,
-        "grade_digest": grade_digest,
-        "report_digest": report_digest,
-        "ok": pristine_ok and cross_checkout_determinism and corruption_detected,
+        **_grade_report(checkouts),
         "used_skill_route_discovery": legacy_pipeline_was_used(),
     }
 
 
-def write_portability_report(report: Mapping[str, Any], output_dir: Path) -> dict[str, Any]:
+def write_portability_report(report: Mapping[str, Any], output_dir: Path, *, repo: Path | None = None) -> dict[str, Any]:
     """Seal the portability report artifact and refresh the latest pointer."""
 
     output_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(output_dir / "report.json", dict(report))
-    if output_dir.parent == LATEST_POINTER.parent:
-        atomic_write_json(
-            LATEST_POINTER,
-            {"report_dir": output_dir.name, "report_digest": report.get("report_digest")},
-        )
+    pointer = (repo / DEFAULT_ARTIFACT_DIR / LATEST_POINTER.name) if repo is not None else LATEST_POINTER
+    if output_dir.resolve().parent == pointer.resolve().parent:
+        atomic_write_json(pointer, {"report_dir": output_dir.name, "report_digest": report.get("report_digest")})
     return {
         "ok": bool(report.get("ok")),
         "output_dir": str(output_dir),
@@ -306,20 +236,7 @@ def write_portability_report(report: Mapping[str, Any], output_dir: Path) -> dic
     }
 
 
-def verify_portability_report(report_dir: Path) -> dict[str, Any]:
-    """Recompute the grade and digest chain from recorded checkout summaries.
-
-    Verification is pure: it never re-materializes a checkout. A report
-    whose grade was rounded up, whose checkout summaries were edited, or
-    whose digest chain was tampered with fails verification.
-    """
-
-    report_path = report_dir / "report.json"
-    if not durable_read_path(report_path).exists():
-        return {"ok": False, "error": f"missing report.json in {report_dir}"}
-    report = json.loads(durable_read_path(report_path).read_text(encoding="utf-8"))
-    checkouts = report.get("checkouts") or {}
-
+def _grade_report(checkouts: Mapping[str, Any]) -> dict[str, Any]:
     pristine = checkouts.get("pristine_a") or {}
     pristine_b = checkouts.get("pristine_b") or {}
     corrupted = checkouts.get("corrupted") or {}
@@ -362,62 +279,47 @@ def verify_portability_report(report_dir: Path) -> dict[str, Any]:
     report_digest = hashlib.sha256(
         f"portability:{checkouts_digest}:{grade_digest}".encode("utf-8")
     ).hexdigest()
-    checks = {
-        "checkouts_digest": checkouts_digest == report.get("checkouts_digest"),
-        "grade_recomputed_matches": regraded == report.get("portability"),
-        "grade_digest": grade_digest == report.get("grade_digest"),
-        "report_digest": report_digest == report.get("report_digest"),
-        "ok_matches_grade": bool(report.get("ok"))
-        == (regraded["pristine_ok"] and regraded["cross_checkout_determinism"] and regraded["corruption_detected"]),
-    }
-    return {"ok": all(checks.values()), "checks": checks, "report_digest": report_digest}
+    return {"portability": regraded, "checkouts_digest": checkouts_digest, "grade_digest": grade_digest,
+            "report_digest": report_digest,
+            "ok": regraded["pristine_ok"] and regraded["cross_checkout_determinism"] and regraded["corruption_detected"]}
+
+
+def verify_portability_report(report_dir: Path) -> dict[str, Any]:
+    """Regrade the stored observations, including reports created before commit IDs were recorded."""
+    path = durable_read_path(report_dir / "report.json")
+    if not path.exists():
+        return {"ok": False, "error": f"missing report.json in {report_dir}"}
+    report = json.loads(path.read_bytes())
+    expected = _grade_report(report.get("checkouts") or {})
+    names = {"portability": "grade_recomputed_matches", "ok": "ok_matches_grade"}
+    checks = {names.get(key, key): value == report.get(key) for key, value in expected.items()}
+    return {"ok": all(checks.values()), "checks": checks, "report_digest": expected["report_digest"]}
 
 
 def builtin_portability_plane() -> dict[str, Any]:
-    """Registered proof for ``capability.portability-proof``.
-
-    Runs the plane (three pristine checkouts: two healthy + one corrupted),
-    seals and verifies the report, then falsifies two ways: a tampered
-    checkout summary and a rounded-up grade must fail verification.
-    """
-
-    import tempfile as _tempfile
-
+    """Run the three checkouts and verify their sealed results."""
     report = run_portability_plane()
     if not report["ok"]:
         return {"ok": False, "stage": "plane", "portability": report["portability"]}
 
     report_dir_raw = (os.environ.get("BLACKHOLE_PORTABILITY_REPORT_DIR") or "").strip()
-    if report_dir_raw:
-        out = Path(report_dir_raw)
-        out.mkdir(parents=True, exist_ok=True)
+    location = nullcontext(report_dir_raw) if report_dir_raw else tempfile.TemporaryDirectory(prefix="portability-proof-")
+    with location as directory:
+        out = Path(directory) if report_dir_raw else Path(directory) / "report"
         write_portability_report(report, out)
         verified = verify_portability_report(out)
         if not verified["ok"]:
             return {"ok": False, "stage": "verify", "checks": verified.get("checks")}
-        return {
-            "ok": not report["used_skill_route_discovery"],
-            "portability": report["portability"],
-            "report_digest": report["report_digest"],
-            "report_dir": str(out),
-            "used_skill_route_discovery": report["used_skill_route_discovery"],
-        }
-
-    with _tempfile.TemporaryDirectory(prefix="capability-portability-proof-") as tmp:
-        out = Path(tmp) / "report"
-        write_portability_report(report, out)
-        verified = verify_portability_report(out)
-        if not verified["ok"]:
-            return {"ok": False, "stage": "verify", "checks": verified.get("checks")}
-
-        # Falsifiability 1: edit a recorded checkout summary; verification must fail.
+        result = {key: report[key] for key in ("portability", "report_digest", "used_skill_route_discovery")}
+        result["ok"] = not result["used_skill_route_discovery"]
+        if report_dir_raw:
+            return {**result, "report_dir": str(out)}
         tampered = json.loads(durable_read_path(out / "report.json").read_text(encoding="utf-8"))
         tampered["checkouts"]["corrupted"]["watchdog"]["drifted_goals"] = []
         atomic_write_json(out / "report.json", tampered)
         if verify_portability_report(out)["ok"]:
             return {"ok": False, "stage": "tamper-falsification", "detail": "edited summary passed verification"}
 
-        # Falsifiability 2: round the grade up without touching summaries.
         rounded = json.loads(json.dumps(report))
         rounded["portability"]["corruption_detected"] = False
         rounded["ok"] = True
@@ -425,31 +327,32 @@ def builtin_portability_plane() -> dict[str, Any]:
         if verify_portability_report(out)["ok"]:
             return {"ok": False, "stage": "misgrade-falsification", "detail": "rounded grade passed verification"}
 
-    return {
-        "ok": not report["used_skill_route_discovery"],
-        "portability": report["portability"],
-        "report_digest": report["report_digest"],
-        "tamper_detected": True,
-        "misgrade_detected": True,
-        "used_skill_route_discovery": report["used_skill_route_discovery"],
-    }
+    return {**result, "tamper_detected": True, "misgrade_detected": True}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Capability portability proof")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--run", action="store_true", help="run the plane and seal a report artifact")
+    mode.add_argument("--export", type=Path, metavar="DIR", help="write committed source and assets into an empty directory")
     mode.add_argument("--verify", type=Path, help="verify a sealed report directory")
+    parser.add_argument("--repo", type=Path, default=REPO_ROOT, help="source Git repository for export or run")
+    parser.add_argument("--revision", default="HEAD", help="commit, tag or branch to export or run (default: HEAD)")
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args(argv)
 
-    if args.run:
-        report = run_portability_plane()
-        stamp = report["run_at"].replace(":", "").replace("-", "")
-        out = args.output_dir or (REPO_ROOT / DEFAULT_ARTIFACT_DIR / stamp)
-        summary = write_portability_report(report, out)
-    else:
-        summary = verify_portability_report(args.verify)
+    try:
+        if args.export is not None:
+            summary = {"ok": True, **checkout_pristine_source(args.export, repo=args.repo, revision=args.revision)}
+        elif args.run:
+            report = run_portability_plane(repo=args.repo, revision=args.revision)
+            stamp = report["run_at"].replace(":", "").replace("-", "")
+            out = args.output_dir or (args.repo / DEFAULT_ARTIFACT_DIR / stamp)
+            summary = write_portability_report(report, out, repo=args.repo)
+        else:
+            summary = verify_portability_report(args.verify)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        summary = {"ok": False, "error": str(error)}
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0 if summary.get("ok") else 1
 

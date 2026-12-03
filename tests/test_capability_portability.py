@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import io
+import json
 import os
-import tarfile
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from blackhole_agent.capability_portability import (
-    _extract_archive,
     _stamp_capability_red,
+    _tree_entries,
     _watchdog_summary,
     builtin_portability_plane,
     checkout_pristine_source,
@@ -23,46 +23,42 @@ from blackhole_agent.capability_portability import (
 
 
 @pytest.mark.parametrize("name", ["../outside", "/outside", "C:/outside", "C:outside", "a\\..\\outside", "a:stream"])
-def test_checkout_rejects_escaping_archive_members(tmp_path: Path, name: str) -> None:
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as archive:
-        info = tarfile.TarInfo(name)
-        info.size = 4
-        archive.addfile(info, io.BytesIO(b"data"))
-    buffer.seek(0)
-    with pytest.raises(ValueError, match="unsupported archive path"):
-        _extract_archive(buffer, tmp_path / "checkout")
-    assert not (tmp_path / "outside").exists()
+def test_checkout_rejects_escaping_paths(name: str) -> None:
+    with pytest.raises(ValueError, match="unsupported snapshot path"):
+        list(_tree_entries(io.BytesIO(b"100644 blob id\t" + name.encode() + b"\0")))
 
 
-def test_checkout_refuses_existing_content_and_archive_links(tmp_path: Path) -> None:
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as archive:
-        info = tarfile.TarInfo("link")
-        info.type = tarfile.SYMTYPE
-        info.linkname = "../outside"
-        archive.addfile(info)
-    buffer.seek(0)
-    with pytest.raises(ValueError, match="unsupported archive path or link"):
-        _extract_archive(buffer, tmp_path / "checkout")
-    marker = tmp_path / "checkout" / "keep.txt"
-    marker.write_text("keep", encoding="utf-8")
+def test_committed_modes_and_incomplete_export(tmp_path: Path) -> None:
+    def git(*args, data=None):
+        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                                        "-c", "commit.gpgsign=false", *args], cwd=tmp_path, input=data).decode().strip()
+
+    def commit():
+        return git("commit-tree", git("write-tree", "--missing-ok"), "-m", "snapshot")
+
+    git("init", "-q")
+    blob = git("hash-object", "-w", "--stdin", data=b"exit 0\n")
+    for name in ("pyproject.toml", "schemas/input", "tests/case", "capabilities/rule", "src/run"):
+        mode = "100755" if name == "src/run" else "100644"
+        git("update-index", "--add", "--cacheinfo", mode, blob, name)
+    git("update-index", "--add", "--cacheinfo", "160000", commit(), "src/submodule")
+    dest = tmp_path / "export"
+    checkout_pristine_source(dest, repo=tmp_path, revision=commit())
+    assert list((dest / "src/submodule").iterdir()) == []
+    assert (dest / "src/run").read_bytes() == b"exit 0\n"
+    assert _watchdog_summary(dest)["exit_code"] != 0
+    if os.name != "nt":
+        assert (dest / "src/run").stat().st_mode & 0o777 == 0o755
     with pytest.raises(FileExistsError, match="must be empty"):
-        _extract_archive(buffer, marker.parent)
-    assert marker.read_text(encoding="utf-8") == "keep"
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable bit")
-def test_checkout_preserves_executable_files(tmp_path: Path) -> None:
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as archive:
-        info = tarfile.TarInfo("run.sh")
-        info.mode = 0o755
-        info.size = 7
-        archive.addfile(info, io.BytesIO(b"exit 0\n"))
-    buffer.seek(0)
-    _extract_archive(buffer, tmp_path / "checkout")
-    assert (tmp_path / "checkout" / "run.sh").stat().st_mode & 0o777 == 0o755
+        checkout_pristine_source(dest, repo=tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    for mode, oid, reason in (("120000", blob, "unsupported snapshot mode"),
+                              ("100644", git("hash-object", "--stdin", data=b"unavailable\n"), "blob unavailable")):
+        git("update-index", "--add", "--cacheinfo", mode, oid, "tests/unavailable")
+        with pytest.raises(ValueError, match=reason):
+            checkout_pristine_source(empty, repo=tmp_path, revision=commit())
+        assert list(empty.iterdir()) == []
 
 
 def test_pristine_checkout_contains_tracked_source(tmp_path: Path) -> None:

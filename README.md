@@ -772,6 +772,17 @@ One run can write:
 
 ## Development
 
+To run a tool from an earlier release, export its source and assets into an empty directory.
+
+```bash
+uv run python -m blackhole_agent.capability_portability --repo . --revision v1.0 --export ../release-source
+```
+
+The JSON receipt identifies the resolved commit and file count. The export contains the
+committed bytes under `src`, `tests`, `capabilities`, `schemas` and `pyproject.toml`,
+including inputs marked `export-ignore` or `export-subst`. Use `--run` with the same
+revision to run the goal-stack portability check. Its sealed report records that commit.
+
 Run tests:
 
 ```bash
