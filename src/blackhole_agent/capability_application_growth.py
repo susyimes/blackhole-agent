@@ -1298,22 +1298,31 @@ def verify_application_growth_plane(report_dir: Path, *, repo_root: Path = REPO_
     }
 
 
+def _check_growth_report(
+    report_dir: Path, run: Callable[[Path], dict[str, Any]], verify: Callable[[Path], dict[str, Any]], winner_grade: str,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Verify the saved growth report, then check that changing its winner grade is rejected."""
+    plane = run(report_dir)
+    if not plane.get("ok"):
+        return plane, {"ok": False}, False
+    verification = verify(report_dir)
+    path = report_dir / "plane-report.json"
+    report = json.loads(path.read_text(encoding="utf-8"))
+    report["grade"][winner_grade] = False
+    path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+    return plane, verification, not verify(report_dir)["ok"]
+
+
 def builtin_application_growth_plane_proof() -> dict[str, Any]:
     """Registered proof: unplannable tasks grow through forage matching."""
 
     catalog = load_apply_catalog()
     scenarios = _scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-application-growth-proof-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_growth_plane(report_dir)
-        verification = verify_application_growth_plane(report_dir) if plane.get("ok") else {"ok": False}
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_forage_rotate"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_growth_plane(report_dir)["ok"]
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_growth_plane,
+            verify_application_growth_plane, "grow_winner_is_forage_rotate",
+        )
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -1690,16 +1699,10 @@ def builtin_application_live_growth_plane_proof() -> dict[str, Any]:
     catalog = load_live_apply_catalog()
     scenarios = _live_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-application-live-growth-proof-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_live_growth_plane(report_dir)
-        verification = verify_application_live_growth_plane(report_dir) if plane.get("ok") else {"ok": False}
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_forage_rotate"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_live_growth_plane(report_dir)["ok"]
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_live_growth_plane,
+            verify_application_live_growth_plane, "grow_winner_is_forage_rotate",
+        )
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -2081,16 +2084,10 @@ def builtin_application_registry_growth_plane_proof() -> dict[str, Any]:
     catalog = load_registry_apply_catalog()
     scenarios = _registry_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-application-registry-growth-proof-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_registry_growth_plane(report_dir)
-        verification = verify_application_registry_growth_plane(report_dir) if plane.get("ok") else {"ok": False}
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_marked"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_registry_growth_plane(report_dir)["ok"]
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_registry_growth_plane,
+            verify_application_registry_growth_plane, "grow_winner_is_marked",
+        )
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -2511,18 +2508,10 @@ def builtin_application_live_fetch_growth_plane_proof() -> dict[str, Any]:
     catalog = load_live_fetch_apply_catalog()
     scenarios = _live_fetch_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-application-live-fetch-growth-proof-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_live_fetch_growth_plane(report_dir)
-        verification = (
-            verify_application_live_fetch_growth_plane(report_dir) if plane.get("ok") else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_live_fetch_growth_plane,
+            verify_application_live_fetch_growth_plane, "grow_winner_is_titlecase",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_titlecase"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_live_fetch_growth_plane(report_dir)["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -3057,18 +3046,10 @@ def builtin_application_runtime_deps_growth_plane_proof() -> dict[str, Any]:
     catalog = load_runtime_deps_apply_catalog()
     scenarios = _runtime_deps_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-application-runtime-deps-proof-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_runtime_deps_growth_plane(report_dir)
-        verification = (
-            verify_application_runtime_deps_growth_plane(report_dir) if plane.get("ok") else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_runtime_deps_growth_plane,
+            verify_application_runtime_deps_growth_plane, "grow_winner_is_python_slugify",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_python_slugify"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_runtime_deps_growth_plane(report_dir)["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -3499,18 +3480,10 @@ def builtin_application_node_runtime_deps_growth_plane_proof() -> dict[str, Any]
     catalog = load_node_runtime_deps_apply_catalog()
     scenarios = _node_runtime_deps_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-application-node-runtime-deps-proof-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_node_runtime_deps_growth_plane(report_dir)
-        verification = (
-            verify_application_node_runtime_deps_growth_plane(report_dir) if plane.get("ok") else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_node_runtime_deps_growth_plane,
+            verify_application_node_runtime_deps_growth_plane, "grow_winner_is_snake_case",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_snake_case"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_node_runtime_deps_growth_plane(report_dir)["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -4699,20 +4672,10 @@ def builtin_application_node_class_static_growth_plane_proof() -> dict[str, Any]
     catalog = load_node_class_static_apply_catalog()
     scenarios = _node_class_static_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-application-node-class-static-proof-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_node_class_static_growth_plane(report_dir)
-        verification = (
-            verify_application_node_class_static_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_node_class_static_growth_plane,
+            verify_application_node_class_static_growth_plane, "grow_winner_is_spark_md5",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_spark_md5"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_node_class_static_growth_plane(report_dir)["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -5169,20 +5132,10 @@ def builtin_application_node_named_class_static_growth_plane_proof() -> dict[str
     catalog = load_node_named_class_static_apply_catalog()
     scenarios = _node_named_class_static_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-application-node-named-class-static-proof-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_node_named_class_static_growth_plane(report_dir)
-        verification = (
-            verify_application_node_named_class_static_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_node_named_class_static_growth_plane,
+            verify_application_node_named_class_static_growth_plane, "grow_winner_is_ip_address",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_ip_address"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_node_named_class_static_growth_plane(report_dir)["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -5640,20 +5593,10 @@ def builtin_application_node_named_class_instance_growth_plane_proof() -> dict[s
     catalog = load_node_named_class_instance_apply_catalog()
     scenarios = _node_named_class_instance_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-application-node-named-class-instance-proof-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_node_named_class_instance_growth_plane(report_dir)
-        verification = (
-            verify_application_node_named_class_instance_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_node_named_class_instance_growth_plane,
+            verify_application_node_named_class_instance_growth_plane, "grow_winner_is_fast_xml_parser",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_fast_xml_parser"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_node_named_class_instance_growth_plane(report_dir)["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -6138,20 +6081,10 @@ def builtin_application_node_named_class_construct_growth_plane_proof() -> dict[
     catalog = load_node_named_class_construct_apply_catalog()
     scenarios = _node_named_class_construct_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-named-class-construct-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_node_named_class_construct_growth_plane(report_dir)
-        verification = (
-            verify_application_node_named_class_construct_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_node_named_class_construct_growth_plane,
+            verify_application_node_named_class_construct_growth_plane, "grow_winner_is_eta",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_eta"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_node_named_class_construct_growth_plane(report_dir)["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -6634,20 +6567,10 @@ def builtin_application_python_class_instance_growth_plane_proof() -> dict[str, 
     catalog = load_python_class_instance_apply_catalog()
     scenarios = _python_class_instance_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-class-instance-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_class_instance_growth_plane(report_dir)
-        verification = (
-            verify_application_python_class_instance_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_class_instance_growth_plane,
+            verify_application_python_class_instance_growth_plane, "grow_winner_is_markdown_it_py",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_markdown_it_py"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_class_instance_growth_plane(report_dir)["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -7127,20 +7050,10 @@ def builtin_application_python_class_static_growth_plane_proof() -> dict[str, An
     catalog = load_python_class_static_apply_catalog()
     scenarios = _python_class_static_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-class-static-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_class_static_growth_plane(report_dir)
-        verification = (
-            verify_application_python_class_static_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_class_static_growth_plane,
+            verify_application_python_class_static_growth_plane, "grow_winner_is_marko",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_marko"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_class_static_growth_plane(report_dir)["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -7645,22 +7558,10 @@ def builtin_application_python_nested_namespace_class_static_growth_plane_proof(
     catalog = load_python_nested_namespace_class_static_apply_catalog()
     scenarios = _python_nested_namespace_class_static_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-nested-ns-class-static-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_nested_namespace_class_static_growth_plane(report_dir)
-        verification = (
-            verify_application_python_nested_namespace_class_static_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_nested_namespace_class_static_growth_plane,
+            verify_application_python_nested_namespace_class_static_growth_plane, "grow_winner_is_tomlkit",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_tomlkit"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_nested_namespace_class_static_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -8180,22 +8081,10 @@ def builtin_application_python_nested_namespace_class_instance_growth_plane_proo
     catalog = load_python_nested_namespace_class_instance_apply_catalog()
     scenarios = _python_nested_namespace_class_instance_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-nested-ns-class-instance-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_nested_namespace_class_instance_growth_plane(report_dir)
-        verification = (
-            verify_application_python_nested_namespace_class_instance_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_nested_namespace_class_instance_growth_plane,
+            verify_application_python_nested_namespace_class_instance_growth_plane, "grow_winner_is_mako",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_mako"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_nested_namespace_class_instance_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -8725,22 +8614,10 @@ def builtin_application_python_deep_nested_namespace_class_instance_growth_plane
     catalog = load_python_deep_nested_namespace_class_instance_apply_catalog()
     scenarios = _python_deep_nested_namespace_class_instance_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-deep-nested-ns-class-instance-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_deep_nested_namespace_class_instance_growth_plane(report_dir)
-        verification = (
-            verify_application_python_deep_nested_namespace_class_instance_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_deep_nested_namespace_class_instance_growth_plane,
+            verify_application_python_deep_nested_namespace_class_instance_growth_plane, "grow_winner_is_html5lib",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_html5lib"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_deep_nested_namespace_class_instance_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -9295,22 +9172,10 @@ def builtin_application_python_nested_namespace_function_growth_plane_proof() ->
     catalog = load_python_nested_namespace_function_apply_catalog()
     scenarios = _python_nested_namespace_function_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-nested-ns-function-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_nested_namespace_function_growth_plane(report_dir)
-        verification = (
-            verify_application_python_nested_namespace_function_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_nested_namespace_function_growth_plane,
+            verify_application_python_nested_namespace_function_growth_plane, "grow_winner_is_packaging",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_packaging"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_nested_namespace_function_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -9873,22 +9738,10 @@ def builtin_application_python_deep_nested_namespace_function_growth_plane_proof
     catalog = load_python_deep_nested_namespace_function_apply_catalog()
     scenarios = _python_deep_nested_namespace_function_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-deep-nested-ns-function-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_deep_nested_namespace_function_growth_plane(report_dir)
-        verification = (
-            verify_application_python_deep_nested_namespace_function_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_deep_nested_namespace_function_growth_plane,
+            verify_application_python_deep_nested_namespace_function_growth_plane, "grow_winner_is_python_stdnum",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_python_stdnum"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_deep_nested_namespace_function_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -10461,22 +10314,10 @@ def builtin_application_python_deep_nested_namespace_class_static_growth_plane_p
     catalog = load_python_deep_nested_namespace_class_static_apply_catalog()
     scenarios = _python_deep_nested_namespace_class_static_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-deep-nested-ns-class-static-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_deep_nested_namespace_class_static_growth_plane(report_dir)
-        verification = (
-            verify_application_python_deep_nested_namespace_class_static_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_deep_nested_namespace_class_static_growth_plane,
+            verify_application_python_deep_nested_namespace_class_static_growth_plane, "grow_winner_is_isbnlib",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_isbnlib"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_deep_nested_namespace_class_static_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -11063,22 +10904,10 @@ def builtin_application_python_triple_nested_namespace_class_static_growth_plane
     catalog = load_python_triple_nested_namespace_class_static_apply_catalog()
     scenarios = _python_triple_nested_namespace_class_static_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-triple-nested-ns-class-static-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_triple_nested_namespace_class_static_growth_plane(report_dir)
-        verification = (
-            verify_application_python_triple_nested_namespace_class_static_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_triple_nested_namespace_class_static_growth_plane,
+            verify_application_python_triple_nested_namespace_class_static_growth_plane, "grow_winner_is_docutils",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_docutils"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_triple_nested_namespace_class_static_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -11684,22 +11513,10 @@ def builtin_application_python_quadruple_nested_namespace_class_static_growth_pl
     catalog = load_python_quadruple_nested_namespace_class_static_apply_catalog()
     scenarios = _python_quadruple_nested_namespace_class_static_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-quadruple-nested-ns-class-static-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_quadruple_nested_namespace_class_static_growth_plane(report_dir)
-        verification = (
-            verify_application_python_quadruple_nested_namespace_class_static_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_quadruple_nested_namespace_class_static_growth_plane,
+            verify_application_python_quadruple_nested_namespace_class_static_growth_plane, "grow_winner_is_django",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_django"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_quadruple_nested_namespace_class_static_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -12314,22 +12131,10 @@ def builtin_application_python_quintuple_nested_namespace_class_instance_growth_
     catalog = load_python_quintuple_nested_namespace_class_instance_apply_catalog()
     scenarios = _python_quintuple_nested_namespace_class_instance_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-quintuple-nested-ns-class-instance-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_quintuple_nested_namespace_class_instance_growth_plane(report_dir)
-        verification = (
-            verify_application_python_quintuple_nested_namespace_class_instance_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_quintuple_nested_namespace_class_instance_growth_plane,
+            verify_application_python_quintuple_nested_namespace_class_instance_growth_plane, "grow_winner_is_oauthlib",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_oauthlib"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_quintuple_nested_namespace_class_instance_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -12946,22 +12751,10 @@ def builtin_application_python_quintuple_nested_namespace_class_static_growth_pl
     catalog = load_python_quintuple_nested_namespace_class_static_apply_catalog()
     scenarios = _python_quintuple_nested_namespace_class_static_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-quintuple-nested-ns-class-static-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_quintuple_nested_namespace_class_static_growth_plane(report_dir)
-        verification = (
-            verify_application_python_quintuple_nested_namespace_class_static_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_quintuple_nested_namespace_class_static_growth_plane,
+            verify_application_python_quintuple_nested_namespace_class_static_growth_plane, "grow_winner_is_virtualenv",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_virtualenv"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_quintuple_nested_namespace_class_static_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -13579,22 +13372,10 @@ def builtin_application_python_sextuple_nested_namespace_class_static_growth_pla
     catalog = load_python_sextuple_nested_namespace_class_static_apply_catalog()
     scenarios = _python_sextuple_nested_namespace_class_static_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="blackhole-python-sextuple-nested-ns-class-static-plane-") as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_sextuple_nested_namespace_class_static_growth_plane(report_dir)
-        verification = (
-            verify_application_python_sextuple_nested_namespace_class_static_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_sextuple_nested_namespace_class_static_growth_plane,
+            verify_application_python_sextuple_nested_namespace_class_static_growth_plane, "grow_winner_is_google_ads",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_google_ads"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_sextuple_nested_namespace_class_static_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),
@@ -14182,22 +13963,11 @@ def builtin_application_python_sextuple_nested_namespace_class_instance_growth_p
     catalog = load_python_sextuple_nested_namespace_class_instance_apply_catalog()
     scenarios = _python_sextuple_nested_namespace_class_instance_scenario_grades(catalog)
     with tempfile.TemporaryDirectory(prefix="bh-s6i-plane-", ignore_cleanup_errors=True) as tmp:
-        report_dir = Path(tmp) / "report"
-        plane = run_application_python_sextuple_nested_namespace_class_instance_growth_plane(report_dir)
-        verification = (
-            verify_application_python_sextuple_nested_namespace_class_instance_growth_plane(report_dir)
-            if plane.get("ok")
-            else {"ok": False}
+        plane, verification, tampered_rejected = _check_growth_report(
+            Path(tmp) / "report", run_application_python_sextuple_nested_namespace_class_instance_growth_plane,
+            verify_application_python_sextuple_nested_namespace_class_instance_growth_plane,
+            "grow_winner_is_apache_airflow_providers_amazon",
         )
-        tampered_rejected = False
-        if plane.get("ok"):
-            report_path = report_dir / "plane-report.json"
-            tampered = json.loads(report_path.read_text(encoding="utf-8"))
-            tampered["grade"]["grow_winner_is_apache_airflow_providers_amazon"] = False
-            report_path.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
-            tampered_rejected = not verify_application_python_sextuple_nested_namespace_class_instance_growth_plane(
-                report_dir
-            )["ok"]
 
     verdicts = {
         "already_solvable_skips_forage": bool((plane.get("grade") or {}).get("already_solvable_skips_forage")),

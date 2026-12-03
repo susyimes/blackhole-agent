@@ -866,7 +866,15 @@ To investigate a rejected promotion after its worktree has been removed, replay 
 uv run --extra dev python -m blackhole_agent.suite_shards --repo . --replay-promotion path/to/supervisor-pass.json
 ```
 
-The command reads failed test cases and module collection errors from the pre-merge pytest summary.
+For a post-merge health failure, replay uses the successful pre-merge command list to recover
+the checks the supervisor never reached. It runs the sequence in order in two private checkouts,
+one at the original target and one at the fast-forward candidate. Each command has its recorded
+post-merge result and both replay results, including exit codes and output. Each checkout stops
+at its first failure. Replay exits zero when it obtains a target verdict and every candidate check
+passes. It reports an error for inconsistent receipts and unsupported commands. Tests that launch
+other executables can produce different results depending on the replay host's `PATH`.
+
+For a pre-merge pytest failure, the command reads failed test cases and module collection errors from the summary.
 Both Git objects must still be available. Replay checks them out into temporary local clones.
 A revision with `uv.lock` uses a private environment synced from that lock with its default
 dependency groups and all extras. Setup errors are reported without falling back to installed tools.

@@ -374,6 +374,13 @@ def _recorded_selection(command: str) -> _CheckSelection | None:
         args = list(lexer)
     except ValueError:
         return None
+    return _tool_selection(args)
+
+
+def _tool_selection(args: list[str], *, discovery: bool = False) -> _CheckSelection | None:
+    """Interpret an argv vector. Supervisor checks may rely on configured pytest discovery."""
+    if not isinstance(args, list) or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in args):
+        return None
     if args[:2] == ["uv", "run"]:
         args = args[2:]
     if args[1:2] == ["-m"] and re.fullmatch(
@@ -422,14 +429,15 @@ def _recorded_selection(command: str) -> _CheckSelection | None:
         path = path.replace("\\", "/")
         path = "." if path == "./" else path.removeprefix("./")
         if tool == "pytest":
-            if not _relative_test_file(path) or (separator and not node):
+            directory = discovery and not separator and (path == "." or _project_path(path.removesuffix("/")))
+            if not (directory or _relative_test_file(path)) or (separator and not node):
                 return None
         elif separator or (path != "." and not _project_path(path.removesuffix("/"))):
             return None
         targets.append(path + separator + node)
     if tool == "ruff" and not targets:
         targets.append(".")
-    return _CheckSelection(tool, tuple(targets), tuple(filters)) if targets else None
+    return _CheckSelection(tool, tuple(targets), tuple(filters)) if targets or discovery else None
 
 
 def _pytest_selection(command: str) -> _CheckSelection | None:
@@ -580,6 +588,17 @@ def _run_recorded_check(tree: Path, env: dict, python: Path | None, timeout: flo
     return _run_ruff(tree, env, python, timeout, args, read_output=_output_tail)
 
 
+def _check_outcome(snapshot: tuple[Path, dict, Path | None], timeout: float, selection: _CheckSelection) -> dict:
+    run = _run_recorded_check(*snapshot, timeout, selection)
+    return {"status": "failed" if run.returncode else "passed", "exit_code": run.returncode,
+            "stdout_tail": run.stdout, "stderr_tail": run.stderr}
+
+
+def _check_error(exc: Exception) -> dict:
+    return {"status": "timed_out" if isinstance(exc, subprocess.TimeoutExpired) else "unavailable",
+            "exit_code": None, "error": _error_detail(exc)}
+
+
 def _run_deferred_checks(repo: Path, baseline: str, candidate: str, replays: list[dict], timeout: float) -> dict:
     checks = []
     for row in replays:
@@ -592,17 +611,69 @@ def _run_deferred_checks(repo: Path, baseline: str, candidate: str, replays: lis
             continue
         try:
             # A previous validator may have written files. Start each observation at the recorded tree.
-            with _checkout(repo, baseline, timeout, candidate_tree=candidate) as (tree, env, python):
-                run = _run_recorded_check(tree, env, python, timeout, selection)
-                result.update(exit_code=run.returncode, status="failed" if run.returncode else "passed",
-                              stdout_tail=run.stdout, stderr_tail=run.stderr)
-        except subprocess.TimeoutExpired as exc:
-            result.update(status="timed_out", error=_error_detail(exc))
+            with _checkout(repo, baseline, timeout, candidate_tree=candidate) as snapshot:
+                result.update(_check_outcome(snapshot, timeout, selection))
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            result.update(status="unavailable", error=_error_detail(exc))
+            result.update(_check_error(exc))
     if not checks:
         return {"ok": False, "candidate_tree": candidate, "checks": [], "error": "no deferred checks in receipt"}
     return {"ok": all(check["status"] == "passed" for check in checks), "candidate_tree": candidate, "checks": checks}
+
+
+def _replay_post_merge(repo: Path, promotion: dict, timeout: float) -> dict:
+    """Reconstruct the supervisor's fail-fast health sequence after a fast-forward rollback."""
+    pre_merge, post_merge = promotion["health_checks"], promotion["post_merge_health_checks"]
+    commands = [row["command"] for row in pre_merge]
+    exits = [row.get("returncode") for row in post_merge]
+    failed_last = exits and all(type(code) is int for code in exits) and not any(exits[:-1]) and exits[-1] != 0
+    pre_merge_passed = all(type(row.get("returncode")) is int and row["returncode"] == 0 for row in pre_merge)
+    if (not failed_last or not pre_merge_passed or promotion.get("promoted") is True
+            or commands[:len(post_merge)] != [row["command"] for row in post_merge]):
+        raise ValueError("post-merge checks must be a failed prefix of the successful pre-merge health commands")
+
+    selections, checks = [], []
+    for index, command in enumerate(commands):
+        selection = _tool_selection(command, discovery=True)
+        if selection is None:
+            raise ValueError(f"unsupported post-merge health command at position {index + 1}: {command!r}")
+        selections.append(selection)
+        recorded = {"status": "not_run", "exit_code": None}
+        if index < len(post_merge):
+            original = post_merge[index]
+            recorded = {"status": "failed" if exits[index] else "passed", "exit_code": exits[index],
+                        "stdout_tail": original.get("stdout_tail", ""), "stderr_tail": original.get("stderr_tail", "")}
+        checks.append({"command": command, "recorded": recorded})
+
+    target, candidate = promotion["target_before"], promotion["candidate_head"]
+    if not all(isinstance(oid, str) and _OBJECT_ID.fullmatch(oid) for oid in (target, candidate)):
+        raise ValueError("post-merge replay requires full target and candidate commit IDs")
+    if promotion.get("rollback_succeeded") and promotion.get("target_after", target) != target:
+        raise ValueError("the recorded rollback result disagrees with the original target commit")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    ancestry = run_captured_process(["git", "merge-base", "--is-ancestor", target, candidate], cwd=repo,
+                                    env={**env, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}, timeout=timeout)
+    if ancestry.returncode:
+        raise ValueError("the recorded commits do not establish a fast-forward to the candidate")
+
+    report = {"phase": "post_merge", "cases": [], "checks": checks}
+    for role, revision in (("target", target), ("candidate", candidate)):
+        for check in checks:
+            check[role] = {"status": "not_run", "exit_code": None}
+        index = 0
+        deadline = time.monotonic() + timeout
+        try:
+            # Commands in one supervisor pass can consume files produced by their predecessors.
+            with _checkout(repo, revision, timeout, deadline=deadline) as snapshot:
+                for index, selection in enumerate(selections):
+                    outcome = _check_outcome(snapshot, deadline - time.monotonic(), selection)
+                    checks[index][role] = outcome
+                    if outcome["exit_code"]:
+                        break
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            checks[index][role] = _check_error(exc)
+        report[role] = {"commit": revision, "status": checks[index][role]["status"]}
+    report["ok"] = report["candidate"]["status"] == "passed" and report["target"]["status"] in {"passed", "failed"}
+    return report
 
 
 def _archived_call(checks, node):
@@ -982,6 +1053,9 @@ def _diagnose(repo: Path, record: dict, timeout: float, *, isolate_node: str, re
             raise ValueError("file isolation requires a rejected promotion")
         checks = promotion["health_checks"]
         target_id, candidate_id = (promotion.get(key) for key in ("target_before", "candidate_head"))
+        post = promotion.get("post_merge_health_checks") or []
+        if not change_node and (promotion.get("rollback_attempted") or any(check.get("returncode") for check in post)):
+            return {"pass_id": record.get("pass_id"), **_replay_post_merge(repo, promotion, timeout)}
     files = context.files if context else []
     identity = {"files": files} if context else {"pass_id": record.get("pass_id")}
     if change_node:
