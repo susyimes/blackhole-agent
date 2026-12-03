@@ -3504,164 +3504,51 @@ def ensure_capability_service_capability(*, repo_path: Path | None = None) -> Ca
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Live capability invocation plane")
     sub = parser.add_subparsers(dest="command", required=True)
-    serve_parser = sub.add_parser("serve", help="serve the invocation plane over HTTP")
-    serve_parser.add_argument("--port", type=int, default=0, help="0 picks an ephemeral port")
-    serve_parser.add_argument(
-        "--host",
-        default="127.0.0.1",
-        help="listen address; a non-loopback bind requires --token or BLACKHOLE_INVOCATION_TOKEN",
-    )
-    serve_parser.add_argument("--root", type=Path, default=REPO_ROOT)
-    serve_parser.add_argument(
-        "--token",
-        default=None,
-        help="operator bearer token; defaults to BLACKHOLE_INVOCATION_TOKEN",
-    )
-    serve_parser.add_argument(
-        "--token-scope",
-        action="append",
-        default=None,
-        help=(
-            "scoped bearer TOKEN=id[,id...] allowed to POST /invoke those tools "
-            f"(repeatable); defaults to {TOKEN_SCOPE_ENV}. Without scopes, a "
-            "configured --token still authorizes every tool"
-        ),
-    )
-    serve_parser.add_argument(
-        "--max-inflight",
-        type=int,
-        default=None,
-        help=f"cap concurrent untrusted tool trees; defaults to {MAX_INFLIGHT_ENV} or 8",
-    )
-    serve_parser.add_argument(
-        "--max-output-bytes",
-        type=int,
-        default=None,
-        help=(
-            "cap captured untrusted-tool stdout/stderr bytes; defaults to "
-            f"{MAX_OUTPUT_BYTES_ENV} or 1048576"
-        ),
-    )
-    serve_parser.add_argument(
-        "--max-scratch-bytes",
-        type=int,
-        default=None,
-        help=(
-            "cap child-created files in per-invocation TEMP; defaults to "
-            f"{MAX_SCRATCH_BYTES_ENV} or 67108864"
-        ),
-    )
-    serve_parser.add_argument(
-        "--http-request-timeout",
-        type=int,
-        default=None,
-        help=(
-            "seconds a client may block sending headers or a body; defaults to "
-            f"{HTTP_REQUEST_TIMEOUT_ENV} or 15"
-        ),
-    )
-    serve_parser.add_argument(
-        "--max-http-connections",
-        type=int,
-        default=None,
-        help=(
-            "cap concurrent HTTP sockets including SSE; defaults to "
-            f"{MAX_HTTP_CONNECTIONS_ENV} or 256"
-        ),
-    )
-    serve_parser.add_argument(
-        "--tls-cert",
-        default=None,
-        help=f"PEM certificate to serve HTTPS; defaults to {TLS_CERT_ENV}",
-    )
-    serve_parser.add_argument(
-        "--tls-key",
-        default=None,
-        help=f"PEM private key to serve HTTPS; defaults to {TLS_KEY_ENV}",
-    )
-    serve_parser.add_argument(
-        "--mcp-plugin",
-        action="append",
-        default=None,
-        help=(
-            "opt in a stdio MCP server whose tools become POST /invoke "
-            "capabilities (JSON argv or a shell command; repeatable). "
-            "Defaults to BLACKHOLE_MCP_PLUGIN"
-        ),
-    )
-    serve_parser.add_argument(
-        "--forage-root",
-        default=None,
-        help=(
-            "directory of local forage candidates POST /solve may acquire; "
-            "defaults to BLACKHOLE_FORAGE_ROOT when unset. Without a root, "
-            "forage stays fail-closed"
-        ),
-    )
-    serve_parser.add_argument(
-        "--bundle-import",
-        action="store_true",
-        default=False,
-        help=(
-            "opt in POST /bundles import of capability bundles into the served "
-            f"workspace; defaults to {BUNDLE_IMPORT_ENV}=1 when unset. Without "
-            "the flag, import stays fail-closed"
-        ),
-    )
-    serve_parser.add_argument(
-        "--webhook-secret",
-        default=None,
-        help=(
-            "shared HMAC secret for POST /hooks; defaults to "
-            f"{WEBHOOK_SECRET_ENV}. Must be paired with --webhook-hook"
-        ),
-    )
-    serve_parser.add_argument(
-        "--webhook-hook",
-        action="append",
-        default=None,
-        help=(
-            "inbound hook NAME=capability_id (repeatable); defaults to "
-            f"{WEBHOOK_HOOK_ENV}. A plane without a secret stays fail-closed"
-        ),
-    )
-    serve_parser.add_argument(
-        "--schedule",
-        action="store_true",
-        default=False,
-        help=(
-            "opt in POST /schedules interval invocation of governed tools; "
-            f"defaults to {SCHEDULE_ENV}=1 when unset. Without the flag, "
-            "schedules stay fail-closed"
-        ),
-    )
+    add = sub.add_parser("serve", help="serve the invocation plane over HTTP").add_argument
+    add("--port", type=int, default=0, help="0 picks an ephemeral port")
+    add("--host", default="127.0.0.1", help="a non-loopback bind requires a bearer token")
+    add("--root", type=Path, default=REPO_ROOT)
+    add("--token", help="operator bearer token (defaults to BLACKHOLE_INVOCATION_TOKEN)")
+    add("--token-scope", action="append", help=f"limit a bearer to TOKEN=id[,id...] (repeatable, {TOKEN_SCOPE_ENV})")
+    add("--max-inflight", type=int, help=f"concurrent untrusted tool trees ({MAX_INFLIGHT_ENV}, default 8)")
+    add("--max-output-bytes", type=int, help=f"captured stdout/stderr limit ({MAX_OUTPUT_BYTES_ENV}, default 1048576)")
+    add("--max-scratch-bytes", type=int, help=f"per-invocation TEMP limit ({MAX_SCRATCH_BYTES_ENV}, default 67108864)")
+    add("--http-request-timeout", type=int,
+        help=f"header and body timeout in seconds ({HTTP_REQUEST_TIMEOUT_ENV}, default 15)")
+    add("--max-http-connections", type=int,
+        help=f"concurrent HTTP sockets including SSE ({MAX_HTTP_CONNECTIONS_ENV}, default 256)")
+    add("--tls-cert", help=f"PEM certificate for HTTPS ({TLS_CERT_ENV})")
+    add("--tls-key", help=f"PEM private key for HTTPS ({TLS_KEY_ENV})")
+    add("--mcp-plugin", action="append",
+        help="expose stdio MCP tools via /invoke (JSON argv or shell command, repeatable, BLACKHOLE_MCP_PLUGIN)")
+    add("--forage-root", help="enable local /solve acquisitions from this directory (BLACKHOLE_FORAGE_ROOT)")
+    add("--bundle-import", action="store_true", help=f"enable tool imports via POST /bundles ({BUNDLE_IMPORT_ENV}=1)")
+    add("--webhook-secret", help=f"HMAC secret for POST /hooks, paired with --webhook-hook ({WEBHOOK_SECRET_ENV})")
+    add("--webhook-hook", action="append", help=f"inbound NAME=capability_id (repeatable, {WEBHOOK_HOOK_ENV})")
+    add("--schedule", action="store_true", help=f"enable interval invocations via POST /schedules ({SCHEDULE_ENV}=1)")
+    reconcile = sub.add_parser("reconcile-invocation", help="resolve an orphaned invocation using external evidence")
+    reconcile.add_argument("--root", required=True, type=Path, help="service root containing the receipt store")
+    reconcile.add_argument("key", help="original idempotency key")
+    reconcile.add_argument("decision", type=Path, help="JSON file binding the observed outcome to its attempt")
     proof_parser = sub.add_parser("proof", help="run the hermetic invocation-plane proof")
     proof_parser.add_argument("--root", type=Path, default=REPO_ROOT)
     sub.add_parser("register", help="register the capability on the live ledger")
-    args = parser.parse_args(argv)
-    if args.command == "serve":
-        return serve(
-            args.root,
-            port=args.port,
-            host=args.host,
-            token=args.token,
-            max_inflight=args.max_inflight,
-            max_output_bytes=args.max_output_bytes,
-            max_scratch_bytes=args.max_scratch_bytes,
-            http_request_timeout=args.http_request_timeout,
-            max_http_connections=args.max_http_connections,
-            tls_cert=args.tls_cert,
-            tls_key=args.tls_key,
-            mcp_plugin=args.mcp_plugin,
-            forage_root=args.forage_root,
-            bundle_import=args.bundle_import,
-            token_scope=args.token_scope,
-            webhook_secret=args.webhook_secret,
-            webhook_hook=args.webhook_hook,
-            schedule=args.schedule,
-        )
-    if args.command == "proof":
-        result = builtin_capability_service_proof(args.root)
+    options = vars(parser.parse_args(argv))
+    command = options.pop("command")
+    if command == "serve":
+        return serve(**options)
+    if command == "reconcile-invocation":
+        try:
+            decision = json.loads(options["decision"].read_bytes())
+            result = InvocationReceipts(options["root"]).reconcile(options["key"], decision)
+        except (OSError, ValueError) as exc:
+            result = {"ok": False, "code": "invalid_decision_file", "error": str(exc)}
+        except ReceiptError as exc:
+            result = exc.payload
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["ok"] else 1
+    if command == "proof":
+        result = builtin_capability_service_proof(options["root"])
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if result["ok"] else 1
     capability = ensure_capability_service_capability()

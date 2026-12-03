@@ -38,7 +38,8 @@ input. A missing key returns 404.
 | --- | --- |
 | `completed` | The saved response is available. A repeat POST replays it. |
 | `in_progress` | An HTTP or MCP worker serving this root still owns the invocation. A repeat POST returns 409. Poll the receipt from any replica. |
-| `outcome_unknown` | The receipt has a reservation and lacks both a saved response and a live owner. A repeat POST returns 409. Reconcile the external effect before submitting new work. Workers from older releases may still be running without an ownership lock. |
+| `outcome_unknown` | The receipt has a reservation and lacks both a saved response and a live owner. A repeat POST returns 409. Check the external transaction before reconciling the attempt. |
+| `retry_authorized` | An operator confirmed that the previous attempt had no effect. Resubmit the original input and key. One caller can claim the next attempt. |
 | `idempotency_conflict` | The key belongs to a different capability ID or input. POST returns 409 and performs no work. |
 | `receipt_store_unavailable` | Retry with the same key when storage recovers. A lookup or retry on any replica can recover a completed tool's original response, including an error returned after a side effect. |
 
@@ -67,7 +68,39 @@ If the worker exits during that commit, the next lookup or retry for the key
 settles the matching attempt and removes its journal. An admission refusal
 before dispatch releases the key for a fresh attempt. If the worker exits
 before saving any result, the key stays reserved with `outcome_unknown`.
-An operator can reconcile the effect before issuing new work.
+
+### Resolving an orphaned attempt
+
+Read `attempt_id` and `request_digest` from `GET /invocations/{key}`. Check
+the transaction at the system where the tool acted. If it recorded a result,
+put that status and JSON body in a decision file with the transaction reference.
+For example, an external system might record this error after posting a payment.
+
+```json
+{
+  "attempt_id": "f384db3e500b4b09a056fcdbcd6a01dd",
+  "request_digest": "ab89102d0fdb11c704744e91d0abc26e10fac9d81ef03f54bae71d7a456425ff",
+  "evidence": "settlement transaction TX-405",
+  "outcome": "completed",
+  "status_code": 502,
+  "response": {"ok": false, "error": "delivery failed after posting", "transaction": "TX-405"}
+}
+```
+
+Apply the decision locally against the service root.
+
+```sh
+python -m blackhole_agent.capability_service reconcile-invocation --root ./service payment-405 decision.json
+```
+
+A matching client retry now receives the recorded status and body. If the
+external system confirms the attempt had no effect **and can no longer take
+effect**, use `"outcome": "no_effect"` with the attempt ID, digest and evidence
+reference, omitting `status_code` and `response`. Resubmit the original request.
+It keeps its key through a capacity refusal and receives a fresh attempt ID
+when admitted. Live attempts and settled results reject conflicting decisions.
+A legacy reservation with a null attempt ID stays reserved because its worker
+may still be running.
 
 Acceptance: `uv run python tests/acceptance/test_durable_invocation.py`
 starts independent service processes, executes an actual append tool,

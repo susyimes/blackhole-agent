@@ -155,6 +155,45 @@ def test_existing_receipt_database_keeps_completed_and_unknown_results(tmp_path)
     with pytest.raises(ReceiptError) as unknown:
         receipts.execute_digest("interrupted", "past", pytest.fail)
     assert unknown.value.payload["code"] == "outcome_unknown"
+    with pytest.raises(ReceiptError, match="different attempt"):
+        receipts.reconcile("interrupted", {"attempt_id": "0" * 32, "request_digest": "past",
+                                           "outcome": "no_effect", "evidence": "external reversal"})
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_authorized_retry_keeps_identity_across_capacity_refusal(tmp_path, outage):
+    receipts = InvocationReceipts(tmp_path)
+
+    def interrupt():
+        raise ProcessCancelled()
+
+    with pytest.raises(ProcessCancelled):
+        receipts.execute_digest("job", "original", interrupt)
+    attempt = receipts.lookup("job")["attempt_id"]
+    decision = {"attempt_id": attempt, "request_digest": "original", "outcome": "no_effect", "evidence": "void 027"}
+    assert receipts.reconcile("job", decision) == InvocationReceipts(tmp_path).reconcile("job", decision)
+
+    def at_capacity():
+        if outage:
+            with closing(sqlite3.connect(receipts.path)) as db:
+                db.execute("CREATE TRIGGER down BEFORE UPDATE ON receipts BEGIN SELECT RAISE(ABORT, 'full'); END")
+        return 429, {"retry_after": 1}
+
+    if outage:
+        with pytest.raises(ReceiptError, match="storage unavailable"):
+            receipts.execute_digest("job", "original", at_capacity)
+        with closing(sqlite3.connect(receipts.path)) as db:
+            db.execute("DROP TRIGGER down")
+    else:
+        assert receipts.execute_digest("job", "original", at_capacity)[0] == 429
+    assert receipts.lookup("job")["state"] == "retry_authorized"
+    with pytest.raises(ReceiptError, match="different invocation"):
+        receipts.execute_digest("job", "other", pytest.fail)
+    with pytest.raises(ProcessCancelled):
+        receipts.execute_digest("job", "original", interrupt)
+    with pytest.raises(ReceiptError, match="different attempt"):
+        receipts.reconcile("job", decision)
+    assert receipts.lookup("job")["state"] == "outcome_unknown"
 
 
 def test_solve_and_mcp_digests_are_isolated_from_invoke(tmp_path):

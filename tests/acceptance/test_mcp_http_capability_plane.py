@@ -1,3 +1,4 @@
+# replay-input: tests/acceptance/test_capability_invocation_plane.py
 """Acceptance probe: the live HTTP plane serves Streamable HTTP MCP.
 
 MCP hosts that only speak Streamable HTTP (POST JSON-RPC, Mcp-Session-Id)
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -31,12 +33,6 @@ import threading
 from pathlib import Path
 from urllib import request as urlrequest
 from urllib.error import HTTPError, URLError
-
-_TOOL = (
-    "import json, sys\n"
-    "state = json.load(sys.stdin)\n"
-    "print(json.dumps({'reversed_text': state['raw_text'][::-1]}))\n"
-)
 
 PROBE_TEXT = "mcp-http-92080663"
 EXPECTED = PROBE_TEXT[::-1]
@@ -76,63 +72,6 @@ def _request(
         return 0, {"error": f"{type(exc).__name__}: {exc}"}, {}
 
 
-def _build_fixture_root(base: Path) -> Path:
-    root = base / "repo"
-    tool_dir = root / "capabilities" / "absorbed" / "text-reverser"
-    tool_dir.mkdir(parents=True)
-    (tool_dir / "tool.py").write_text(_TOOL, encoding="utf-8")
-    manifest = {
-        "schema_version": 1,
-        "slug": "text-reverser",
-        "name": "probe text reverser",
-        "command": ["python", "tool.py"],
-        "requires": ["raw_text"],
-        "provides": ["reversed_text"],
-        "cases": [
-            {"input": {"raw_text": "ab"}, "expect": {"reversed_text": "ba"}},
-            {"input": {"raw_text": "cd"}, "expect": {"reversed_text": "dc"}},
-        ],
-    }
-    (tool_dir / "absorption.json").write_text(json.dumps(manifest), encoding="utf-8")
-    entry = {
-        "id": "",
-        "name": "",
-        "kind": "python",
-        "entry": "blackhole_agent.capability_absorption:demo_absorbed_steps",
-        "proof_command": "uv run python -c \"pass\"",
-        "dependencies": [],
-        "behavior_paths": [],
-        "capability_delta": "",
-        "tags": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-    }
-    proved = dict(entry, last_proved_at="2026-01-01T00:00:00Z", last_proof_exit_code=0)
-    unproved = dict(entry, last_proved_at=None, last_proof_exit_code=1)
-    capabilities = {
-        "capability.absorbed-text-reverser": dict(
-            proved, id="capability.absorbed-text-reverser", name="probe text reverser"
-        ),
-        "capability.absorbed-unproved-tool": dict(
-            unproved, id="capability.absorbed-unproved-tool", name="unproved"
-        ),
-        "repo.import-health": dict(proved, id="repo.import-health", name="import health"),
-    }
-    (root / "capabilities" / "ledger.json").write_text(
-        json.dumps({"schema_version": 1, "updated_at": "", "capabilities": capabilities}),
-        encoding="utf-8",
-    )
-    return root
-
-
-def _read_ready_line(process: subprocess.Popen, sink: dict) -> None:
-    line = process.stdout.readline()
-    try:
-        sink["ready"] = json.loads(line)
-    except Exception:
-        sink["ready"] = None
-
-
 def main() -> dict[str, object]:
     observed: dict[str, object] = {"family": "mcp-http-capability-plane"}
     try:
@@ -143,30 +82,17 @@ def main() -> dict[str, object]:
         return {"passed": False, "observed": observed}
 
     src_root = Path(service.__file__).resolve().parents[1]
+    fixture = runpy.run_path(str(src_root.parent / "tests/acceptance/test_capability_invocation_plane.py"))
     with tempfile.TemporaryDirectory(prefix="mcp-http-plane-probe-") as directory:
-        root = _build_fixture_root(Path(directory))
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(src_root)
-        env["PYTHONIOENCODING"] = "utf-8"
+        root = fixture["_build_fixture_root"](Path(directory))
+        env = {**os.environ, "PYTHONPATH": str(src_root), "PYTHONIOENCODING": "utf-8"}
         process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "blackhole_agent.capability_service",
-                "serve",
-                "--port",
-                "0",
-                "--root",
-                str(root),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
+            [sys.executable, "-m", "blackhole_agent.capability_service", "serve", "--port", "0", "--root", str(root)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         try:
             sink: dict[str, object] = {}
-            reader = threading.Thread(target=_read_ready_line, args=(process, sink), daemon=True)
+            reader = threading.Thread(target=fixture["_read_ready_line"], args=(process, sink), daemon=True)
             reader.start()
             reader.join(timeout=60)
             ready = sink.get("ready")
@@ -177,20 +103,14 @@ def main() -> dict[str, object]:
             base = f"http://127.0.0.1:{ready['listening']}"
             mcp = f"{base}/mcp"
 
-            status, handshake, headers = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": {"name": "mcp-http-probe", "version": "1"},
-                    },
-                },
-            )
+            def rpc(number, method, params, headers=None):
+                message = {"jsonrpc": "2.0", "id": number, "method": method, "params": params}
+                return _request("POST", mcp, message, headers=headers)
+
+            status, handshake, headers = rpc(1, "initialize", {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": {"name": "mcp-http-probe", "version": "1"},
+            })
             session = str(headers.get("mcp-session-id") or "")
             result = handshake.get("result") if isinstance(handshake, dict) else None
             observed["initialize_status"] = status
@@ -205,9 +125,7 @@ def main() -> dict[str, object]:
                 and "serverInfo" in result
             )
 
-            status, missing, _ = _request(
-                "POST", mcp, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
-            )
+            status, missing, _ = rpc(2, "tools/list", {})
             observed["missing_session_status"] = status
             observed["missing_session_body"] = missing
             session_required = (
@@ -217,12 +135,11 @@ def main() -> dict[str, object]:
             )
 
             hdr = {"Mcp-Session-Id": session}
-            status, listed, _ = _request(
-                "POST",
-                mcp,
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
-                headers=hdr,
-            )
+
+            def call(number, name, arguments):
+                return rpc(number, "tools/call", {"name": name, "arguments": arguments}, hdr)
+
+            status, listed, _ = rpc(3, "tools/list", {}, hdr)
             tools = (
                 (listed.get("result") or {}).get("tools") if isinstance(listed, dict) else None
             )
@@ -233,20 +150,7 @@ def main() -> dict[str, object]:
             observed["tool_names"] = names
             list_ok = status == 200 and "text-reverser" in names and "solve_goal" in names
 
-            status, called, _ = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "text-reverser",
-                        "arguments": {"raw_text": PROBE_TEXT},
-                    },
-                },
-                headers=hdr,
-            )
+            status, called, _ = call(4, "text-reverser", {"raw_text": PROBE_TEXT})
             call_result = called.get("result") if isinstance(called, dict) else None
             structured = (
                 call_result.get("structuredContent") if isinstance(call_result, dict) else None
@@ -260,17 +164,7 @@ def main() -> dict[str, object]:
                 and call_result.get("isError") is False
             )
 
-            status, unknown, _ = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "tools/call",
-                    "params": {"name": "not-a-real-tool", "arguments": {}},
-                },
-                headers=hdr,
-            )
+            status, unknown, _ = call(5, "not-a-real-tool", {})
             unknown_error = unknown.get("error") if isinstance(unknown, dict) else None
             observed["unknown_status"] = status
             observed["unknown_error"] = unknown_error
@@ -280,20 +174,7 @@ def main() -> dict[str, object]:
                 and unknown_error.get("code") == -32602
             )
 
-            status, bad_input, _ = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 6,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "text-reverser",
-                        "arguments": {"wrong_key": PROBE_TEXT},
-                    },
-                },
-                headers=hdr,
-            )
+            status, bad_input, _ = call(6, "text-reverser", {"wrong_key": PROBE_TEXT})
             bad_result = bad_input.get("result") if isinstance(bad_input, dict) else None
             observed["bad_input_status"] = status
             observed["bad_input"] = bad_result
@@ -303,23 +184,8 @@ def main() -> dict[str, object]:
                 and bad_result.get("isError") is True
             )
 
-            status, solved, _ = _request(
-                "POST",
-                mcp,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 7,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "solve_goal",
-                        "arguments": {
-                            "initial_state": {"raw_text": PROBE_TEXT},
-                            "goal": ["reversed_text"],
-                        },
-                    },
-                },
-                headers=hdr,
-            )
+            goal = {"initial_state": {"raw_text": PROBE_TEXT}, "goal": ["reversed_text"]}
+            status, solved, _ = call(7, "solve_goal", goal)
             solve_structured = (
                 (solved.get("result") or {}).get("structuredContent")
                 if isinstance(solved, dict)
@@ -342,12 +208,7 @@ def main() -> dict[str, object]:
             delete_ok = (
                 status == 200 and isinstance(closed, dict) and closed.get("closed") is True
             )
-            status, after, _ = _request(
-                "POST",
-                mcp,
-                {"jsonrpc": "2.0", "id": 8, "method": "ping", "params": {}},
-                headers=hdr,
-            )
+            status, after, _ = rpc(8, "ping", {}, hdr)
             observed["after_delete_status"] = status
             after_ok = status == 404
 

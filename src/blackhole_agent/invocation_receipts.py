@@ -15,6 +15,7 @@ from blackhole_agent.file_guard import atomic_write_text, file_guard, try_file_g
 from blackhole_agent.process_capture import ProcessCancelled
 
 KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+ATTEMPT_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 
 
 class ReceiptError(Exception):
@@ -85,10 +86,12 @@ class InvocationReceipts:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS receipts ("
                 "key TEXT PRIMARY KEY, request_digest TEXT NOT NULL, "
-                "status_code INTEGER, response TEXT, attempt_id TEXT)"
+                "status_code INTEGER, response TEXT, attempt_id TEXT, retry_from TEXT)"
             )
-            if "attempt_id" not in {column[1] for column in connection.execute("PRAGMA table_info(receipts)")}:
-                connection.execute("ALTER TABLE receipts ADD COLUMN attempt_id TEXT")
+            columns = {column[1] for column in connection.execute("PRAGMA table_info(receipts)")}
+            for column in ("attempt_id", "retry_from"):
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE receipts ADD COLUMN {column} TEXT")
             yield connection
             connection.commit()
         except (sqlite3.Error, OSError) as exc:
@@ -130,8 +133,11 @@ class InvocationReceipts:
     def _settle(db: sqlite3.Connection, key: str, attempt: str, status: int, response: str | None) -> None:
         reservation = " WHERE key = ? AND attempt_id = ? AND response IS NULL"
         if status == 429:
-            # Admission refused before dispatch. The key can be reserved again.
-            written = db.execute("DELETE FROM receipts" + reservation, (key, attempt))
+            # Capacity refusal consumes no dispatch. A reconciled key stays bound to its original input.
+            written = db.execute("UPDATE receipts SET attempt_id = retry_from" + reservation
+                                 + " AND retry_from IS NOT NULL", (key, attempt))
+            if not written.rowcount:
+                written = db.execute("DELETE FROM receipts" + reservation, (key, attempt))
         else:
             written = db.execute("UPDATE receipts SET status_code = ?, response = ?" + reservation,
                                  (status, response, key, attempt))
@@ -160,15 +166,17 @@ class InvocationReceipts:
             state = "completed"
             if row is not None:
                 attempt = row["attempt_id"]
-                if not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt):
+                if not isinstance(attempt, str) or not ATTEMPT_PATTERN.fullmatch(attempt):
                     attempt = None
-                if row["response"] is None:
+                if row["response"] is None and attempt and row["retry_from"] == attempt:
+                    state = "retry_authorized"
+                elif row["response"] is None:
                     state = self._pending_state(key)
                     if state == "outcome_unknown" and attempt and (outcome := self._read_journal(row)):
                         self._settle(connection, key, attempt, *outcome)
                         row = connection.execute(query, (key,)).fetchone()
-                        state = "completed"
-                if state == "completed" and attempt:
+                        state = "retry_authorized" if row is not None and row["response"] is None else "completed"
+                if state in {"completed", "retry_authorized"} and attempt:
                     retire = self._journal(attempt)
             yield connection, row, state
         # An old 429 and a new reservation can share a key. Each owns its own journal.
@@ -182,10 +190,60 @@ class InvocationReceipts:
             if row is not None:
                 return {
                     "ok": True, "idempotency_key": key, "request_digest": row["request_digest"],
-                    "state": state, "status_code": row["status_code"],
+                    "attempt_id": row["attempt_id"], "state": state, "status_code": row["status_code"],
                     "response": json.loads(row["response"]) if state == "completed" else None,
                 }
         raise ReceiptError(404, "unknown_invocation", "no invocation exists for this key")
+
+    def reconcile(self, key: str, decision: dict[str, Any]) -> dict[str, Any]:
+        """Apply a local operator's external observation to one specific orphaned attempt."""
+        validate_key(key)
+        if not isinstance(decision, dict):
+            raise ReceiptError(400, "invalid_resolution", "expected a JSON decision object")
+        fields = {"attempt_id", "request_digest", "outcome", "evidence"}
+        attempt, digest = decision.get("attempt_id"), decision.get("request_digest")
+        outcome, evidence = decision.get("outcome"), decision.get("evidence")
+        status, response = decision.get("status_code"), decision.get("response")
+        if outcome == "completed":
+            fields.update(("status_code", "response"))
+            if (type(status) is not int or not 200 <= status < 600 or status in {204, 205, 304, 429}
+                    or not isinstance(response, dict)):
+                raise ReceiptError(400, "invalid_resolution", "expected a terminal invocation status and JSON body")
+        if (set(decision) != fields or outcome not in ("completed", "no_effect")
+                or not isinstance(attempt, str) or not ATTEMPT_PATTERN.fullmatch(attempt)
+                or not isinstance(evidence, str) or not evidence.strip()
+                or not isinstance(digest, str) or not digest):
+            raise ReceiptError(400, "invalid_resolution", "provide the attempt, request digest, outcome, and evidence")
+        fingerprint = payload_digest(decision)
+        with self._record(key) as (db, row, state):
+            if row is None:
+                raise ReceiptError(404, "unknown_invocation", "no invocation exists for this key")
+            if row["request_digest"] != digest:
+                raise ReceiptError(409, "idempotency_conflict", "the request digest does not match")
+            if row["attempt_id"] != attempt:
+                raise ReceiptError(409, "attempt_changed", "the decision belongs to a different attempt")
+            db.execute("CREATE TABLE IF NOT EXISTS receipt_resolutions ("
+                       "key TEXT NOT NULL, attempt_id TEXT NOT NULL, outcome TEXT NOT NULL, "
+                       "evidence TEXT NOT NULL, decision_digest TEXT NOT NULL, "
+                       "PRIMARY KEY (key, attempt_id))")
+            saved = db.execute("SELECT decision_digest FROM receipt_resolutions WHERE key = ? AND attempt_id = ?",
+                               (key, attempt)).fetchone()
+            if saved is not None:
+                if saved[0] != fingerprint:
+                    raise ReceiptError(409, "resolution_conflict", "a different decision was already recorded")
+            elif state != "outcome_unknown":
+                raise ReceiptError(409, state, f"cannot reconcile an invocation in state {state}")
+            else:
+                if outcome == "completed":
+                    self._settle(db, key, attempt, status, json.dumps(response, sort_keys=True, allow_nan=False))
+                else:
+                    db.execute("UPDATE receipts SET retry_from = attempt_id WHERE key = ?", (key,))
+                db.execute("INSERT INTO receipt_resolutions (key, attempt_id, outcome, evidence, decision_digest) "
+                           "VALUES (?, ?, ?, ?, ?)",
+                           (key, attempt, outcome, evidence, fingerprint))
+        with suppress(OSError):
+            self._journal(attempt).unlink(missing_ok=True)
+        return {"ok": True, "idempotency_key": key, "attempt_id": attempt, "outcome": outcome, "evidence": evidence}
 
     def execute(
         self,
@@ -216,15 +274,17 @@ class InvocationReceipts:
                         raise ReceiptError(409, "idempotency_conflict", "key is already bound to a different invocation")
                     if row["response"] is not None:
                         return row["status_code"], json.loads(row["response"]), True
-                    raise ReceiptError(
-                        409, state,
-                        "invocation is still executing" if state == "in_progress" else
-                        "execution may already have had side effects; reconcile its outcome before using a new key",
-                    )
+                    if state != "retry_authorized":
+                        message = ("invocation is still executing" if state == "in_progress"
+                                   else "execution may have had side effects. Reconcile the original attempt.")
+                        raise ReceiptError(409, state, message)
                 lease.enter_context(file_guard(owner, timeout=0))
                 attempt = uuid4().hex
-                connection.execute("INSERT INTO receipts (key, request_digest, attempt_id) VALUES (?, ?, ?)",
-                                   (key, digest, attempt))
+                if row is None:
+                    connection.execute("INSERT INTO receipts (key, request_digest, attempt_id) VALUES (?, ?, ?)",
+                                       (key, digest, attempt))
+                else:
+                    connection.execute("UPDATE receipts SET attempt_id = ? WHERE key = ?", (attempt, key))
             try:
                 status, payload = operation()
                 response = None if status == 429 else json.dumps(payload, sort_keys=True, allow_nan=False)
