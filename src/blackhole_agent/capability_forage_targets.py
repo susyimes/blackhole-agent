@@ -74,6 +74,7 @@ from blackhole_agent.capability_foraging import (
     fetch_pypi_release,
     forage_package,
     npm_archive_matches,
+    npm_archive_version,
     registry_download_dir,
 )
 
@@ -331,7 +332,7 @@ def live_registry_archive(
         return {
             "ok": True,
             "name": normalized["name"],
-            "version": normalized["version"],
+            "version": npm_archive_version(cached, normalized["name"]) if registry == "npm" else normalized["version"],
             "path": str(cached),
             "sha256": hashlib.sha256(cached.read_bytes()).hexdigest(),
             "url": "",
@@ -405,7 +406,7 @@ def forage_request_for(
     if normalized["runtime"]:
         request["runtime"] = normalized["runtime"]
     if normalized["version"]:
-        request["version"] = normalized["version"]
+        request["version"] = request.get("origin", {}).get("version", normalized["version"])
     return request
 
 

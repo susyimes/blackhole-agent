@@ -49,9 +49,14 @@ and an honest `solved: false` when a blocker's cases genuinely fail.
 Node tool acquisition caches npm tarballs by scope under
 `artifacts/capability-foraging/downloads/npm/`. A consumer can import
 scoped packages and an unscoped package with the same short name in one
-invocation. Exact dependency pins can replay offline. The forager also
-reads older flat downloads when their `package.json` matches the requested
-name and release. [npm scopes](https://docs.npmjs.com/cli/v11/using-npm/scope/)
+invocation. During acquisition, a consumer reuses a compatible dependency
+visible to it. If it needs another release, the forager selects the highest
+compatible cached version or queries the registry when the cache has no match.
+Consumers with incompatible requirements get separate copies in the installed
+tool. Acquisition fails if a required release is unavailable. Resolving ranges
+requires npm on PATH during acquisition.
+Older flat downloads are usable when their package name and version match.
+[npm scopes](https://docs.npmjs.com/cli/v11/using-npm/scope/) · [npm range semantics](https://github.com/npm/node-semver#ranges)
 
 If a registry download is interrupted, rerun the fetch with the same download
 directory. For a PyPI archive with a SHA-256 digest or an npm tarball with a
