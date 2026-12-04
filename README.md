@@ -926,6 +926,24 @@ ordered group, inputs and deadlines. A later run retries failures, and
 `--no-resume` executes every shard. If a caller exits before publishing its
 result, a surviving caller can take over and execute that shard again.
 
+### Running a locked validation build offline
+
+Before disconnecting from the package index, capture the dependencies used by a full dev build. Run these commands with a Python interpreter that has Blackhole installed.
+
+```bash
+python -m blackhole_agent.validation_env . --export-bundle ../validation-deps
+```
+
+Copy the bundle directory to a machine with compatible Python, uv and platform. Preserve its file permissions and internal links. The receiving checkout supplies its source, matching `pyproject.toml` and `uv.lock`, and any project-local dependencies. Run a health check there with its original arguments.
+
+```bash
+python -m blackhole_agent.validation_env . --from-bundle ../validation-deps --run pytest -q
+```
+
+The command returns pytest's exit code. Omitting `--run` prepares the checkout's `.venv`. Set `BLACKHOLE_VALIDATION_BUNDLE` to the bundle's absolute path to use it for Unbound validation replay. The receiver verifies a private copy before invoking uv offline. The bundle includes registry packages used in isolated builds, including dependencies requested by the build backend. A new checkout builds its own editable packages. [uv dependency caching](https://docs.astral.sh/uv/concepts/cache/)
+
+### Replaying a rejected promotion
+
 To investigate a rejected promotion after its worktree has been removed, replay its failed health check.
 
 ```bash

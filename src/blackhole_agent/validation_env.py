@@ -13,10 +13,14 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Sequence
 
+from blackhole_agent.durable_state import OVERLAY_ENV
 from blackhole_agent.process_capture import run_captured_process
+from blackhole_agent.validation_bundle import BUNDLE_ENV, export_bundle, restore_cache
 
 DEV_EXTRA = "dev"
 # importable module names provided by the dev extra (pyyaml imports as yaml)
@@ -98,6 +102,8 @@ def sync_locked_environment(
             raise RuntimeError(f"{purpose} setup missing {name}")
     for key in ("PYTHONHOME", "PYTHONPATH", "UV_PROJECT", "UV_WORKING_DIR"):
         env.pop(key, None)
+    if bundle := env.get(BUNDLE_ENV):
+        env.update(restore_cache(project, Path(bundle), scratch))
     python = venv_python(scratch)
     env["UV_PROJECT_ENVIRONMENT"] = env["VIRTUAL_ENV"] = str(scratch / ".venv")
     setup = run_captured_process(["uv", "sync", "--locked", "--no-install-project", *options], cwd=project,
@@ -111,6 +117,7 @@ def sync_locked_environment(
 
 def validation_process_env(
     workspace: Path, overrides: dict[str, str] | None = None, *, for_sync: bool = False,
+    cache_env: dict[str, str] | None = None, durable_root: Path | None = None,
 ) -> dict[str, str]:
     """Activate the workspace toolchain in the child. Explicit command assignments win."""
     root = workspace.resolve()
@@ -126,6 +133,10 @@ def validation_process_env(
             env["UV_PROJECT_ENVIRONMENT"] = env["VIRTUAL_ENV"]
         else:
             env["PATH"] = os.pathsep.join((str(python.parent), env.get("PATH", os.defpath)))
+    if cache_env:
+        env.update(cache_env)
+    if durable_root is not None:
+        env[OVERLAY_ENV] = str(durable_root)
     if overrides:
         env.update({key.upper() if os.name == "nt" else key: value for key, value in overrides.items()})
     return env
@@ -200,18 +211,25 @@ def ensure_validation_environment(
     *,
     command_runner: CommandRunner = subprocess.run,
     timeout: int = SYNC_TIMEOUT_SECONDS,
+    bundle: Path | None = None,
+    cache_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Check locked dependencies even when the dev modules are already importable."""
     repo_path = Path(repo_path)
     before = validation_environment_report(repo_path, command_runner=command_runner)
     before["repaired"] = False
-    if before["ok"] and "--locked" not in before["sync_command"]:
+    configured = bundle or os.environ.get(BUNDLE_ENV)
+    if before["ok"] and "--locked" not in before["sync_command"] and not configured:
         return before
     try:
-        completed = command_runner(
-            before["sync_command"], cwd=repo_path, env=validation_process_env(repo_path, for_sync=True),
-            capture_output=True, text=True, timeout=timeout,
-        )
+        with ExitStack() as resources:
+            if configured and cache_env is None:
+                scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix="bh-uv-"))
+                cache_env = restore_cache(repo_path, Path(configured), Path(scratch))
+            completed = command_runner(
+                before["sync_command"], cwd=repo_path, env=validation_process_env(repo_path, cache_env=cache_env, for_sync=True),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            )
     except Exception as error:
         return {**before, "ok": False, "sync_error": str(error)}
     if completed.returncode:
@@ -233,10 +251,34 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("repo_path", nargs="?", default=".")
-    parser.add_argument("--check", action="store_true", help="inspect the environment without syncing")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="inspect the environment without syncing")
+    mode.add_argument("--export-bundle", type=Path, metavar="DIR", help="capture a locked validation build for offline use")
+    mode.add_argument("--from-bundle", type=Path, metavar="DIR", help="build this checkout offline using a captured bundle")
+    parser.add_argument("--run", nargs=argparse.REMAINDER, metavar="ARG",
+                        help="with --from-bundle, run a command in the locked dev environment and return its exit code")
     args = parser.parse_args(argv)
-    action = validation_environment_report if args.check else ensure_validation_environment
-    report = action(Path(args.repo_path))
+    project = Path(args.repo_path).resolve()
+    if args.run is not None and not (args.run and args.from_bundle):
+        parser.error("--run needs --from-bundle DIR and a command")
+    try:
+        if args.run:
+            with tempfile.TemporaryDirectory(prefix="bh-uv-") as scratch:
+                settings = restore_cache(project, args.from_bundle, Path(scratch))
+                # The supervisor supplies a separate environment for its post-merge check.
+                env = {**os.environ, **settings}
+                for key in ("PYTHONHOME", "PYTHONPATH", "UV_PROJECT", "UV_WORKING_DIR"):
+                    env.pop(key, None)
+                command = ["uv", "run", "--project", str(project), "--locked", "--extra", DEV_EXTRA, "--", *args.run]
+                return subprocess.run(command, cwd=project, env=env).returncode
+        if args.export_bundle:
+            report = export_bundle(project, args.export_bundle)
+        elif args.check:
+            report = validation_environment_report(project)
+        else:
+            report = ensure_validation_environment(project, bundle=args.from_bundle)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        report = {"ok": False, "error": str(error)}
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report.get("ok") else 1
 

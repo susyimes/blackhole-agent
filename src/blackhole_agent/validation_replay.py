@@ -212,14 +212,8 @@ def reproduce_resilient(
         witness_timeout = min(timeout, WITNESS_TIMEOUT_SECONDS)
     deadline = replay_clock() + timeout * BATCH_TIMEOUT_MULTIPLIER
     archive = failure_output_writer(turn_dir) if turn_dir is not None else None
-    locked = (workspace / "uv.lock").is_file()
     setup_error = ""
-    if locked or (workspace / "pyproject.toml").is_file():
-        ready = validation_env.ensure_validation_environment(
-            workspace, command_runner=command_runner, timeout=min(validation_env.SYNC_TIMEOUT_SECONDS, timeout),
-        )
-        if locked and not ready["ok"]:
-            setup_error = ready.get("sync_error") or f"Missing development tools: {', '.join(ready['missing_tools'])}"
+    cache_env = {}
 
     def attempt(command: str, per_attempt_timeout: float, *, retain: bool = True) -> dict[str, Any]:
         remaining = min(per_attempt_timeout, deadline - replay_clock())
@@ -227,7 +221,8 @@ def reproduce_resilient(
             token = replay_failure_archive.set(archive if retain else None)
             try:
                 return replay_validation_command(
-                    workspace, command, timeout=remaining, command_runner=command_runner, durable_root=Path(state_dir),
+                    workspace, command, timeout=remaining, command_runner=command_runner, durable_root=durable,
+                    cache_env=cache_env,
                 )
             finally:
                 replay_failure_archive.reset(token)
@@ -240,6 +235,21 @@ def reproduce_resilient(
     replays = []
     # Keep outputs available to later commands in this batch, then discard them.
     with tempfile.TemporaryDirectory(prefix="blackhole-validation-state-") as state_dir:
+        durable = Path(state_dir) / "durable"
+        durable.mkdir()
+        if bundle := os.environ.get(validation_env.BUNDLE_ENV):
+            try:
+                cache_env = validation_env.restore_cache(workspace, Path(bundle), Path(state_dir))
+            except (OSError, ValueError, RuntimeError) as error:
+                setup_error = str(error)
+        locked = (workspace / "uv.lock").is_file()
+        if not setup_error and (locked or (workspace / "pyproject.toml").is_file()):
+            ready = validation_env.ensure_validation_environment(
+                workspace, command_runner=command_runner, timeout=min(validation_env.SYNC_TIMEOUT_SECONDS, timeout),
+                cache_env=cache_env,
+            )
+            if (locked or bundle) and not ready["ok"]:
+                setup_error = ready.get("sync_error") or f"Missing development tools: {', '.join(ready['missing_tools'])}"
         for command in commands:
             witness = derived_witness_command(command) if not setup_error else ""
             if witness and (receipt := attempt(witness, witness_timeout, retain=False))["ok"]:

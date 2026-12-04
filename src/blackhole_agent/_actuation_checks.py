@@ -1,4 +1,4 @@
-"""Common checks used by the GitHub, SQLite and webhook capability proofs."""
+"""Shared selection, routing and trace checks for local tool proofs."""
 
 import json
 import shutil
@@ -26,6 +26,12 @@ def marker_checks(name: str, capability_id: str, goal: str,
         checks[f"{name}_goal_is_not_{peer}"] = peer_id not in markers
         checks[f"{peer}_marker_stays_{peer}"] = capability_id not in peer_markers
     return checks
+
+
+def distinct_goal(goal: str, peer: str) -> bool:
+    from blackhole_agent.mission_selection import semantic_signature, semantic_similarity
+
+    return semantic_similarity(semantic_signature(goal), semantic_signature(peer)) < 0.82
 
 
 def routing_checks(name: str, descriptor: ToolDescriptor, provider: str) -> dict[str, bool]:

@@ -20,7 +20,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import shutil
 import smtplib
 import socketserver
 import tempfile
@@ -32,23 +31,15 @@ from typing import Any, Mapping
 from blackhole_agent.capability_compounder import (
     Capability,
     default_ledger_path,
-    legacy_pipeline_was_used,
     load_ledger,
     register_capability,
     save_ledger,
     utc_now_iso,
 )
-from blackhole_agent.kernel_leftover import leftover_marker_ids
-from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
 from blackhole_agent.tool_routing import (
     DEFAULT_EXECUTABLE_TOOL_PROVIDERS,
     EXECUTABLE_TOOL_ROUTE,
-    MCP_TOOL_PROVIDER,
     SMTP_TOOL_PROVIDER,
-    UNSUPPORTED_TOOL_ROUTE,
-    ToolDescriptor,
-    build_tool_routing_preflight,
-    local_memory_tool_descriptor,
     route_tool_descriptor,
     smtp_tool_descriptor,
 )
@@ -716,54 +707,21 @@ def builtin_smtp_actuation_proof() -> dict[str, Any]:
     """Hermetic proof: opted-in SMTP actuation seals an envelope-gated mailbox."""
 
     from blackhole_agent.gmail_actuation import GMAIL_ACTUATION_GOAL, GMAIL_ACTUATION_ID
-    from blackhole_agent.kernel_genesis_bind import _register_proved as register_catalog_proved
-    from blackhole_agent.kernel_genesis_diversify import (
-        DIVERSITY_CATALOG,
-        _prepare_exhausted_catalog,
-        bind_gate_passing_successor,
-    )
+    from blackhole_agent._actuation_checks import distinct_goal, finish_proof, marker_checks, routing_checks, trace_checks
+    from blackhole_agent.kernel_genesis_diversify import DIVERSITY_CATALOG
     from blackhole_agent.mcp_tools_list_changed import (
         MCP_TOOLS_CHANGED_GOAL,
         MCP_TOOLS_CHANGED_ID,
     )
-    from blackhole_agent.mission_selection import (
-        capability_family,
-        semantic_signature,
-        semantic_similarity,
-    )
+    from blackhole_agent.mission_selection import capability_family
     from blackhole_agent.webhook_actuation import WEBHOOK_ACTUATION_GOAL, WEBHOOK_ACTUATION_ID
 
     catalog = DIVERSITY_CATALOG
-    checks: dict[str, bool] = {}
-    checks["denylists_self"] = SMTP_ACTUATION_ID in LOCAL_DENYLIST
-    checks["leftover_marker"] = leftover_marker_ids(SMTP_ACTUATION_GOAL) == (SMTP_ACTUATION_ID,)
-    checks["tools_changed_goal_is_not_smtp"] = leftover_marker_ids(MCP_TOOLS_CHANGED_GOAL) == (
-        MCP_TOOLS_CHANGED_ID,
-    )
-    checks["webhook_goal_is_not_smtp"] = leftover_marker_ids(WEBHOOK_ACTUATION_GOAL) == (
-        WEBHOOK_ACTUATION_ID,
-    )
-    checks["gmail_goal_is_not_smtp"] = leftover_marker_ids(GMAIL_ACTUATION_GOAL) == (
-        GMAIL_ACTUATION_ID,
-    )
-    checks["smtp_goal_is_not_tools_changed"] = MCP_TOOLS_CHANGED_ID not in leftover_marker_ids(
-        SMTP_ACTUATION_GOAL
-    )
-    checks["smtp_goal_is_not_webhook"] = WEBHOOK_ACTUATION_ID not in leftover_marker_ids(
-        SMTP_ACTUATION_GOAL
-    )
-    checks["smtp_goal_is_not_gmail"] = GMAIL_ACTUATION_ID not in leftover_marker_ids(
-        SMTP_ACTUATION_GOAL
-    )
-    checks["tools_changed_marker_stays_tools_changed"] = SMTP_ACTUATION_ID not in leftover_marker_ids(
-        MCP_TOOLS_CHANGED_GOAL
-    )
-    checks["webhook_marker_stays_webhook"] = SMTP_ACTUATION_ID not in leftover_marker_ids(
-        WEBHOOK_ACTUATION_GOAL
-    )
-    checks["gmail_marker_stays_gmail"] = SMTP_ACTUATION_ID not in leftover_marker_ids(
-        GMAIL_ACTUATION_GOAL
-    )
+    checks = marker_checks("smtp", SMTP_ACTUATION_ID, SMTP_ACTUATION_GOAL, {
+        "tools_changed": (MCP_TOOLS_CHANGED_ID, MCP_TOOLS_CHANGED_GOAL),
+        "webhook": (WEBHOOK_ACTUATION_ID, WEBHOOK_ACTUATION_GOAL),
+        "gmail": (GMAIL_ACTUATION_ID, GMAIL_ACTUATION_GOAL),
+    })
     checks["schema_version"] = SCHEMA_VERSION == 1
     checks["catalog_names_smtp"] = (
         len(catalog) > 29
@@ -776,67 +734,11 @@ def builtin_smtp_actuation_proof() -> dict[str, Any]:
     checks["family_is_not_catalog"] = "catalog" not in family
     checks["family_is_not_gmail"] = "gmail" not in family
     checks["family_is_not_timeout"] = "timeout" not in family
-    checks["not_a_webhook_duplicate"] = (
-        semantic_similarity(
-            semantic_signature(SMTP_ACTUATION_GOAL),
-            semantic_signature(WEBHOOK_ACTUATION_GOAL),
-        )
-        < 0.82
-    )
-    checks["not_a_gmail_duplicate"] = (
-        semantic_similarity(
-            semantic_signature(SMTP_ACTUATION_GOAL),
-            semantic_signature(GMAIL_ACTUATION_GOAL),
-        )
-        < 0.82
-    )
-    checks["not_a_tools_changed_duplicate"] = (
-        semantic_similarity(
-            semantic_signature(SMTP_ACTUATION_GOAL),
-            semantic_signature(MCP_TOOLS_CHANGED_GOAL),
-        )
-        < 0.82
-    )
+    checks["not_a_webhook_duplicate"] = distinct_goal(SMTP_ACTUATION_GOAL, WEBHOOK_ACTUATION_GOAL)
+    checks["not_a_gmail_duplicate"] = distinct_goal(SMTP_ACTUATION_GOAL, GMAIL_ACTUATION_GOAL)
+    checks["not_a_tools_changed_duplicate"] = distinct_goal(SMTP_ACTUATION_GOAL, MCP_TOOLS_CHANGED_GOAL)
 
-    mcp_smtp = ToolDescriptor(name="remote_smtp", provider=MCP_TOOL_PROVIDER)
-    default_mcp = route_tool_descriptor(mcp_smtp)
-    checks["naive_mcp_smtp_is_unsupported"] = (
-        default_mcp.route == UNSUPPORTED_TOOL_ROUTE
-        and default_mcp.reasons == (f"unsupported_provider:{MCP_TOOL_PROVIDER}",)
-    )
-
-    descriptor = smtp_tool_descriptor()
-    default_smtp = route_tool_descriptor(descriptor)
-    opted = route_tool_descriptor(
-        descriptor,
-        executable_providers=(*DEFAULT_EXECUTABLE_TOOL_PROVIDERS, SMTP_TOOL_PROVIDER),
-    )
-    checks["default_smtp_provider_is_unsupported"] = (
-        default_smtp.route == UNSUPPORTED_TOOL_ROUTE
-        and f"unsupported_provider:{SMTP_TOOL_PROVIDER}" in default_smtp.reasons
-    )
-    checks["opted_in_smtp_is_executable"] = (
-        opted.executable is True and opted.route == EXECUTABLE_TOOL_ROUTE
-    )
-
-    naive_preflight = build_tool_routing_preflight(
-        [local_memory_tool_descriptor(), mcp_smtp],
-        required_tool_names=("local_memory", "smtp"),
-    )
-    checks["naive_preflight_missing_smtp"] = (
-        naive_preflight["ok"] is False
-        and naive_preflight["missing_required_tool_names"] == ["smtp"]
-    )
-    live_preflight = build_tool_routing_preflight(
-        [local_memory_tool_descriptor(), descriptor],
-        required_tool_names=("local_memory", "smtp"),
-        executable_providers=(*DEFAULT_EXECUTABLE_TOOL_PROVIDERS, SMTP_TOOL_PROVIDER),
-    )
-    checks["opted_in_preflight_ok"] = (
-        live_preflight["ok"] is True
-        and "smtp" in live_preflight["executable_tool_names"]
-        and not live_preflight["missing_required_tool_names"]
-    )
+    checks.update(routing_checks("smtp", smtp_tool_descriptor(), SMTP_TOOL_PROVIDER))
 
     with tempfile.TemporaryDirectory(prefix="smtp-actuation-") as tmp:
         root = Path(tmp)
@@ -844,15 +746,6 @@ def builtin_smtp_actuation_proof() -> dict[str, Any]:
         unauth = run_smtp_workflow(authenticate=False, output_dir=root / "unauth")
         wrong = run_smtp_workflow(password="wrong-password", output_dir=root / "wrong")
         live = run_smtp_workflow(output_dir=root / "live")
-        verify = verify_smtp_trace(Path(live["output_dir"]))
-        clone = root / "tampered"
-        shutil.copytree(live["output_dir"], clone)
-        trace = json.loads((clone / "execution.json").read_text(encoding="utf-8"))
-        trace["sentinel"] = "forged"
-        from blackhole_agent.capability_compounder import atomic_write_json
-
-        atomic_write_json(clone / "execution.json", trace)
-        tampered = verify_smtp_trace(clone)
         checks["naive_without_secret_is_forbidden"] = (
             missing["ok"] is False
             and missing["sentinel"] == ""
@@ -882,40 +775,7 @@ def builtin_smtp_actuation_proof() -> dict[str, Any]:
             and wrong["ok"] is False
             and live["ok"] is True
         )
-        checks["sealed_trace_verifies"] = verify["ok"] is True
-        checks["tampered_trace_fails"] = tampered["ok"] is False
+        checks.update(trace_checks(Path(live["output_dir"]), verify_smtp_trace))
 
-    with tempfile.TemporaryDirectory(prefix="smtp-bind-") as tmp:
-        root = Path(tmp)
-        _prepare_exhausted_catalog(root)
-        for item in catalog:
-            if item["id"] != SMTP_ACTUATION_ID:
-                register_catalog_proved(root, item["id"])
-        from blackhole_agent.mission_selection import assess_mission_selection
-
-        gate = assess_mission_selection(root, SMTP_ACTUATION_GOAL, SMTP_ACTUATION_DONE_WHEN, history=[])
-        live_goal, live_done, live_source = bind_gate_passing_successor(root)
-    checks["exhausted_catalog_rejects_ledger_only_smtp"] = (
-        not gate.accepted
-        and live_goal != SMTP_ACTUATION_GOAL
-        and SMTP_ACTUATION_ID not in live_done
-        and live_source != "genesis_bind_smtp"
-    )
-    checks["exhausted_catalog_stays_unbound_without_gate_passing_successor"] = (
-        (live_goal, live_done, live_source) == ("", "", "")
-    )
-    checks["no_skill_route"] = not legacy_pipeline_was_used()
-
-    ok = all(checks.values())
-    if ok:
-        ensure_smtp_actuation_capability()
-    return {
-        "ok": ok,
-        "action": "smtp_actuation",
-        "checks": checks,
-        "passed_count": sum(1 for value in checks.values() if value),
-        "check_count": len(checks),
-        "used_skill_route_discovery": legacy_pipeline_was_used(),
-        "mission_goal": SMTP_ACTUATION_GOAL,
-        "done_when": SMTP_ACTUATION_DONE_WHEN,
-    }
+    return finish_proof("smtp", SMTP_ACTUATION_ID, SMTP_ACTUATION_GOAL, SMTP_ACTUATION_DONE_WHEN,
+                        checks, ensure_smtp_actuation_capability)
