@@ -152,6 +152,21 @@ uv run blackhole --repos vpg/titon.cache --event-archive 2015-01-01-15.json.gz \
 
 Repeat `--event-archive` to read several plain or gzipped JSON Lines files in one batch. The default import runs offline. It adds unseen events that match the live digest rules and preserves the checkpoint for the next live poll.
 
+A complete local Git mirror can also supply commit observations during a GitHub outage.
+
+```bash
+uv run blackhole --repos example/instrument --git-mirror /mirrors/instrument.git \
+  --git-ref refs/heads/main --max-events-per-repo 50 --output-dir ./digests
+```
+
+The first poll publishes the current tip. Later polls follow both parents of merges
+and publish each observed commit once per repository and cursor. Each digest records
+the old and new tip and identifies a rewritten ref. Run the command again while
+`source.complete` is false to finish the recorded range. Keep the last published
+tip and any unfinished target available in the mirror. If Git has pruned either
+commit, restore its history before retrying. An unchanged ref produces no new digest.
+Omit `--git-ref` to follow the branch named by the mirror's HEAD.
+
 Independent feeds can use separate `--state` files with the same `--output-dir`
 and `--memory`. Their publications take turns and contribute to one learned
 history. If a writer exits after preparing a batch, the next poll, import,

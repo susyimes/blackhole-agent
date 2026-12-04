@@ -120,6 +120,19 @@
             "kind": { "const": "github_event_archive" },
             "files": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "ref", "before", "head", "change", "complete"],
+          "properties": {
+            "kind": { "const": "git_mirror" },
+            "ref": { "type": "string", "pattern": "^refs/" },
+            "before": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" },
+            "head": { "type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" },
+            "change": { "enum": ["initial", "fast_forward", "rewrite"] },
+            "complete": { "type": "boolean" }
+          }
         }
       ]
     },

@@ -30,6 +30,7 @@ from blackhole_agent.deferred_growth import (
 )
 from blackhole_agent.experience_fuel import harvest_experience, merge_experience_into_proposals
 from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, json_text
+from blackhole_agent.git_mirror import GitMirror, InvalidGitMirror
 from blackhole_agent.github_event_pages import UnmatchedEventPage, discard_partial_page_writes, get_event_page
 from blackhole_agent.github_quota import FeedBacklog, GitHubQuota
 from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt, growth_route
@@ -105,6 +106,7 @@ _EVENT_ROUTES = {
     **dict.fromkeys(REVIEW_ACTIVITY_EVENT_KINDS, _REVIEW_ROUTE),
     "PullRequestEvent": EventRoute("code_patch", "compare the pull request approach with local agent behavior before drafting a change"),
     "PushEvent": EventRoute("test", "cluster commit messages and keep only patterns with clear test evidence"),
+    "GitCommit": EventRoute("follow_up_issue", "inspect the recorded commit before proposing a local change"),
     "ReleaseEvent": EventRoute("documentation", "review release notes for reusable implementation or workflow changes"),
     "RepositoryTrend": EventRoute("follow_up_issue", "review the repository for reusable patterns and turn only one concrete lesson into a validation task"),
 }
@@ -260,6 +262,7 @@ class GrowthState:
     pending_pushes: list[tuple[str, GitHubEvent]] = field(default_factory=list)
     partial_poll_anchors: dict[str, str] = field(default_factory=dict)
     displaced_trends: dict[str, dict] = field(default_factory=dict)
+    mirror_cursors: dict[str, dict] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrowthState":
@@ -272,6 +275,7 @@ class GrowthState:
             trend_watchlist=data["trend_watchlist"] if isinstance(data.get("trend_watchlist"), dict) else {},
             trend_details_by_repo=deepcopy(data.get("trend_details_by_repo", {})),
             displaced_trends=deepcopy(data.get("displaced_trends", {})),
+            mirror_cursors=dict(data.get("mirror_cursors", {})),
             trend_seen_repositories=set(data.get("trend_seen_repositories", [])),
             trend_last_stars_by_repo={
                 str(repo): int(stars) for repo, stars in dict(data.get("trend_last_stars_by_repo", {})).items()
@@ -289,6 +293,7 @@ class GrowthState:
             "trend_watchlist": self.trend_watchlist,
             "trend_details_by_repo": self.trend_details_by_repo,
             **({"displaced_trends": self.displaced_trends} if self.displaced_trends else {}),
+            **({"mirror_cursors": self.mirror_cursors} if self.mirror_cursors else {}),
             "pending_pushes": [(scope, asdict(event)) for scope, event in self.pending_pushes],
         }
 
@@ -2708,6 +2713,8 @@ def render_markdown_digest(digest: dict[str, Any]) -> str:
     source = digest.get("source")
     if source and source.get("kind") == "github_event_archive":
         lines.extend(["## Event archives", "", *(f"- `{name}`" for name in source["files"]), ""])
+    elif source and source.get("kind") == "git_mirror":
+        lines.extend(["## Git mirror", "", _mirror_notice(source), ""])
     elif source:
         lines.extend(
             [
@@ -3501,6 +3508,8 @@ def run_intake_once(
     max_events_per_repo: int = 100,
     trend_config: GitHubTrendConfig | None = None,
     event_archives: list[Path] | None = None,
+    git_mirror: Path | None = None,
+    git_ref: str | None = None,
     client: GitHubEventsClient | None = None,
     repo_path: Path = Path("."),
     self_model_path: Path | None = None,
@@ -3514,8 +3523,12 @@ def run_intake_once(
     allow_partial_feeds: bool = False,
     promotion_history: Path | None = None,
 ) -> DigestWriteResult | None:
-    """Publish new observations. Reimporting already consumed archives is a no-op."""
+    """Publish new observations from a live feed, an event archive, or a local Git mirror."""
     repo_specs = repos or []
+    if git_ref is not None and git_mirror is None:
+        raise InvalidGitMirror("--git-ref requires --git-mirror")
+    if git_mirror is not None and (len(repo_specs) != 1 or trend_config is not None or event_archives):
+        raise InvalidGitMirror("--git-mirror requires exactly one --repos owner/name and its own intake run")
     if event_archives and (not repo_specs or trend_config is not None):
         raise ValueError("Archive backfill requires an explicit repository list")
     if not repo_specs and trend_config is None:
@@ -3533,8 +3546,9 @@ def run_intake_once(
         )
         if {p.resolve() for p in event_archives}.intersection(p.resolve() for p in destinations):
             raise InvalidEventArchive("Event archives and intake outputs must be distinct files")
+    mirror = GitMirror(git_mirror, (output_dir, state_file, memory_file)) if git_mirror is not None else None
     if proposal_mode is None:
-        proposal_mode = "heuristic" if event_archives else DEFAULT_PROPOSAL_MODE
+        proposal_mode = "heuristic" if event_archives or mirror is not None else DEFAULT_PROPOSAL_MODE
 
     with intake_writer(output_dir, state_file, memory_file, event_archives or ()) as publish:
         state = load_state(state_file)
@@ -3542,7 +3556,22 @@ def run_intake_once(
         _refresh_promotion_feedback(memory, output_dir, promotion_history)
         poll_started_at = datetime.now(timezone.utc)
         generated_at = poll_started_at.isoformat().replace("+00:00", "Z")
-        if event_archives:
+        if mirror is not None:
+            repo = normalized_repos[0]
+            page = mirror.read_page(repo, git_ref, state.mirror_cursors, max_events_per_repo)
+            if page is None:
+                return None
+            source, commits = page
+            events = []
+            for commit in commits:
+                event_id = f"git:{repo.casefold()}:{commit.oid}"
+                if event_id not in state.seen_event_ids:
+                    events.append(GitHubEvent(id=event_id, repo=repo, kind="GitCommit", actor="",
+                                              created_at=commit.timestamp, title=commit.subject or f"Commit {commit.oid}",
+                                              url=f"{_repo_url(repo)}/commit/{commit.oid}", summary=""))
+                    state.seen_event_ids.add(event_id)
+            batch = EventBatch([repo], events, source)
+        elif event_archives:
             events = read_event_archives(event_archives, normalized_repos, state)
             if not events:
                 return None
@@ -3763,12 +3792,19 @@ def _repo_url(repo: str) -> str:
     return f"https://github.com/{repo}"
 
 
+def _mirror_notice(source: dict) -> str:
+    progress = "complete" if source["complete"] else "more commits pending"
+    return f"{source['ref']} ({source['change']}, {progress}): {source['before'] or 'start'} -> {source['head']}"
+
+
 def _scheduled_intakes(interval_seconds: int, **options: Any) -> Iterator[DigestWriteResult]:
     while True:
         try:
             result = run_intake_once(**options, allow_partial_feeds=bool(interval_seconds))
         except InvalidEventArchive as error:
             raise typer.BadParameter(str(error), param_hint="--event-archive") from error
+        except InvalidGitMirror as error:
+            raise typer.BadParameter(str(error), param_hint="--git-mirror") from error
         except _RETRYABLE_GITHUB_ERRORS as error:
             if not interval_seconds:
                 raise
@@ -3777,7 +3813,8 @@ def _scheduled_intakes(interval_seconds: int, **options: Any) -> Iterator[Digest
         else:
             retry_at = 0
             if result is None:
-                console.print("The selected repositories have no new archived events.")
+                console.print("The Git ref is up to date." if options.get("git_mirror")
+                              else "The selected repositories have no new archived events.")
             else:
                 yield result
                 retry_at = result.retry_at
@@ -3791,6 +3828,8 @@ def _scheduled_intakes(interval_seconds: int, **options: Any) -> Iterator[Digest
 def main(
     repos: str = typer.Option("", "--repos", "-r", help="Optional comma-separated repositories; omit to discover public GitHub trends."),
     event_archive: list[Path] | None = typer.Option(None, "--event-archive", exists=True, dir_okay=False, help="Backfill --repos from a local GH Archive JSON Lines or .gz file. Repeat to import multiple files together."),
+    git_mirror: Path | None = typer.Option(None, "--git-mirror", exists=True, file_okay=False, help="Read commits offline from a complete local Git repository for one --repos owner/name."),
+    git_ref: str | None = typer.Option(None, "--git-ref", help="Fully qualified mirror ref to watch. Defaults to the branch named by HEAD."),
     trend_query: str = typer.Option("", "--trend-query", help="Additional GitHub repository search terms, such as language:Python or topic:agents."),
     trend_window_days: int = typer.Option(7, "--trend-window-days", min=1, help="Discover repositories created within this many days."),
     trend_min_stars: int = typer.Option(25, "--trend-min-stars", min=0, help="Minimum stars for discovered trend repositories."),
@@ -3808,7 +3847,7 @@ def main(
     token_env: str = typer.Option("GITHUB_TOKEN", "--token-env", help="Environment variable containing a GitHub token."),
     topics: str = typer.Option("", "--topics", help="Comma-separated relevance terms. Defaults to agent/workflow/test/security topics."),
     lookback_hours: int = typer.Option(24, "--lookback-hours", min=1, help="Hours to look back from each repository's last successful poll, or from now on its first poll."),
-    max_events_per_repo: int = typer.Option(100, "--max-events-per-repo", min=1, max=100, help="GitHub event page size; all Link-paginated pages are fetched."),
+    max_events_per_repo: int = typer.Option(100, "--max-events-per-repo", min=1, max=100, help="Commits per mirror poll or page size for live GitHub events."),
     interval_seconds: int = typer.Option(0, "--interval-seconds", min=0, help="Run forever at this interval; 0 runs exactly once."),
     evolution_mode: str = typer.Option("digest", "--evolution-mode", help="One of: digest, plan, codex."),
     kernel: str = typer.Option("codex", "--kernel", help="CLI kernel for LLM interpretation and mutation: codex, grok, or kimi."),
@@ -3816,7 +3855,7 @@ def main(
     force_evolve: bool = typer.Option(False, "--force-evolve", help="Create a fallback self-evolution task even without matched signals."),
     branch_prefix: str = typer.Option("codex/blackhole-evolve", "--branch-prefix", help="Branch prefix used by mutation mode."),
     self_model_path: Path = typer.Option(DEFAULT_SELF_MODEL_PATH, "--self-model-path", help="Repository-relative self-model file for revisable self-recognition."),
-    proposal_mode: str | None = typer.Option(None, "--proposal-mode", help="One of: heuristic, llm, hybrid. Defaults to hybrid for live polls and heuristic for event archives."),
+    proposal_mode: str | None = typer.Option(None, "--proposal-mode", help="One of: heuristic, llm, hybrid. Defaults to hybrid for live polls and heuristic for offline sources."),
     proposal_model: str | None = typer.Option(None, "--proposal-model", help="Model for read-only LLM proposal interpretation. Defaults to --model when omitted."),
     proposal_timeout_seconds: int = typer.Option(180, "--proposal-timeout-seconds", min=1, help="Timeout for read-only LLM proposal interpretation."),
     model: str | None = typer.Option(None, "-m", "--model", help="Model to pass to the selected CLI kernel."),
@@ -3833,13 +3872,15 @@ def main(
     extra_instruction: str = typer.Option("", "--extra-instruction", help="Additional instruction appended to the self-evolution task."),
 ) -> None:
     # fmt: on
+    if git_ref is not None and git_mirror is None:
+        raise typer.BadParameter("--git-ref requires --git-mirror")
     if resume_deferred is not None and (
-        evolution_mode != "codex" or event_archive or rebuild_memory or recover_proposal_review is not None
+        evolution_mode != "codex" or event_archive or git_mirror is not None or rebuild_memory or recover_proposal_review is not None
     ):
         raise typer.BadParameter("--resume-deferred-plan requires --evolution-mode codex and a separate run from imports or recovery")
     if rebuild_memory or recover_proposal_review is not None:
-        if event_archive or (rebuild_memory and recover_proposal_review is not None):
-            raise typer.BadParameter("Choose one of --rebuild-memory, --recover-proposal-review or --event-archive")
+        if event_archive or git_mirror is not None or (rebuild_memory and recover_proposal_review is not None):
+            raise typer.BadParameter("Choose one of --rebuild-memory, --recover-proposal-review, --git-mirror or --event-archive")
         try:
             if recover_proposal_review is None:
                 recovered = rebuild_growth_memory(output_dir, state_path or output_dir / "state.json",
@@ -3916,7 +3957,7 @@ def main(
 
     for result in _scheduled_intakes(
         interval_seconds, repos=repo_list, output_dir=output_dir, state_path=state_path, memory_path=memory_path,
-        promotion_history=promotion_history, event_archives=event_archive,
+        promotion_history=promotion_history, event_archives=event_archive, git_mirror=git_mirror, git_ref=git_ref,
         token=token, topics=topic_list, lookback_hours=lookback_hours, max_events_per_repo=max_events_per_repo,
         trend_config=trend_config, repo_path=repo_path.resolve(), self_model_path=self_model_path,
         proposal_mode=proposal_mode, proposal_model=proposal_model or model, proposal_profile=profile,
@@ -3927,6 +3968,8 @@ def main(
             console.print(notice)
         elif source.get("kind") == "github_event_archive":
             console.print(f"Imported events from {len(source['files'])} archive file(s).")
+        elif source.get("kind") == "git_mirror":
+            console.print(_mirror_notice(source), markup=False)
         elif source:
             console.print(
                 f"Trend search tracked {len(source.get('repositories') or [])} repo(s) "

@@ -2144,6 +2144,30 @@ def interrupt_after_replacement(monkeypatch, target):
     monkeypatch.setattr(os, "replace", interrupt)
 
 
+def test_linked_mirror_recovers_interrupted_publication_alongside_live_feed(tmp_path, monkeypatch):
+    checkout, linked, output = (tmp_path / name for name in ("checkout", "linked", "reports"))
+    git = init_growth_checkout(checkout)
+    git("worktree", "add", "-q", "-b", "review/sampling", str(linked))
+    options = dict(git_mirror=linked, repos=["example/repo"], output_dir=output, repo_path=tmp_path)
+    live = poll_releases(tmp_path, "release-one", output_dir=output).digest
+    with monkeypatch.context() as patcher:
+        interrupt_after_replacement(patcher, output / "latest.json")
+        with pytest.raises(OSError, match="interrupted"):
+            run_intake_once(**options)
+    assert run_intake_once(**options) is None  # The journal finished the original page before reading the ref.
+    digest = json.loads((output / "latest.json").read_bytes())
+    assert digest["source"]["ref"] == "refs/heads/review/sampling" and digest["cursor"] == live["cursor"]
+    memory = json.loads((output / "memory.json").read_bytes())
+    assert memory["repositories"]["example/repo"]["useful_signals"] == 2
+    assert len(list(output.glob("github-growth-digest-*.json"))) == 2
+    cursor = (output / "state.json").read_bytes()
+    with pytest.raises(github_growth.InvalidGitMirror):
+        run_intake_once(**options, git_ref="refs/heads/missing")
+    with pytest.raises(github_growth.InvalidGitMirror, match="Git metadata"):
+        run_intake_once(**options, memory_path=checkout / ".git/config")
+    assert (output / "state.json").read_bytes() == cursor and git("rev-parse", "HEAD") == digest["source"]["head"]
+
+
 def test_recovery_finishes_at_original_destinations_after_reconfiguration(tmp_path, monkeypatch):
     old = tmp_path / "old"
     cursor = tmp_path / "state.json"
