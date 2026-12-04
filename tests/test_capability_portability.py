@@ -22,7 +22,8 @@ from blackhole_agent.capability_portability import (
 )
 
 
-@pytest.mark.parametrize("name", ["../outside", "/outside", "C:/outside", "C:outside", "a\\..\\outside", "a:stream"])
+@pytest.mark.parametrize("name", ["../outside", "/outside", "C:/outside", "C:outside", "a\\..\\outside", "a:stream",
+                                  "src/.Git/config"])
 def test_checkout_rejects_escaping_paths(name: str) -> None:
     with pytest.raises(ValueError, match="unsupported snapshot path"):
         list(_tree_entries(io.BytesIO(b"100644 blob id\t" + name.encode() + b"\0")))
@@ -53,6 +54,9 @@ def test_committed_modes_and_incomplete_export(tmp_path: Path) -> None:
         checkout_pristine_source(dest, repo=tmp_path)
     empty = tmp_path / "empty"
     empty.mkdir()
+    with pytest.raises(ValueError, match=r"No unique .gitmodules entry for submodule src/submodule at"):
+        checkout_pristine_source(empty, repo=tmp_path, revision=commit(), recurse_submodules=True)
+    assert not any(empty.iterdir())
     for mode, oid, reason in (("120000", blob, "unsupported snapshot mode"),
                               ("100644", git("hash-object", "--stdin", data=b"unavailable\n"), "blob unavailable")):
         git("update-index", "--add", "--cacheinfo", mode, oid, "tests/unavailable")

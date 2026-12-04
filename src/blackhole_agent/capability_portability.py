@@ -19,7 +19,7 @@ import sys
 import tempfile
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Mapping, Sequence
+from typing import Any, BinaryIO, Iterator, Mapping, NamedTuple, Sequence
 
 from blackhole_agent.capability_compounder import (
     atomic_write_json,
@@ -61,14 +61,26 @@ def _nul_records(listing: BinaryIO) -> Iterator[bytes]:
         raise ValueError("incomplete Git tree listing")
 
 
+def _windows_reserved(name: str) -> bool:
+    if check := getattr(os.path, "isreserved", None):
+        return check(name)
+    return any(part.endswith((" ", ".")) or Path(part).is_reserved() for part in name.split("/"))
+
+
+def _relative_name(raw: bytes) -> str:
+    name = os.fsdecode(raw)
+    parts = name.split("/")
+    if ("\\" in name or ":" in name or any(part.casefold() in {"", ".", "..", ".git"} for part in parts)
+            or os.name == "nt" and _windows_reserved(name)):
+        raise ValueError(f"unsupported snapshot path: {name!r}")
+    return name
+
+
 def _tree_entries(listing: BinaryIO) -> Iterator[tuple[bytes, bytes, str]]:
     for entry in _nul_records(listing):
         meta, raw = entry.split(b"\t", 1)
         mode, _, oid = meta.split()
-        name = os.fsdecode(raw)
-        if "\\" in name or ":" in name or any(p in {"", ".", ".."} for p in name.split("/")):
-            raise ValueError(f"unsupported snapshot path: {name!r}")
-        yield mode, oid, name
+        yield mode, oid, _relative_name(raw)
 
 
 def _write_blob(stream: BinaryIO, oid: bytes, path: Path) -> None:
@@ -87,18 +99,22 @@ def _write_blob(stream: BinaryIO, oid: bytes, path: Path) -> None:
         raise ValueError(f"incomplete Git blob {oid.decode()}")
 
 
-def _export_tree(stage: Path, git: list[str], env: dict[str, str], commit: str) -> int:
+def _export_tree(stage: Path, git: list[str], env: dict[str, str], commit: str,
+                 paths: Sequence[str]) -> tuple[int, dict[str, str]]:
     count = 0
-    missing = set(ARCHIVE_PATHS)
+    links = {}
+    missing = set(paths)
     # Spool both lists so Git can stream ahead without buffering a vendor tree in Python.
     with tempfile.TemporaryFile() as listing, tempfile.TemporaryFile() as requests:
-        subprocess.run([*git, "ls-tree", "--full-tree", "-rtz", commit, "--", *ARCHIVE_PATHS],
+        subprocess.run([*git, "ls-tree", "--full-tree", "-rtz", commit, "--", *paths],
                        env=env, stdout=listing, check=True)
         listing.seek(0)
         for mode, oid, name in _tree_entries(listing):
             missing.discard(name)
             if mode in (b"040000", b"160000"):
-                (stage / name).mkdir()  # A gitlink is an uninitialized directory.
+                (stage / name).mkdir()
+                if mode == b"160000":
+                    links[name] = oid.decode("ascii")
             elif mode in (b"100644", b"100755"):
                 requests.write(oid + b"\n")
                 count += 1
@@ -119,7 +135,51 @@ def _export_tree(stage: Path, git: list[str], env: dict[str, str], commit: str) 
                         target.chmod(0o755)
             if code := blobs.wait():
                 raise subprocess.CalledProcessError(code, command)
-    return count
+    return count, links
+
+
+class _ReleaseTree(NamedTuple):
+    mount: Path
+    git: list[str]
+    commit: str
+    fallback_stores: tuple[Path, ...] = ()
+
+
+def _submodule_sources(parent: _ReleaseTree, env: dict[str, str], links: dict[str, str]) -> Iterator[_ReleaseTree]:
+    config = subprocess.run([*parent.git, "config", "--no-includes", "--null", "--blob", f"{parent.commit}:.gitmodules",
+                             "--get-regexp", r"^submodule\..*\.path$"], env=env, capture_output=True)
+    names: dict[str, list[bytes]] = {}
+    if config.returncode == 0:
+        for record in config.stdout.split(b"\0")[:-1]:
+            key, _, path = record.partition(b"\n")
+            names.setdefault(os.fsdecode(path), []).append(key[len(b"submodule."):-len(b".path")])
+    # Linked worktrees can have private module stores or use objects populated in the primary checkout.
+    stores = []
+    for option in ("--git-dir", "--git-common-dir"):
+        location = subprocess.check_output([*parent.git, "rev-parse", "--path-format=absolute", option], env=env)
+        stores.append(Path(os.fsdecode(location.removesuffix(b"\n"))) / "modules")
+    for path, pin in links.items():
+        mount = parent.mount / path
+        label = f"submodule {mount.as_posix()} at {pin}"
+        candidates = names.get(path, [])
+        if len(candidates) != 1:
+            raise ValueError(f"No unique .gitmodules entry for {label}")
+        name = _relative_name(candidates[0])
+        directories = []
+        for store in dict.fromkeys([*stores, *parent.fallback_stores]):
+            directory = (store / name).resolve()
+            if directory.is_relative_to(store.resolve()) and directory.is_dir():
+                directories.append(directory)
+        for directory in directories:
+            # The stored core.worktree may have been removed by deinit.
+            source = ["git", f"--git-dir={directory}", "--work-tree=."]
+            obj = subprocess.run([*source, "cat-file", "-t", pin], env=env, capture_output=True)
+            if obj.returncode == 0 and obj.stdout.strip() == b"commit":
+                # A nonrecursive initialization here may leave grandchildren only in another worktree's store.
+                yield _ReleaseTree(mount, source, pin, tuple(repo / "modules" for repo in directories))
+                break
+        else:
+            raise ValueError(f"Missing local commit for {label}")
 
 
 _LFS_VERSIONS = {b"version https://git-lfs.github.com/spec/v1", b"version https://hawser.github.com/spec/v1",
@@ -153,7 +213,7 @@ def _materialize_pointer(target: Path, name: str, objects: Path) -> bool:
     return True
 
 
-def _materialize_lfs(stage: Path, git: list[str], env: dict[str, str], commit: str) -> int:
+def _materialize_lfs(stage: Path, git: list[str], env: dict[str, str], commit: str, paths: Sequence[str]) -> int:
     def query(*args: str) -> str:
         return os.fsdecode(subprocess.check_output([*git, *args], env=env).removesuffix(b"\n"))
 
@@ -161,17 +221,15 @@ def _materialize_lfs(stage: Path, git: list[str], env: dict[str, str], commit: s
     storage = query("config", "--default", "lfs", "--get", "lfs.storage") or "lfs"
     objects = common / storage / "objects"
     # An empty Git directory excludes uncommitted info/attributes, which outranks even --attr-source.
-    view = stage.parent / "attributes.git"
-    view.mkdir()
     isolated = dict(env, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
     object_format = query("rev-parse", "--show-object-format")
-    subprocess.run(["git", "init", "--bare", "-q", "--template=", f"--object-format={object_format}"],
-                   cwd=view, env=isolated, check=True)
-    filters = [f":(top,attr:filter=lfs){path}" for path in ARCHIVE_PATHS]
+    filters = [f":(top,attr:filter=lfs){path}" for path in paths or ("",)]
     command = ["git", "-c", f"core.attributesFile={os.devnull}", "--attr-source=" + commit,
                "ls-files", "--with-tree=" + commit, "-z", "--", *filters]
     count = 0
-    with tempfile.TemporaryFile() as listing:
+    with tempfile.TemporaryDirectory(prefix="release-attributes-") as view, tempfile.TemporaryFile() as listing:
+        subprocess.run(["git", "init", "--bare", "-q", "--template=", f"--object-format={object_format}"],
+                       cwd=view, env=isolated, check=True)
         subprocess.run(command, cwd=view, env=dict(isolated, GIT_OBJECT_DIRECTORY=str(common / "objects")),
                        stdout=listing, check=True)
         listing.seek(0)
@@ -184,8 +242,8 @@ def _materialize_lfs(stage: Path, git: list[str], env: dict[str, str], commit: s
 
 
 def checkout_pristine_source(dest: Path, *, repo: Path | None = None, revision: str = "HEAD",
-                             materialize_lfs: bool = False) -> dict[str, Any]:
-    """Export a pinned release, optionally resolving its LFS assets from verified local content."""
+                             materialize_lfs: bool = False, recurse_submodules: bool = False) -> dict[str, Any]:
+    """Export a pinned release and its requested dependencies using only local Git storage."""
     root = _native_path(dest.parent) / dest.name
     if os.path.lexists(root):
         info = root.lstat()
@@ -200,11 +258,32 @@ def checkout_pristine_source(dest: Path, *, repo: Path | None = None, revision: 
     with tempfile.TemporaryDirectory(prefix=".pristine-", dir=root.parent) as work:
         stage = Path(work) / "tree"
         stage.mkdir()
-        count = _export_tree(stage, git, env, commit)
-        details = {"lfs_files": _materialize_lfs(stage, git, env, commit)} if materialize_lfs else {}
+        pending = [_ReleaseTree(Path(), git, commit)]
+        count = lfs_files = 0
+        submodules = {}
+        while pending:
+            source = pending.pop()
+            output = stage / source.mount
+            paths = () if source.mount.parts else ARCHIVE_PATHS
+            try:
+                written, links = _export_tree(output, source.git, env, source.commit, paths)
+                count += written
+                if materialize_lfs:
+                    lfs_files += _materialize_lfs(output, source.git, env, source.commit, paths)
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                if source.mount.parts:
+                    raise ValueError(f"Submodule {source.mount.as_posix()} at {source.commit}: {error}") from error
+                raise
+            if recurse_submodules and links:
+                pending.extend(_submodule_sources(source, env, links))
+            if source.mount.parts:
+                submodules[source.mount.as_posix()] = source.commit
         if root.exists():
             root.rmdir()
         stage.rename(root)
+    details: dict[str, Any] = {"lfs_files": lfs_files} if materialize_lfs else {}
+    if recurse_submodules:
+        details["submodules"] = submodules
     return {"dest": str(dest), "file_count": count, "commit": commit, **details}
 
 
@@ -257,7 +336,7 @@ def _stamp_capability_red(checkout: Path, capability_id: str) -> None:
 
 
 def run_portability_plane(*, repo: Path | None = None, revision: str = "HEAD",
-                          materialize_lfs: bool = False) -> dict[str, Any]:
+                          materialize_lfs: bool = False, recurse_submodules: bool = False) -> dict[str, Any]:
     """Run both clean trials and the drift control on one resolved release."""
 
     with tempfile.TemporaryDirectory(
@@ -268,7 +347,8 @@ def run_portability_plane(*, repo: Path | None = None, revision: str = "HEAD",
         checkout_b = base / "checkout-b"
         checkout_c = base / "checkout-c"
 
-        snapshot = checkout_pristine_source(checkout_a, repo=repo, revision=revision, materialize_lfs=materialize_lfs)
+        snapshot = checkout_pristine_source(checkout_a, repo=repo, revision=revision, materialize_lfs=materialize_lfs,
+                                           recurse_submodules=recurse_submodules)
         shutil.copytree(checkout_a, checkout_b)
         shutil.copytree(checkout_a, checkout_c)
         checkouts = {
@@ -409,13 +489,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--revision", default="HEAD", help="commit, tag or branch to export or run (default: HEAD)")
     parser.add_argument("--materialize-lfs", action="store_true",
                         help="verify and export binary assets from local Git LFS storage")
+    parser.add_argument("--recurse-submodules", action="store_true",
+                        help="export pinned submodule source from local Git module stores")
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args(argv)
-    if args.materialize_lfs and args.verify:
-        parser.error("--materialize-lfs requires --export or --run")
+    if (args.materialize_lfs or args.recurse_submodules) and args.verify:
+        parser.error("release materialization requires --export or --run")
 
     try:
-        release = dict(repo=args.repo, revision=args.revision, materialize_lfs=args.materialize_lfs)
+        release = dict(repo=args.repo, revision=args.revision, materialize_lfs=args.materialize_lfs,
+                       recurse_submodules=args.recurse_submodules)
         if args.export is not None:
             summary = {"ok": True, **checkout_pristine_source(args.export, **release)}
         elif args.run:

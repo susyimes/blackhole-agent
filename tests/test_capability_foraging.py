@@ -673,35 +673,61 @@ def test_pypi_dep_cache_ignores_npm_tgz(tmp_path: Path) -> None:
     assert _cached_pypi_archive("mdurl", tmp_path) is None
 
 
+_PARSER_SOURCE = """\
+class Parser:
+    def __init__(self, opts):
+        if opts is None:
+            raise TypeError('Parser options required')
+        self.opts = opts
+    def loads(self, text):
+        if not isinstance(text, str):
+            raise TypeError('loads expects a string')
+        return text.lower()
+"""
+
+_SHOUT_SOURCE = """\
+def shout(value):
+    if not isinstance(value, str):
+        raise TypeError('shout expects a string')
+    return value.upper()
+"""
+
+_INSTANCE_CODEC_SOURCE = """\
+class Codec:
+    def encode(self, text):
+        if not isinstance(text, str):
+            raise TypeError('encode expects a string')
+        return text.upper()
+"""
+
+
+def _write_python_module(root: Path, name: str, source: str) -> None:
+    *packages, leaf = name.split(".")
+    root.mkdir(parents=True, exist_ok=True)
+    for package in packages:
+        root /= package
+        root.mkdir(exist_ok=True)
+        (root / "__init__.py").touch()
+    (root / f"{leaf}.py").write_text(source, encoding="utf-8")
+
+
+def _infer_python_fixture(tmp_path: Path, slug: str, hint: str = "forage_ns"):
+    result = infer_acquisition_spec(
+        slug=slug, name=slug, hint=hint, source=tmp_path / "pkg", staging_root=tmp_path / "infer", close_deps=False,
+    )
+    assert result["ok"], result
+    return result
+
+
 def test_python_introspection_reflects_class_construct_args(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
-    pkg.mkdir()
-    (pkg / "forage_parser.py").write_text(
-        "class Parser:\n"
-        "    def __init__(self, opts):\n"
-        "        if opts is None:\n"
-        "            raise TypeError('Parser options required')\n"
-        "        self.opts = opts\n"
-        "    def loads(self, text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('loads expects a string')\n"
-        "        return text.lower()\n",
-        encoding="utf-8",
-    )
+    _write_python_module(pkg, "forage_parser", _PARSER_SOURCE)
     reflected = introspect_module(pkg, "forage_parser", ".")
     assert reflected["ok"], reflected
     parsed = next(candidate for candidate in reflected["candidates"] if candidate["name"] == "Parser.loads")
     assert parsed["python_class_instance"] is True
     assert parsed["constructor_requires_args"] is True
-    result = infer_acquisition_spec(
-        slug="forage-parser",
-        name="forage-parser",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_parser",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, "forage-parser", "forage_parser")
     assert result["record"]["winner"] == "Parser.loads"
     assert result["record"]["python_class_instance"] is True
     assert result["record"]["constructor_requires_args"] is True
@@ -728,15 +754,7 @@ def test_python_introspection_reflects_instance_own_methods_after_construct(tmp_
     assert "Parser.loads" in names
     parsed = next(candidate for candidate in reflected["candidates"] if candidate["name"] == "Parser.loads")
     assert parsed["python_class_instance"] is True
-    result = infer_acquisition_spec(
-        slug="forage-own",
-        name="forage-own",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_own",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, "forage-own", "forage_own")
     assert result["record"]["winner"] == "Parser.loads"
     assert result["record"]["python_class_instance"] is True
     assert result["spec"].provides == "parser_loads_output"
@@ -771,15 +789,7 @@ def test_python_introspection_reflects_class_static_without_construct(tmp_path: 
     assert hashed["python_class_static"] is True
     assert hashed.get("python_class_instance") is not True
     assert encoded["python_class_static"] is True
-    result = infer_acquisition_spec(
-        slug="forage-hasher",
-        name="forage-hasher",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_hasher",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, "forage-hasher", "forage_hasher")
     assert result["record"]["winner"] in {"Hasher.hash", "Hasher.encode"}
     assert result["record"]["python_class_static"] is True
     assert result["record"]["python_class_instance"] is False
@@ -788,21 +798,7 @@ def test_python_introspection_reflects_class_static_without_construct(tmp_path: 
 
 def test_python_introspection_reflects_nested_namespace_class_instance(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns"
-    ns.mkdir(parents=True)
-    (ns / "__init__.py").write_text("", encoding="utf-8")
-    (ns / "parser.py").write_text(
-        "class Parser:\n"
-        "    def __init__(self, opts):\n"
-        "        if opts is None:\n"
-        "            raise TypeError('Parser options required')\n"
-        "        self.opts = opts\n"
-        "    def loads(self, text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('loads expects a string')\n"
-        "        return text.lower()\n",
-        encoding="utf-8",
-    )
+    _write_python_module(pkg, "forage_ns.parser", _PARSER_SOURCE)
     reflected = introspect_module(pkg, "forage_ns", ".")
     assert reflected["ok"], reflected
     names = [candidate["name"] for candidate in reflected["candidates"]]
@@ -816,15 +812,7 @@ def test_python_introspection_reflects_nested_namespace_class_instance(tmp_path:
     assert parsed.get("python_class_static") is not True
     assert parsed.get("python_nested_namespace_class_static") is not True
     assert parsed["constructor_requires_args"] is True
-    result = infer_acquisition_spec(
-        slug="forage-ns-parser",
-        name="forage-ns-parser",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, "forage-ns-parser")
     assert result["record"]["winner"] == "parser.Parser.loads"
     assert result["record"]["python_nested_namespace_class_instance"] is True
     assert result["record"]["python_class_instance"] is False
@@ -835,23 +823,7 @@ def test_python_introspection_reflects_nested_namespace_class_instance(tmp_path:
 
 def test_python_introspection_reflects_deep_nested_namespace_class_instance(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns"
-    subpkg = ns / "codec"
-    subpkg.mkdir(parents=True)
-    (ns / "__init__.py").write_text("", encoding="utf-8")
-    (subpkg / "__init__.py").write_text("", encoding="utf-8")
-    (subpkg / "parser.py").write_text(
-        "class Parser:\n"
-        "    def __init__(self, opts):\n"
-        "        if opts is None:\n"
-        "            raise TypeError('Parser options required')\n"
-        "        self.opts = opts\n"
-        "    def loads(self, text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('loads expects a string')\n"
-        "        return text.lower()\n",
-        encoding="utf-8",
-    )
+    _write_python_module(pkg, "forage_ns.codec.parser", _PARSER_SOURCE)
     reflected = introspect_module(pkg, "forage_ns", ".")
     assert reflected["ok"], reflected
     names = [candidate["name"] for candidate in reflected["candidates"]]
@@ -870,15 +842,7 @@ def test_python_introspection_reflects_deep_nested_namespace_class_instance(tmp_
     assert parsed.get("python_nested_namespace_class_static") is not True
     assert parsed.get("python_deep_nested_namespace_class_static") is not True
     assert parsed["constructor_requires_args"] is True
-    result = infer_acquisition_spec(
-        slug="forage-ns-deep-parser",
-        name="forage-ns-deep-parser",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, "forage-ns-deep-parser")
     assert result["record"]["winner"] == "codec.parser.Parser.loads"
     assert result["record"]["python_deep_nested_namespace_class_instance"] is True
     assert result["record"]["python_nested_namespace_class_instance"] is False
@@ -890,16 +854,7 @@ def test_python_introspection_reflects_deep_nested_namespace_class_instance(tmp_
 
 def test_python_introspection_reflects_nested_namespace_function(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns"
-    ns.mkdir(parents=True)
-    (ns / "__init__.py").write_text("", encoding="utf-8")
-    (ns / "text.py").write_text(
-        "def shout(value):\n"
-        "    if not isinstance(value, str):\n"
-        "        raise TypeError('shout expects a string')\n"
-        "    return value.upper()\n",
-        encoding="utf-8",
-    )
+    _write_python_module(pkg, "forage_ns.text", _SHOUT_SOURCE)
     reflected = introspect_module(pkg, "forage_ns", ".")
     assert reflected["ok"], reflected
     names = [candidate["name"] for candidate in reflected["candidates"]]
@@ -911,15 +866,7 @@ def test_python_introspection_reflects_nested_namespace_function(tmp_path: Path)
     assert shouted.get("python_class_instance") is not True
     assert shouted.get("python_class_static") is not True
     assert shouted.get("python_nested_namespace_class_instance") is not True
-    result = infer_acquisition_spec(
-        slug="forage-ns-shout",
-        name="forage-ns-shout",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, "forage-ns-shout")
     assert result["record"]["winner"] == "text.shout"
     assert result["record"]["python_nested_namespace_function"] is True
     assert result["record"]["python_deep_nested_namespace_function"] is False
@@ -930,18 +877,7 @@ def test_python_introspection_reflects_nested_namespace_function(tmp_path: Path)
 
 def test_python_introspection_reflects_deep_nested_namespace_function(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns"
-    subpkg = ns / "codec"
-    subpkg.mkdir(parents=True)
-    (ns / "__init__.py").write_text("", encoding="utf-8")
-    (subpkg / "__init__.py").write_text("", encoding="utf-8")
-    (subpkg / "text.py").write_text(
-        "def shout(value):\n"
-        "    if not isinstance(value, str):\n"
-        "        raise TypeError('shout expects a string')\n"
-        "    return value.upper()\n",
-        encoding="utf-8",
-    )
+    _write_python_module(pkg, "forage_ns.codec.text", _SHOUT_SOURCE)
     reflected = introspect_module(pkg, "forage_ns", ".")
     assert reflected["ok"], reflected
     names = [candidate["name"] for candidate in reflected["candidates"]]
@@ -956,15 +892,7 @@ def test_python_introspection_reflects_deep_nested_namespace_function(tmp_path: 
     assert shouted.get("python_deep_nested_namespace_class_instance") is not True
     assert shouted.get("python_class_instance") is not True
     assert shouted.get("python_class_static") is not True
-    result = infer_acquisition_spec(
-        slug="forage-ns-deep-shout",
-        name="forage-ns-deep-shout",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, "forage-ns-deep-shout")
     assert result["record"]["winner"] == "codec.text.shout"
     assert result["record"]["python_deep_nested_namespace_function"] is True
     assert result["record"]["python_nested_namespace_function"] is False
@@ -975,34 +903,9 @@ def test_python_introspection_reflects_deep_nested_namespace_function(tmp_path: 
 
 def test_python_introspection_prefers_deep_nested_function_over_one_level(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns"
-    subpkg = ns / "codec"
-    subpkg.mkdir(parents=True)
-    (ns / "__init__.py").write_text("", encoding="utf-8")
-    (ns / "text.py").write_text(
-        "def shout(value):\n"
-        "    if not isinstance(value, str):\n"
-        "        raise TypeError('shout expects a string')\n"
-        "    return value.lower()\n",
-        encoding="utf-8",
-    )
-    (subpkg / "__init__.py").write_text("", encoding="utf-8")
-    (subpkg / "text.py").write_text(
-        "def shout(value):\n"
-        "    if not isinstance(value, str):\n"
-        "        raise TypeError('shout expects a string')\n"
-        "    return value.upper()\n",
-        encoding="utf-8",
-    )
-    result = infer_acquisition_spec(
-        slug="forage-ns-prefer-deep-shout",
-        name="forage-ns-prefer-deep-shout",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    _write_python_module(pkg, "forage_ns.text", _SHOUT_SOURCE.replace("upper()", "lower()"))
+    _write_python_module(pkg, "forage_ns.codec.text", _SHOUT_SOURCE)
+    result = _infer_python_fixture(tmp_path, "forage-ns-prefer-deep-shout")
     assert result["record"]["winner"] == "codec.text.shout"
     assert result["record"]["python_deep_nested_namespace_function"] is True
     assert result["record"]["python_nested_namespace_function"] is False
@@ -1011,27 +914,13 @@ def test_python_introspection_prefers_deep_nested_function_over_one_level(tmp_pa
 
 def test_python_introspection_skips_reexported_deep_nested_function(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns"
-    subpkg = ns / "codec"
-    subpkg.mkdir(parents=True)
-    (ns / "__init__.py").write_text("", encoding="utf-8")
-    (ns / "util.py").write_text(
-        "def helper(value):\n"
-        "    if not isinstance(value, str):\n"
-        "        raise TypeError('helper expects a string')\n"
-        "    return value\n",
-        encoding="utf-8",
-    )
-    (subpkg / "__init__.py").write_text("", encoding="utf-8")
-    (subpkg / "text.py").write_text(
-        "from forage_ns.util import helper\n"
-        "\n"
-        "def shout(value):\n"
-        "    if not isinstance(value, str):\n"
-        "        raise TypeError('shout expects a string')\n"
-        "    return value.upper()\n",
-        encoding="utf-8",
-    )
+    _write_python_module(pkg, "forage_ns.util", """\
+def helper(value):
+    if not isinstance(value, str):
+        raise TypeError('helper expects a string')
+    return value
+""")
+    _write_python_module(pkg, "forage_ns.codec.text", "from forage_ns.util import helper\n\n" + _SHOUT_SOURCE)
     reflected = introspect_module(pkg, "forage_ns", ".")
     assert reflected["ok"], reflected
     names = [candidate["name"] for candidate in reflected["candidates"]]
@@ -1041,15 +930,7 @@ def test_python_introspection_skips_reexported_deep_nested_function(tmp_path: Pa
         candidate for candidate in reflected["candidates"] if candidate["name"] == "codec.text.shout"
     )
     assert shouted["python_deep_nested_namespace_function"] is True
-    result = infer_acquisition_spec(
-        slug="forage-ns-skip-reexport",
-        name="forage-ns-skip-reexport",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, "forage-ns-skip-reexport")
     assert result["record"]["winner"] == "codec.text.shout"
     assert result["record"]["python_deep_nested_namespace_function"] is True
     assert result["spec"].callable_name == "codec.text.shout"
@@ -1057,32 +938,23 @@ def test_python_introspection_skips_reexported_deep_nested_function(tmp_path: Pa
 
 def _inspect_nested_static_codec(tmp_path: Path, module: str, slug: str):
     pkg = tmp_path / "pkg"
-    directory = pkg
-    *packages, leaf = module.split(".")
-    for name in ("forage_ns", *packages):
-        directory /= name
-        directory.mkdir(parents=True)
-        (directory / "__init__.py").write_text("", encoding="utf-8")
-    (directory / f"{leaf}.py").write_text(
-        "class Codec:\n"
-        "    def __init__(self, *args, **kwargs):\n"
-        "        raise TypeError('Codec cannot be constructed')\n"
-        "    @staticmethod\n"
-        "    def encode(text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return text.upper()\n",
-        encoding="utf-8",
-    )
+    _write_python_module(pkg, f"forage_ns.{module}", """\
+class Codec:
+    def __init__(self, *args, **kwargs):
+        raise TypeError('Codec cannot be constructed')
+    @staticmethod
+    def encode(text):
+        if not isinstance(text, str):
+            raise TypeError('encode expects a string')
+        return text.upper()
+""")
     reflected = introspect_module(pkg, "forage_ns", ".")
     assert reflected["ok"], reflected
     names = [candidate["name"] for candidate in reflected["candidates"]]
     expected = f"{module}.Codec.encode"
     assert expected in names
     encoded = next(candidate for candidate in reflected["candidates"] if candidate["name"] == expected)
-    result = infer_acquisition_spec(slug=slug, name=slug, source=pkg, staging_root=tmp_path / "infer",
-                                    hint="forage_ns", close_deps=False)
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, slug)
     assert result["record"]["winner"] == expected
     assert result["spec"].callable_name == expected
     return names, encoded, result["record"]
@@ -1190,25 +1062,7 @@ def test_python_introspection_reflects_sextuple_nested_namespace_class_static(tm
 
 def test_python_introspection_reflects_sextuple_nested_namespace_class_instance(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf"
-    ns.mkdir(parents=True)
-    for rel in (
-        "forage_ns",
-        "forage_ns/codec",
-        "forage_ns/codec/text",
-        "forage_ns/codec/text/safe",
-        "forage_ns/codec/text/safe/inner",
-        "forage_ns/codec/text/safe/inner/leaf",
-    ):
-        (pkg / rel / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf" / "core.py").write_text(
-        "class Codec:\n"
-        "    def encode(self, text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return text.upper()\n",
-        encoding="utf-8",
-    )
+    _write_python_module(pkg, "forage_ns.codec.text.safe.inner.leaf.core", _INSTANCE_CODEC_SOURCE)
     reflected = introspect_module(pkg, "forage_ns", ".")
     assert reflected["ok"], reflected
     names = [candidate["name"] for candidate in reflected["candidates"]]
@@ -1222,15 +1076,7 @@ def test_python_introspection_reflects_sextuple_nested_namespace_class_instance(
     assert encoded.get("python_sextuple_nested_namespace_class_static") is not True
     assert encoded.get("python_quintuple_nested_namespace_class_instance") is not True
     assert encoded.get("python_quintuple_nested_namespace_class_static") is not True
-    result = infer_acquisition_spec(
-        slug="forage-ns-sextuple-codec-instance",
-        name="forage-ns-sextuple-codec-instance",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    result = _infer_python_fixture(tmp_path, "forage-ns-sextuple-codec-instance")
     assert result["record"]["winner"] == "codec.text.safe.inner.leaf.core.Codec.encode"
     assert result["record"]["python_sextuple_nested_namespace_class_instance"] is True
     assert result["record"]["python_sextuple_nested_namespace_class_static"] is False
@@ -1240,42 +1086,15 @@ def test_python_introspection_reflects_sextuple_nested_namespace_class_instance(
 
 def test_python_sextuple_nested_namespace_prefers_instance_over_shallower_instance(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf"
-    ns.mkdir(parents=True)
-    for rel in (
-        "forage_ns",
-        "forage_ns/codec",
-        "forage_ns/codec/text",
-        "forage_ns/codec/text/safe",
-        "forage_ns/codec/text/safe/inner",
-        "forage_ns/codec/text/safe/inner/leaf",
-    ):
-        (pkg / rel / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "leaf.py").write_text(
-        "class Shallow:\n"
-        "    def encode(self, text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return 'shallow-' + text\n",
-        encoding="utf-8",
-    )
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf" / "core.py").write_text(
-        "class Codec:\n"
-        "    def encode(self, text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return text.upper()\n",
-        encoding="utf-8",
-    )
-    result = infer_acquisition_spec(
-        slug="forage-ns-sextuple-instance-over-shallow",
-        name="forage-ns-sextuple-instance-over-shallow",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    _write_python_module(pkg, "forage_ns.codec.text.leaf", """\
+class Shallow:
+    def encode(self, text):
+        if not isinstance(text, str):
+            raise TypeError('encode expects a string')
+        return 'shallow-' + text
+""")
+    _write_python_module(pkg, "forage_ns.codec.text.safe.inner.leaf.core", _INSTANCE_CODEC_SOURCE)
+    result = _infer_python_fixture(tmp_path, "forage-ns-sextuple-instance-over-shallow")
     assert result["record"]["winner"] == "codec.text.safe.inner.leaf.core.Codec.encode"
     assert result["record"]["python_sextuple_nested_namespace_class_instance"] is True
     assert result["record"].get("python_deep_nested_namespace_class_instance") is not True
@@ -1285,26 +1104,9 @@ def test_python_sextuple_nested_namespace_prefers_instance_over_shallower_instan
 def test_python_introspection_skips_merged_extra_path_modules(tmp_path: Path) -> None:
     staged = tmp_path / "staged"
     dist = staged / "dist"
-    ns = dist / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf"
-    ns.mkdir(parents=True)
+    _write_python_module(dist, "forage_ns.codec.text.safe.inner.leaf.core", _INSTANCE_CODEC_SOURCE)
     extend = "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n"
     (dist / "forage_ns" / "__init__.py").write_text(extend, encoding="utf-8")
-    for rel in (
-        "forage_ns/codec",
-        "forage_ns/codec/text",
-        "forage_ns/codec/text/safe",
-        "forage_ns/codec/text/safe/inner",
-        "forage_ns/codec/text/safe/inner/leaf",
-    ):
-        (dist / rel / "__init__.py").write_text("", encoding="utf-8")
-    (dist / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf" / "core.py").write_text(
-        "class Codec:\n"
-        "    def encode(self, text):\n"
-        "        if not isinstance(text, str):\n"
-        "            raise TypeError('encode expects a string')\n"
-        "        return text.upper()\n",
-        encoding="utf-8",
-    )
     extra = staged / ".forage-deps" / "decoy"
     steal = extra / "forage_ns" / "steal"
     steal.mkdir(parents=True)
@@ -1382,40 +1184,20 @@ def test_python_sextuple_prefers_annotated_scalar_return_over_mapping(
     tmp_path: Path,
 ) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf"
-    ns.mkdir(parents=True)
-    for rel in (
-        "forage_ns",
-        "forage_ns/codec",
-        "forage_ns/codec/text",
-        "forage_ns/codec/text/safe",
-        "forage_ns/codec/text/safe/inner",
-        "forage_ns/codec/text/safe/inner/leaf",
-    ):
-        (pkg / rel / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf" / "core.py").write_text(
-        "class Client:\n"
-        "    def __init__(self, *args, **kwargs):\n"
-        "        raise TypeError('Client cannot be constructed')\n"
-        "    @staticmethod\n"
-        "    def aaa_parse(path: str) -> dict:\n"
-        "        return {'path': path}\n"
-        "    @staticmethod\n"
-        "    def zzz_project_path(project: str) -> str:\n"
-        "        if not isinstance(project, str):\n"
-        "            raise TypeError('project expects a string')\n"
-        "        return 'projects/' + project\n",
-        encoding="utf-8",
-    )
-    result = infer_acquisition_spec(
-        slug="forage-ns-sextuple-path",
-        name="forage-ns-sextuple-path",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    _write_python_module(pkg, "forage_ns.codec.text.safe.inner.leaf.core", """\
+class Client:
+    def __init__(self, *args, **kwargs):
+        raise TypeError('Client cannot be constructed')
+    @staticmethod
+    def aaa_parse(path: str) -> dict:
+        return {'path': path}
+    @staticmethod
+    def zzz_project_path(project: str) -> str:
+        if not isinstance(project, str):
+            raise TypeError('project expects a string')
+        return 'projects/' + project
+""")
+    result = _infer_python_fixture(tmp_path, "forage-ns-sextuple-path")
     assert result["record"]["winner"] == "codec.text.safe.inner.leaf.core.Client.zzz_project_path"
     assert result["record"]["python_sextuple_nested_namespace_class_static"] is True
     assert result["spec"].callable_name == "codec.text.safe.inner.leaf.core.Client.zzz_project_path"
@@ -1448,40 +1230,23 @@ def test_python_quintuple_nested_namespace_class_static_prefers_cwd_independent_
     tmp_path: Path,
 ) -> None:
     pkg = tmp_path / "pkg"
-    ns = pkg / "forage_ns" / "codec" / "text" / "safe" / "inner"
-    ns.mkdir(parents=True)
-    (pkg / "forage_ns" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "paths.py").write_text(
-        "import os\n"
-        "class Pathy:\n"
-        "    @classmethod\n"
-        "    def validate_dest(cls, raw):\n"
-        "        return os.path.abspath(raw)\n",
-        encoding="utf-8",
-    )
-    (pkg / "forage_ns" / "codec" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "forage_ns" / "codec" / "text" / "safe" / "inner" / "leaf.py").write_text(
-        "from forage_ns.paths import Pathy\n"
-        "class Codec(Pathy):\n"
-        "    def __init__(self, *args, **kwargs):\n"
-        "        raise TypeError('Codec cannot be constructed')\n"
-        "    @classmethod\n"
-        "    def exe_stem(cls):\n"
-        "        return 'python'\n",
-        encoding="utf-8",
-    )
-    result = infer_acquisition_spec(
-        slug="forage-ns-quintuple-cwd",
-        name="forage-ns-quintuple-cwd",
-        source=pkg,
-        staging_root=tmp_path / "infer",
-        hint="forage_ns",
-        close_deps=False,
-    )
-    assert result["ok"], result
+    _write_python_module(pkg, "forage_ns.paths", """\
+import os
+class Pathy:
+    @classmethod
+    def validate_dest(cls, raw):
+        return os.path.abspath(raw)
+""")
+    _write_python_module(pkg, "forage_ns.codec.text.safe.inner.leaf", """\
+from forage_ns.paths import Pathy
+class Codec(Pathy):
+    def __init__(self, *args, **kwargs):
+        raise TypeError('Codec cannot be constructed')
+    @classmethod
+    def exe_stem(cls):
+        return 'python'
+""")
+    result = _infer_python_fixture(tmp_path, "forage-ns-quintuple-cwd")
     assert result["record"]["winner"] == "codec.text.safe.inner.leaf.Codec.exe_stem"
     assert result["record"]["python_quintuple_nested_namespace_class_static"] is True
     assert result["spec"].requires == ()
