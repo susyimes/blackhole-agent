@@ -157,6 +157,22 @@ uv run blackhole --repos vpg/titon.cache --event-archive 2015-01-01-15.json.gz \
 
 Repeat `--event-archive` to read several plain or gzipped JSON Lines files in one batch. The default import runs offline. It adds unseen events that match the live digest rules and preserves the checkpoint for the next live poll.
 
+To collect issue and pull request activity during a polling outage, set `GITHUB_WEBHOOK_SECRET` in the receiver's environment and start it with the public repositories you want to follow.
+
+```bash
+uv run blackhole --repos example/instrument --webhook-port 8787 --output-dir ./growth
+```
+
+Forward the repository webhook's HTTPS URL to `http://127.0.0.1:8787/github`. Use the same secret in GitHub, select `application/json`, and subscribe to **Issues** and **Pull requests**. The receiver verifies the signature over the original body and commits the delivery to `growth/github-webhooks.sqlite3` before replying. [GitHub webhook configuration](https://docs.github.com/en/webhooks/creating-webhooks) and [delivery signatures](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries).
+
+Import acknowledged deliveries with the ordinary growth command. Run it once to catch up, or add `--interval-seconds 60` to keep importing while the receiver runs.
+
+```bash
+uv run blackhole --repos example/instrument --event-archive ./growth/github-webhooks.sqlite3 --output-dir ./growth
+```
+
+Each delivery ID contributes once per growth cursor. A matching redelivery gets HTTP 200, and conflicting content under the same ID gets HTTP 409. The digest uses the issue or pull request's update time. Live polling keeps its own checkpoint and uses GitHub Events API IDs, so the same activity observed through both feeds can appear twice. After an outage at the receiver, request redelivery from GitHub. [GitHub redelivery guidance](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks).
+
 A complete local Git mirror can also supply commit observations during a GitHub outage.
 
 ```bash

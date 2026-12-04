@@ -1,27 +1,9 @@
-"""Drive a first-class webhook tool through an HMAC-gated inbound workflow.
-
-Tool routing already fails missions that require ``webhook``: hosted callback
-plugins stay on the unsupported MCP provider, and no first-party webhook
-provider is executable. Unbound therefore cannot bind a loopback listener,
-verify an X-Hub-Signature-256 delivery, or seal an inbound payload.
-
-This module closes that hole:
-
-- advertise a ``webhook`` provider tool that stays fail-closed until opted in
-- drive bind / receive / verify / ack / read against a real loopback HTTP
-  listener that records the raw POST body
-- keep a missing-secret client so the HMAC hole stays falsifiable
-- refuse ack until the delivery signature verifies with hmac.compare_digest
-- persist a sealed payload an independent reader can re-open from disk
-- bind this family as the next diversity-catalog successor after SQLite
-"""
+"""Exercise the opt-in webhook tool with a loopback POST, signature verification and a persisted receipt."""
 
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
-import shutil
 import tempfile
 import threading
 import urllib.error
@@ -33,23 +15,16 @@ from typing import Any, Mapping
 from blackhole_agent.capability_compounder import (
     Capability,
     default_ledger_path,
-    legacy_pipeline_was_used,
     load_ledger,
     register_capability,
     save_ledger,
     utc_now_iso,
 )
-from blackhole_agent.kernel_leftover import leftover_marker_ids
-from blackhole_agent.local_capability_kernel import LOCAL_DENYLIST
+from blackhole_agent.session_notify import SIGNATURE_HEADER, sign_notify_body as sign_webhook, verify_notify_signature
 from blackhole_agent.tool_routing import (
     DEFAULT_EXECUTABLE_TOOL_PROVIDERS,
     EXECUTABLE_TOOL_ROUTE,
-    MCP_TOOL_PROVIDER,
-    UNSUPPORTED_TOOL_ROUTE,
     WEBHOOK_TOOL_PROVIDER,
-    ToolDescriptor,
-    build_tool_routing_preflight,
-    local_memory_tool_descriptor,
     route_tool_descriptor,
     webhook_tool_descriptor,
 )
@@ -62,7 +37,6 @@ SENTINEL = "BH-WEBHOOK-OK"
 DEFAULT_SECRET = "blackhole-webhook-secret"
 DEFAULT_PATH = "/hooks/beacon"
 SEALED_NAME = "sealed.json"
-SIGNATURE_HEADER = "X-Hub-Signature-256"
 
 WEBHOOK_ACTUATION_DONE_WHEN = (
     f"capability_exists:{WEBHOOK_ACTUATION_ID};"
@@ -87,13 +61,6 @@ def _canonical(payload: Any) -> str:
 
 def _digest(payload: Any) -> str:
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
-
-
-def sign_webhook(secret: str, body: bytes) -> str:
-    """Return a GitHub-style ``sha256=`` hex HMAC over the raw POST body."""
-
-    digest = hmac.new(str(secret).encode("utf-8"), body, hashlib.sha256).hexdigest()
-    return f"sha256={digest}"
 
 
 class _WebhookHTTPServer(ThreadingHTTPServer):
@@ -261,13 +228,8 @@ class WebhookSession:
             return self._conflict("no_delivery")
         if not self.secret:
             return self._forbidden("missing_secret")
-        expected = sign_webhook(self.secret, self.last_raw)
-        provided = str(self.last_signature or "")
-        try:
-            matched = bool(provided) and hmac.compare_digest(expected, provided)
-        except (TypeError, ValueError):
-            matched = False
-        if not matched:
+        signature = self.last_signature or ""
+        if not verify_notify_signature(self.secret, self.last_raw, signature):
             self.verified = False
             return self._forbidden("signature_gated")
         self.verified = True
@@ -283,7 +245,7 @@ class WebhookSession:
             "status": 200,
             "verified": True,
             "delivery_id": self.last_delivery_id,
-            "signature": expected,
+            "signature": signature,
             "token": token,
         }
 
@@ -613,39 +575,16 @@ def builtin_webhook_actuation_proof() -> dict[str, Any]:
     """Hermetic proof: opted-in webhook actuation seals an HMAC-gated payload."""
 
     from blackhole_agent.gmail_actuation import GMAIL_ACTUATION_GOAL, GMAIL_ACTUATION_ID
-    from blackhole_agent.kernel_genesis_bind import _register_proved as register_catalog_proved
-    from blackhole_agent.kernel_genesis_diversify import (
-        DIVERSITY_CATALOG,
-        _prepare_exhausted_catalog,
-        bind_gate_passing_successor,
-    )
+    from blackhole_agent._actuation_checks import finish_proof, marker_checks, routing_checks, trace_checks
+    from blackhole_agent.kernel_genesis_diversify import DIVERSITY_CATALOG
     from blackhole_agent.mission_selection import capability_family
     from blackhole_agent.sqlite_actuation import SQLITE_ACTUATION_GOAL, SQLITE_ACTUATION_ID
 
     catalog = DIVERSITY_CATALOG
-    checks: dict[str, bool] = {}
-    checks["denylists_self"] = WEBHOOK_ACTUATION_ID in LOCAL_DENYLIST
-    checks["leftover_marker"] = leftover_marker_ids(WEBHOOK_ACTUATION_GOAL) == (
-        WEBHOOK_ACTUATION_ID,
-    )
-    checks["sqlite_goal_is_not_webhook"] = leftover_marker_ids(SQLITE_ACTUATION_GOAL) == (
-        SQLITE_ACTUATION_ID,
-    )
-    checks["gmail_goal_is_not_webhook"] = leftover_marker_ids(GMAIL_ACTUATION_GOAL) == (
-        GMAIL_ACTUATION_ID,
-    )
-    checks["webhook_goal_is_not_sqlite"] = SQLITE_ACTUATION_ID not in leftover_marker_ids(
-        WEBHOOK_ACTUATION_GOAL
-    )
-    checks["webhook_goal_is_not_gmail"] = GMAIL_ACTUATION_ID not in leftover_marker_ids(
-        WEBHOOK_ACTUATION_GOAL
-    )
-    checks["sqlite_marker_stays_sqlite"] = WEBHOOK_ACTUATION_ID not in leftover_marker_ids(
-        SQLITE_ACTUATION_GOAL
-    )
-    checks["gmail_marker_stays_gmail"] = WEBHOOK_ACTUATION_ID not in leftover_marker_ids(
-        GMAIL_ACTUATION_GOAL
-    )
+    checks = marker_checks("webhook", WEBHOOK_ACTUATION_ID, WEBHOOK_ACTUATION_GOAL, {
+        "sqlite": (SQLITE_ACTUATION_ID, SQLITE_ACTUATION_GOAL),
+        "gmail": (GMAIL_ACTUATION_ID, GMAIL_ACTUATION_GOAL),
+    })
     checks["schema_version"] = SCHEMA_VERSION == 1
     checks["catalog_names_webhook"] = (
         len(catalog) > 26
@@ -659,45 +598,7 @@ def builtin_webhook_actuation_proof() -> dict[str, Any]:
     checks["family_is_not_browser"] = "browser" not in family
     checks["family_is_not_timeout"] = "timeout" not in family
 
-    mcp_webhook = ToolDescriptor(name="remote_webhook", provider=MCP_TOOL_PROVIDER)
-    default_mcp = route_tool_descriptor(mcp_webhook)
-    checks["naive_mcp_webhook_is_unsupported"] = (
-        default_mcp.route == UNSUPPORTED_TOOL_ROUTE
-        and default_mcp.reasons == (f"unsupported_provider:{MCP_TOOL_PROVIDER}",)
-    )
-
-    descriptor = webhook_tool_descriptor()
-    default_webhook = route_tool_descriptor(descriptor)
-    opted = route_tool_descriptor(
-        descriptor,
-        executable_providers=(*DEFAULT_EXECUTABLE_TOOL_PROVIDERS, WEBHOOK_TOOL_PROVIDER),
-    )
-    checks["default_webhook_provider_is_unsupported"] = (
-        default_webhook.route == UNSUPPORTED_TOOL_ROUTE
-        and f"unsupported_provider:{WEBHOOK_TOOL_PROVIDER}" in default_webhook.reasons
-    )
-    checks["opted_in_webhook_is_executable"] = (
-        opted.executable is True and opted.route == EXECUTABLE_TOOL_ROUTE
-    )
-
-    naive_preflight = build_tool_routing_preflight(
-        [local_memory_tool_descriptor(), mcp_webhook],
-        required_tool_names=("local_memory", "webhook"),
-    )
-    checks["naive_preflight_missing_webhook"] = (
-        naive_preflight["ok"] is False
-        and naive_preflight["missing_required_tool_names"] == ["webhook"]
-    )
-    live_preflight = build_tool_routing_preflight(
-        [local_memory_tool_descriptor(), descriptor],
-        required_tool_names=("local_memory", "webhook"),
-        executable_providers=(*DEFAULT_EXECUTABLE_TOOL_PROVIDERS, WEBHOOK_TOOL_PROVIDER),
-    )
-    checks["opted_in_preflight_ok"] = (
-        live_preflight["ok"] is True
-        and "webhook" in live_preflight["executable_tool_names"]
-        and not live_preflight["missing_required_tool_names"]
-    )
+    checks.update(routing_checks("webhook", webhook_tool_descriptor(), WEBHOOK_TOOL_PROVIDER))
 
     with tempfile.TemporaryDirectory(prefix="webhook-actuation-") as tmp:
         root = Path(tmp)
@@ -708,15 +609,6 @@ def builtin_webhook_actuation_proof() -> dict[str, Any]:
         unsigned = run_webhook_workflow(signed=False, output_dir=root / "unsigned")
         unverified = run_webhook_workflow(skip_verify=True, output_dir=root / "unverified")
         live = run_webhook_workflow(output_dir=root / "live")
-        verify = verify_webhook_trace(Path(live["output_dir"]))
-        clone = root / "tampered"
-        shutil.copytree(live["output_dir"], clone)
-        trace = json.loads((clone / "execution.json").read_text(encoding="utf-8"))
-        trace["sentinel"] = "forged"
-        from blackhole_agent.capability_compounder import atomic_write_json
-
-        atomic_write_json(clone / "execution.json", trace)
-        tampered = verify_webhook_trace(clone)
         checks["naive_without_secret_is_forbidden"] = (
             missing["ok"] is False
             and missing["sentinel"] == ""
@@ -747,40 +639,7 @@ def builtin_webhook_actuation_proof() -> dict[str, Any]:
             and unverified["ok"] is False
             and live["ok"] is True
         )
-        checks["sealed_trace_verifies"] = verify["ok"] is True
-        checks["tampered_trace_fails"] = tampered["ok"] is False
+        checks.update(trace_checks(Path(live["output_dir"]), verify_webhook_trace))
 
-    with tempfile.TemporaryDirectory(prefix="webhook-bind-") as tmp:
-        root = Path(tmp)
-        _prepare_exhausted_catalog(root)
-        for item in catalog:
-            if item["id"] != WEBHOOK_ACTUATION_ID:
-                register_catalog_proved(root, item["id"])
-        from blackhole_agent.mission_selection import assess_mission_selection
-
-        gate = assess_mission_selection(root, WEBHOOK_ACTUATION_GOAL, WEBHOOK_ACTUATION_DONE_WHEN, history=[])
-        live_goal, live_done, live_source = bind_gate_passing_successor(root)
-    checks["exhausted_catalog_rejects_ledger_only_webhook"] = (
-        not gate.accepted
-        and live_goal != WEBHOOK_ACTUATION_GOAL
-        and WEBHOOK_ACTUATION_ID not in live_done
-        and live_source != "genesis_bind_webhook"
-    )
-    checks["exhausted_catalog_stays_unbound_without_gate_passing_successor"] = (
-        (live_goal, live_done, live_source) == ("", "", "")
-    )
-    checks["no_skill_route"] = not legacy_pipeline_was_used()
-
-    ok = all(checks.values())
-    if ok:
-        ensure_webhook_actuation_capability()
-    return {
-        "ok": ok,
-        "action": "webhook_actuation",
-        "checks": checks,
-        "passed_count": sum(1 for value in checks.values() if value),
-        "check_count": len(checks),
-        "used_skill_route_discovery": legacy_pipeline_was_used(),
-        "mission_goal": WEBHOOK_ACTUATION_GOAL,
-        "done_when": WEBHOOK_ACTUATION_DONE_WHEN,
-    }
+    return finish_proof("webhook", WEBHOOK_ACTUATION_ID, WEBHOOK_ACTUATION_GOAL, WEBHOOK_ACTUATION_DONE_WHEN,
+                        checks, ensure_webhook_actuation_capability)

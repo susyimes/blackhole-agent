@@ -1,11 +1,11 @@
 """GitHub trend intake and rollback-backed local evolution."""
 
-import gzip
 import hashlib
 import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import time
@@ -33,6 +33,7 @@ from blackhole_agent.file_guard import atomic_write_json, atomic_write_text, jso
 from blackhole_agent.git_mirror import GitMirror, InvalidGitMirror
 from blackhole_agent.github_event_pages import UnmatchedEventPage, discard_partial_page_writes, get_event_page
 from blackhole_agent.github_quota import FeedBacklog, GitHubQuota
+from blackhole_agent.github_webhooks import archive_lines, archive_overlaps_output, serve_webhooks
 from blackhole_agent.growth_billing import BILLING_DIRECTORY, GrowthProviderDeferred, growth_provider_attempt, growth_route
 from blackhole_agent.growth_feedback import promotion_bias, promotion_outcomes
 from blackhole_agent.growth_recovery import prepare_edit_recovery
@@ -1076,25 +1077,23 @@ def read_event_archives(paths: list[Path], repos: list[str], state: GrowthState)
     for path in paths:
         line_number = 0
         try:
-            opener = gzip.open if path.suffix.lower() == ".gz" else open
-            with opener(path, "rb") as stream:
-                for line_number, line in enumerate(stream, 1):
-                    if not line.strip():
-                        continue
-                    row = json.loads(line)
-                    repo = wanted.get(row["repo"]["name"].casefold())
-                    if repo is None or row.get("public", True) is not True:
-                        continue
-                    event_id = row["id"]
-                    if type(event_id) not in (str, int) or not event_id or not str(event_id).strip():
-                        raise ValueError("invalid GitHub event ID")
-                    if not row["type"].strip() or not row["created_at"].strip():
-                        raise ValueError("missing event type or timestamp")
-                    event = normalize_event(repo, row)
-                    when = parse_github_timestamp(event.created_at)
-                    if event.id not in state.seen_event_ids and event.id not in reserved:
-                        selected.setdefault(event.id, (when, event))
-        except (OSError, EOFError, zlib.error, ValueError, TypeError, KeyError, AttributeError) as error:
+            for line_number, line in enumerate(archive_lines(path, wanted, state.seen_event_ids), 1):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                repo = wanted.get(row["repo"]["name"].casefold())
+                if repo is None or row.get("public", True) is not True:
+                    continue
+                event_id = row["id"]
+                if type(event_id) not in (str, int) or not event_id or not str(event_id).strip():
+                    raise ValueError("invalid GitHub event ID")
+                if not row["type"].strip() or not row["created_at"].strip():
+                    raise ValueError("missing event type or timestamp")
+                event = normalize_event(repo, row)
+                when = parse_github_timestamp(event.created_at)
+                if event.id not in state.seen_event_ids and event.id not in reserved:
+                    selected.setdefault(event.id, (when, event))
+        except (OSError, EOFError, zlib.error, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as error:
             raise InvalidEventArchive(f"Cannot read {path} near line {line_number}: {error}") from error
     state.seen_event_ids.update(selected)
     return [event for _, event in sorted(selected.values(), key=lambda pair: pair[0], reverse=True)]
@@ -3544,7 +3543,8 @@ def run_intake_once(
             state_file, memory_file, output_dir / "latest.json", output_dir / "latest.md",
             state_file.with_name(state_file.name + ".guard"), state_file.with_name(f".{state_file.name}.intake.json"),
         )
-        if {p.resolve() for p in event_archives}.intersection(p.resolve() for p in destinations):
+        outputs = {p.resolve() for p in destinations}
+        if any(archive_overlaps_output(path, outputs) for path in event_archives):
             raise InvalidEventArchive("Event archives and intake outputs must be distinct files")
     mirror = GitMirror(git_mirror, (output_dir, state_file, memory_file)) if git_mirror is not None else None
     if proposal_mode is None:
@@ -3827,7 +3827,8 @@ def _scheduled_intakes(interval_seconds: int, **options: Any) -> Iterator[Digest
 @app.command(help=_HELP_TEXT)
 def main(
     repos: str = typer.Option("", "--repos", "-r", help="Optional comma-separated repositories; omit to discover public GitHub trends."),
-    event_archive: list[Path] | None = typer.Option(None, "--event-archive", exists=True, dir_okay=False, help="Backfill --repos from a local GH Archive JSON Lines or .gz file. Repeat to import multiple files together."),
+    event_archive: list[Path] | None = typer.Option(None, "--event-archive", exists=True, dir_okay=False, help="Backfill --repos from GH Archive JSON Lines, gzip, or a webhook inbox. Repeat to import multiple files together."),
+    webhook_port: int | None = typer.Option(None, "--webhook-port", min=0, max=65535, help="Receive signed GitHub issue and pull-request deliveries at /github on loopback. Requires GITHUB_WEBHOOK_SECRET and --repos."),
     git_mirror: Path | None = typer.Option(None, "--git-mirror", exists=True, file_okay=False, help="Read commits offline from a complete local Git repository for one --repos owner/name."),
     git_ref: str | None = typer.Option(None, "--git-ref", help="Fully qualified mirror ref to watch. Defaults to the branch named by HEAD."),
     trend_query: str = typer.Option("", "--trend-query", help="Additional GitHub repository search terms, such as language:Python or topic:agents."),
@@ -3872,6 +3873,17 @@ def main(
     extra_instruction: str = typer.Option("", "--extra-instruction", help="Additional instruction appended to the self-evolution task."),
 ) -> None:
     # fmt: on
+    repo_list = parse_comma_separated(repos)
+    if webhook_port is not None:
+        if (event_archive or git_mirror is not None or git_ref is not None or rebuild_memory or recover_proposal_review
+                or resume_deferred is not None or evolution_mode != "digest"):
+            raise typer.BadParameter("Run the webhook receiver separately from imports, recovery and evolution")
+        try:
+            allowed = {"/".join(parse_repo_spec(repo)).casefold() for repo in repo_list}
+            serve_webhooks(output_dir, allowed, os.environ.get("GITHUB_WEBHOOK_SECRET", ""), webhook_port)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            raise typer.BadParameter(str(error)) from error
+        return
     if git_ref is not None and git_mirror is None:
         raise typer.BadParameter("--git-ref requires --git-mirror")
     if resume_deferred is not None and (
@@ -3897,7 +3909,6 @@ def main(
             raise typer.Exit(1) from None
         typer.echo(json.dumps(recovered))
         return
-    repo_list = parse_comma_separated(repos)
     if event_archive and not repo_list:
         raise typer.BadParameter("--event-archive requires --repos")
     if evolution_mode not in {"digest", "plan", "codex"}:
