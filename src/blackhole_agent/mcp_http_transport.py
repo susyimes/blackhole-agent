@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -67,6 +67,7 @@ DEFAULT_ACCEPT = "application/json, text/event-stream"
 SSE_ACCEPT = "text/event-stream"
 _SSE_LINE_END = re.compile(rb"\r\n|\r|\n")
 _RETRYABLE_STREAM_STATUS = {408, 429, 502, 503, 504}
+_WATCH_METHODS = {"resources/subscribe", "resources/unsubscribe"}
 _CANCEL_NOTICE_SECONDS = 1.0
 
 MCP_HTTP_DONE_WHEN = (
@@ -382,11 +383,34 @@ class _HttpSessionState:
     session_id: str = ""
     protocol_version: str = ""
     event_socket: socket.socket | None = None
+    stream_open: bool = False
+    stream_error: str = ""
     retired: threading.Event = field(default_factory=threading.Event)
+
+    def retire(self) -> None:
+        self.retired.set()
+        if self.event_socket is not None:
+            _interrupt_socket(self.event_socket)
+
+
+@contextmanager
+def _lock_until(lock, deadline_at: float) -> Iterator[None]:
+    if not lock.acquire(timeout=max(0, deadline_at - time.monotonic())):
+        raise McpProtocolError("timeout waiting for MCP HTTP session")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class _ExpiredHttpSession(McpProtocolError):
     """The peer refused a POST bearing a session ID before dispatch."""
+
+
+def _retryable_session_error(error: McpProtocolError) -> bool:
+    if isinstance(error, McpHttpTransportError):
+        return error.kind in {"timeout", "connection_closed", "connection_refused", "name_resolution", "network_failure"}
+    return isinstance(error, _ExpiredHttpSession) or error.status_code in _RETRYABLE_STREAM_STATUS
 
 
 class McpHttpSession(_McpRequestMethods):
@@ -422,7 +446,6 @@ class McpHttpSession(_McpRequestMethods):
         self.validate_structured = bool(validate_structured)
         self._session = _HttpSessionState()
         self.server_info: dict[str, Any] = {}
-        self.event_stream_open = False
         self.answered_requests: list[dict[str, Any]] = []
         self.server_notifications: list[dict[str, Any]] = []
         self.tool_names: list[str] = []
@@ -436,7 +459,9 @@ class McpHttpSession(_McpRequestMethods):
         self._closed = threading.Event()
         self._auth_lock = threading.Lock()
         self._session_lock = threading.Lock()
-        self.event_stream_error = ""
+        self._watch_lock = threading.RLock()
+        self._subscriptions: set[str] = set()
+        self.subscription_errors: dict[str, str] = {}
         self._transport_lock = threading.Lock()
         self._sockets: set[socket.socket] = set()
 
@@ -452,13 +477,22 @@ class McpHttpSession(_McpRequestMethods):
     def protocol_version(self) -> str:
         return self._session.protocol_version
 
-    def _session_for(self, deadline_at: float, *, expired: _HttpSessionState | None = None) -> _HttpSessionState:
-        if not self._session_lock.acquire(timeout=max(0, deadline_at - time.monotonic())):
-            raise McpProtocolError("timeout waiting for MCP HTTP session")
-        try:
-            return self._initialize(deadline_at) if self._session is expired else self._session
-        finally:
-            self._session_lock.release()
+    @property
+    def event_stream_open(self) -> bool:
+        return self._session.stream_open and not self._closed.is_set()
+
+    @property
+    def event_stream_error(self) -> str:
+        return self._session.stream_error
+
+    def _session_for(self, deadline_at: float, *, expired: _HttpSessionState | None = None,
+                     watches_only: bool = False) -> _HttpSessionState:
+        # Watch changes and renewals take the watch lock first. Independent tool calls only need the session.
+        watches = _lock_until(self._watch_lock, deadline_at) if expired is not None else nullcontext()
+        with watches, _lock_until(self._session_lock, deadline_at):
+            if self._session is expired and (not watches_only or self._subscriptions):
+                return self._initialize(deadline_at)
+            return self._session
 
     def _initialize(self, deadline_at: float) -> _HttpSessionState:
         session = _HttpSessionState()
@@ -479,16 +513,28 @@ class McpHttpSession(_McpRequestMethods):
         session.protocol_version = str(handshake.get("protocolVersion") or "")
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
                    session=session, expect_response=False, deadline_at=deadline_at)
-        with self._transport_lock:
-            self._check_open()
-            self._session.retired.set()
-            if self._session.event_socket is not None:
-                _interrupt_socket(self._session.event_socket)
-            self._session = session
-            self.server_info = dict(handshake.get("serverInfo") or {})
-            self.event_stream_open, self.event_stream_error = False, ""
-        if self.listen_event_stream:
-            self._try_open_event_stream(session, deadline_at)
+        try:
+            if self.listen_event_stream:
+                self._try_open_event_stream(session, deadline_at)
+            # A peer can send an update before acknowledging the corresponding subscribe.
+            errors = {}
+            for uri in sorted(self._subscriptions):
+                try:
+                    self._request(session, "resources/subscribe", {"uri": uri}, deadline_at)
+                except McpProtocolError as exc:
+                    if _retryable_session_error(exc):
+                        raise
+                    errors[uri] = str(exc)
+            with self._transport_lock:
+                self._check_open()
+                self._session.retire()
+                self.subscription_errors = errors
+                self.server_info = dict(handshake.get("serverInfo") or {})
+                self._session = session
+        except BaseException:
+            with self._transport_lock:
+                session.retire()
+            raise
         return session
 
     def _headers(self, accept: str, session: _HttpSessionState) -> dict[str, str]:
@@ -686,16 +732,26 @@ class McpHttpSession(_McpRequestMethods):
                 cancel_after: float | None = None) -> Any:
         started_at = time.monotonic()
         deadline_at = started_at + self.timeout_seconds
-        session = self._session_for(deadline_at)
-        try:
-            return self._request(session, method, params, deadline_at, cancel_after)
-        except _ExpiredHttpSession:
-            current = self._session_for(deadline_at, expired=session)
-            if cancel_after is not None:
-                cancel_after -= time.monotonic() - started_at
-                if cancel_after <= 0:
-                    raise McpRequestCancelled("MCP tool request cancelled during session initialization") from None
-            return self._request(current, method, params, deadline_at, cancel_after)
+        # A watch acknowledgement and a session replacement must agree on which URIs to restore.
+        watch = method in _WATCH_METHODS
+        with _lock_until(self._watch_lock, deadline_at) if watch else nullcontext():
+            session = self._session_for(deadline_at)
+            try:
+                result = self._request(session, method, params, deadline_at, cancel_after)
+            except _ExpiredHttpSession:
+                current = self._session_for(deadline_at, expired=session)
+                if cancel_after is not None:
+                    cancel_after -= time.monotonic() - started_at
+                    if cancel_after <= 0:
+                        raise McpRequestCancelled("MCP tool request cancelled during session initialization") from None
+                result = self._request(current, method, params, deadline_at, cancel_after)
+            if watch and isinstance(uri := (params or {}).get("uri"), str):
+                if method == "resources/subscribe":
+                    self._subscriptions.add(uri)
+                else:
+                    self._subscriptions.discard(uri)
+                self.subscription_errors.pop(uri, None)
+            return result
 
     def _request(self, session: _HttpSessionState, method: str, params: Mapping[str, Any] | None,
                  deadline_at: float, cancel_after: float | None = None) -> Any:
@@ -717,10 +773,16 @@ class McpHttpSession(_McpRequestMethods):
         if not isinstance(response, dict):
             raise McpProtocolError(f"timeout waiting for response id={request_id}")
         if "error" in response:
-            error = response["error"] or {}
+            error = response["error"]
+            if not isinstance(error, dict):
+                raise McpProtocolError(f"malformed JSON-RPC error for method {method}")
             raise McpProtocolError(
                 f"JSON-RPC error {error.get('code')}: {error.get('message')} for method {method}"
             )
+        if method in _WATCH_METHODS:
+            ack_id = response.get("id")
+            if type(ack_id) is not int or ack_id != request_id or not isinstance(response.get("result"), dict):
+                raise McpProtocolError(f"malformed {method} acknowledgement for id={request_id}")
         return response.get("result")
 
     def _authorize(self, www_authenticate: str, sent_token: str, deadline: _ResponseDeadline) -> bool:
@@ -815,6 +877,7 @@ class McpHttpSession(_McpRequestMethods):
         """One listener owns this session's GET cursor across disconnects."""
         cursor = _SseCursor()
         backoff = 0.25
+        opened = False
         while True:
             previous_id, error = cursor.event_id, ""
             retry_after = 0.0
@@ -832,9 +895,14 @@ class McpHttpSession(_McpRequestMethods):
                         with self._transport_lock:
                             if session.retired.is_set():
                                 return
-                            self.event_stream_open, self.event_stream_error = True, ""
+                            session.stream_open, session.stream_error = True, ""
+                        opened = True
                         ready.set()
                         self._dispatch_events(_response_events(response, cursor), session)
+                    elif response.status == 404 and opened and self._subscriptions:
+                        owner.close()
+                        self._session_for(time.monotonic() + self.timeout_seconds, expired=session, watches_only=True)
+                        return
                     elif response.status == 204:
                         return
                     else:
@@ -847,7 +915,7 @@ class McpHttpSession(_McpRequestMethods):
                             retry_after = (until - now).total_seconds()
             except McpProtocolError as exc:
                 error = str(exc)
-                if exc.status_code not in _RETRYABLE_STREAM_STATUS:
+                if not _retryable_session_error(exc):
                     return
             except (OSError, HTTPException) as exc:
                 error = str(exc)
@@ -855,9 +923,9 @@ class McpHttpSession(_McpRequestMethods):
                 with self._transport_lock:
                     session.event_socket = None
                     if not session.retired.is_set():
-                        self.event_stream_open, self.event_stream_error = False, error
+                        session.stream_open, session.stream_error = False, error
                 ready.set()
-            if not cursor.event_id:
+            if not cursor.event_id and not (opened and self._subscriptions):
                 return
             delay = max(cursor.retry_seconds, retry_after)
             if cursor.event_id == previous_id:
@@ -902,7 +970,6 @@ class McpHttpSession(_McpRequestMethods):
         with self._transport_lock:
             self._closed.set()
             self._session.retired.set()
-            self.event_stream_open = False
             for sock in self._sockets:
                 _interrupt_socket(sock)
             self._sockets.clear()

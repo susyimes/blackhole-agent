@@ -1,32 +1,15 @@
-"""Subscribe to MCP resource updates so a watch-gated plugin stays live.
-
-Resources/list and resources/read already snapshot a URI. A plugin that
-unlocks only after ``resources/subscribe`` plus ``notifications/resources/updated``
-is still treated as read-once: Unbound never subscribes, the resource stays
-stale, and an update-gated tool returns an error even when the snapshot read
-succeeds.
-
-This module closes that hole:
-
-- speak ``resources/subscribe`` and ``resources/unsubscribe`` on the live session
-- consume ``notifications/resources/updated`` after a subscription
-- keep a skip-subscribe path so the stale-snapshot hole stays falsifiable
-- let an update-gated plugin and a tools-only sibling serve together
-- bind this family as the next diversity-catalog successor after cancellation
-"""
+"""Stdio reference peer and live proof for watching a resource that gates a tool call."""
 
 from __future__ import annotations
 
 import json
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
 from blackhole_agent.capability_compounder import (
     Capability,
     default_ledger_path,
-    legacy_pipeline_was_used,
     load_ledger,
     register_capability,
     save_ledger,
@@ -39,6 +22,7 @@ from blackhole_agent.mcp_client import (
     McpProtocolError,
     McpStdioSession,
     _extract_text,
+    _mcp_proof_command,
     echo_server_command,
     extract_resource_text,
     extract_resource_updated,
@@ -48,12 +32,11 @@ from blackhole_agent.mcp_handshake_isolation import (
     McpPluginSpec,
     connect_mcp_plane,
 )
-from blackhole_agent.mcp_resources import MCP_RESOURCES_GOAL, MCP_RESOURCES_ID
+from blackhole_agent.mcp_resources import GATED_TOOL_NAME, MCP_RESOURCES_GOAL, MCP_RESOURCES_ID, _echo_text, _write
 
 SCHEMA_VERSION = 1
 MCP_SUBSCRIBE_ID = "capability.mcp-resource-subscribe"
 REPO_ROOT = Path(__file__).resolve().parents[2]
-GATED_TOOL_NAME = "echo"
 WATCH_URI = "resource://blackhole/watch/unlock"
 UNLOCK_TOKEN = "BH-WATCH-OK"
 LOCKED_TOKEN = "locked"
@@ -98,13 +81,7 @@ def gated_command() -> list[str]:
 
 
 def mcp_subscribe_proof_command() -> str:
-    return (
-        "uv run python -c \"from blackhole_agent.mcp_resource_subscribe import "
-        "builtin_mcp_resource_subscribe_proof; r=builtin_mcp_resource_subscribe_proof(); "
-        "assert r['ok'] and r.get('action')=='mcp_resource_subscribe' "
-        "and r.get('passed_count',0) >= 12 "
-        "and not r.get('used_skill_route_discovery')\""
-    )
+    return _mcp_proof_command("mcp_resource_subscribe")
 
 
 def ensure_mcp_resource_subscribe_capability(*, repo_path: Path | None = None) -> Capability:
@@ -159,368 +136,132 @@ def ensure_mcp_resource_subscribe_capability(*, repo_path: Path | None = None) -
     return capability
 
 
-def _echo_text(plane: Any, server: str, text: str) -> str:
-    return _extract_text(plane.call_tool(server, GATED_TOOL_NAME, {"text": text}))
+def _subscription_missing(result: Mapping[str, Any]) -> bool:
+    return result.get("isError") is True and UNSUBSCRIBED_ERROR in _extract_text(result)
 
 
 def builtin_mcp_resource_subscribe_proof() -> dict[str, Any]:
     """Hermetic proof: resources/subscribe plus updated unlocks a gated plugin."""
 
-    from blackhole_agent.kernel_genesis_bind import _register_proved as register_catalog_proved
-    from blackhole_agent.kernel_genesis_diversify import (
-        DIVERSITY_CATALOG,
-        _prepare_exhausted_catalog,
-        bind_gate_passing_successor,
-    )
+    from blackhole_agent.kernel_genesis_diversify import DIVERSITY_CATALOG
+    from blackhole_agent.mcp_http_transport import _finish_transport_proof
 
     catalog = DIVERSITY_CATALOG
-    checks: dict[str, bool] = {}
-    checks["denylists_self"] = MCP_SUBSCRIBE_ID in LOCAL_DENYLIST
-    checks["leftover_marker"] = leftover_marker_ids(MCP_SUBSCRIBE_GOAL) == (
-        MCP_SUBSCRIBE_ID,
-    )
-    checks["resources_goal_is_not_subscribe"] = leftover_marker_ids(
-        MCP_RESOURCES_GOAL
-    ) == (MCP_RESOURCES_ID,)
-    checks["cancellation_goal_is_not_subscribe"] = leftover_marker_ids(
-        MCP_CANCELLATION_GOAL
-    ) == (MCP_CANCELLATION_ID,)
-    checks["resources_marker_stays_resources"] = (
-        MCP_SUBSCRIBE_ID not in leftover_marker_ids(MCP_RESOURCES_GOAL)
-    )
-    checks["cancellation_marker_stays_cancellation"] = (
-        MCP_SUBSCRIBE_ID not in leftover_marker_ids(MCP_CANCELLATION_GOAL)
-    )
-    checks["subscribe_goal_is_not_resources"] = MCP_RESOURCES_ID not in leftover_marker_ids(
-        MCP_SUBSCRIBE_GOAL
-    )
-    checks["schema_version"] = SCHEMA_VERSION == 1
-    checks["catalog_names_subscribe"] = (
-        len(catalog) > 21
-        and catalog[21]["id"] == MCP_SUBSCRIBE_ID
-        and catalog[20]["id"] == MCP_CANCELLATION_ID
-    )
-
-    naive = McpStdioSession(gated_command(), timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS)
-    try:
-        naive.start()
-        listed = naive.list_resources()
-        uris = {
-            str(item.get("uri") or "")
-            for item in listed.get("resources") or []
-            if isinstance(item, Mapping)
-        }
-        snapshot = extract_resource_text(naive.read_resource(WATCH_URI))
-        unread = naive.call_tool(GATED_TOOL_NAME, {"text": "nope"})
-        checks["gated_lists_watch_uri"] = WATCH_URI in uris
-        checks["naive_read_stays_locked"] = snapshot == LOCKED_TOKEN
-        checks["naive_skip_subscribe_is_error"] = (
-            unread.get("isError") is True and UNSUBSCRIBED_ERROR in _extract_text(unread)
-        )
-        checks["naive_did_not_subscribe"] = naive.subscribed_uris == []
-        checks["naive_got_no_updated_notification"] = (
-            WATCH_URI not in extract_resource_updated(naive.server_notifications)
-        )
-    finally:
-        naive.kill()
-
-    live = McpStdioSession(gated_command(), timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS)
-    try:
-        live.start()
-        advertised = live.server_capabilities.get("resources")
-        live.subscribe_resource(WATCH_URI)
-        updated = extract_resource_updated(live.server_notifications)
-        token = extract_resource_text(live.read_resource(WATCH_URI))
-        served = _extract_text(live.call_tool(GATED_TOOL_NAME, {"text": "gate-me"}))
-        checks["gated_advertises_subscribe"] = (
-            isinstance(advertised, Mapping) and advertised.get("subscribe") is True
-        )
-        checks["subscribe_records_uri"] = WATCH_URI in live.subscribed_uris
-        checks["updated_notification_was_received"] = WATCH_URI in updated
-        checks["subscribed_read_is_unlocked"] = token == UNLOCK_TOKEN
-        checks["update_gated_call_succeeds"] = served == f"gate-me|{UNLOCK_TOKEN}"
-        live.unsubscribe_resource(WATCH_URI)
-        relocked = live.call_tool(GATED_TOOL_NAME, {"text": "after-unsub"})
-        checks["unsubscribe_re_locks_tool"] = (
-            WATCH_URI not in live.subscribed_uris
-            and relocked.get("isError") is True
-            and UNSUBSCRIBED_ERROR in _extract_text(relocked)
-        )
-    finally:
-        live.kill()
-
-    unknown = McpStdioSession(gated_command(), timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS)
-    try:
-        unknown.start()
-        missing = False
+    resource_ids = leftover_marker_ids(MCP_RESOURCES_GOAL)
+    cancellation_ids = leftover_marker_ids(MCP_CANCELLATION_GOAL)
+    subscribe_ids = leftover_marker_ids(MCP_SUBSCRIBE_GOAL)
+    checks = {
+        "denylists_self": MCP_SUBSCRIBE_ID in LOCAL_DENYLIST,
+        "leftover_marker": subscribe_ids == (MCP_SUBSCRIBE_ID,),
+        "resources_goal_is_not_subscribe": resource_ids == (MCP_RESOURCES_ID,),
+        "cancellation_goal_is_not_subscribe": cancellation_ids == (MCP_CANCELLATION_ID,),
+        "resources_marker_stays_resources": MCP_SUBSCRIBE_ID not in resource_ids,
+        "cancellation_marker_stays_cancellation": MCP_SUBSCRIBE_ID not in cancellation_ids,
+        "subscribe_goal_is_not_resources": MCP_RESOURCES_ID not in subscribe_ids,
+        "schema_version": SCHEMA_VERSION == 1,
+        "catalog_names_subscribe": (len(catalog) > 21 and catalog[21]["id"] == MCP_SUBSCRIBE_ID
+                                    and catalog[20]["id"] == MCP_CANCELLATION_ID),
+    }
+    with McpStdioSession(gated_command(), timeout_seconds=LIVE_HANDSHAKE_TIMEOUT_SECONDS) as session:
+        resources = session.list_resources()["resources"]
+        checks["gated_lists_watch_uri"] = any(isinstance(item, Mapping) and item.get("uri") == WATCH_URI
+                                              for item in resources)
+        checks["naive_read_stays_locked"] = extract_resource_text(session.read_resource(WATCH_URI)) == LOCKED_TOKEN
+        unread = session.call_tool(GATED_TOOL_NAME, {"text": "nope"})
+        checks["naive_skip_subscribe_is_error"] = _subscription_missing(unread)
+        checks["naive_did_not_subscribe"] = session.subscribed_uris == []
+        checks["naive_got_no_updated_notification"] = WATCH_URI not in extract_resource_updated(session.server_notifications)
         try:
-            unknown.subscribe_resource("resource://blackhole/watch/missing")
+            session.subscribe_resource("resource://blackhole/watch/missing")
         except McpProtocolError as exc:
-            missing = "unknown resource" in str(exc).lower()
-        checks["unknown_subscribe_fail_closed"] = missing
-    finally:
-        unknown.kill()
+            checks["unknown_subscribe_fail_closed"] = "unknown resource" in str(exc).lower()
+        else:
+            checks["unknown_subscribe_fail_closed"] = False
 
-    mixed = connect_mcp_plane(
-        [McpPluginSpec("gated", gated_command()), McpPluginSpec("live", echo_server_command())],
-        isolate_dead=True,
-        isolate_hung_calls=True,
-    )
-    try:
-        mixed.subscribe_resource("gated", WATCH_URI)
-        gated_text = _echo_text(mixed, "gated", "from-gated")
-        echoed = _echo_text(mixed, "live", "from-echo")
-        checks["sibling_echo_still_serves"] = (
-            mixed.plane_failed is False
-            and mixed.live_names == ("gated", "live")
-            and gated_text == f"from-gated|{UNLOCK_TOKEN}"
-            and echoed == "from-echo"
-        )
-    finally:
-        mixed.close()
+        advertised = session.server_capabilities.get("resources")
+        checks["gated_advertises_subscribe"] = isinstance(advertised, Mapping) and advertised.get("subscribe") is True
+        session.subscribe_resource(WATCH_URI)
+        checks["subscribe_records_uri"] = WATCH_URI in session.subscribed_uris
+        checks["updated_notification_was_received"] = WATCH_URI in extract_resource_updated(session.server_notifications)
+        checks["subscribed_read_is_unlocked"] = extract_resource_text(session.read_resource(WATCH_URI)) == UNLOCK_TOKEN
+        served = session.call_tool(GATED_TOOL_NAME, {"text": "gate-me"})
+        checks["update_gated_call_succeeds"] = _extract_text(served) == f"gate-me|{UNLOCK_TOKEN}"
+        session.unsubscribe_resource(WATCH_URI)
+        relocked = session.call_tool(GATED_TOOL_NAME, {"text": "after-unsub"})
+        checks["unsubscribe_re_locks_tool"] = WATCH_URI not in session.subscribed_uris and _subscription_missing(relocked)
 
-    skipped = connect_mcp_plane(
-        [McpPluginSpec("gated", gated_command()), McpPluginSpec("live", echo_server_command())],
-        isolate_dead=True,
-        isolate_hung_calls=True,
-    )
-    try:
-        skipped.list_resources("gated")
-        skipped.read_resource("gated", WATCH_URI)
-        unread = skipped.call_tool("gated", GATED_TOOL_NAME, {"text": "nope"})
-        sibling = _echo_text(skipped, "live", "still-here")
+    plugins = [McpPluginSpec("gated", gated_command()), McpPluginSpec("live", echo_server_command())]
+    with connect_mcp_plane(plugins) as plane:
+        plane.list_resources("gated")
+        plane.read_resource("gated", WATCH_URI)
+        unread = plane.call_tool("gated", GATED_TOOL_NAME, {"text": "nope"})
+        sibling = _echo_text(plane, "live", "still-here")
         checks["skip_subscribe_stays_on_plane"] = (
-            unread.get("isError") is True
-            and UNSUBSCRIBED_ERROR in _extract_text(unread)
-            and skipped.plane_failed is False
-            and skipped.live_names == ("gated", "live")
-            and sibling == "still-here"
+            _subscription_missing(unread) and sibling == "still-here"
+            and not plane.plane_failed and plane.live_names == ("gated", "live")
         )
-    finally:
-        skipped.close()
+        plane.subscribe_resource("gated", WATCH_URI)
+        gated = _echo_text(plane, "gated", "from-gated")
+        sibling = _echo_text(plane, "live", "from-echo")
+        checks["sibling_echo_still_serves"] = (not plane.plane_failed and plane.live_names == ("gated", "live")
+                                              and gated == f"from-gated|{UNLOCK_TOKEN}" and sibling == "from-echo")
 
-    with tempfile.TemporaryDirectory(prefix="mcp-subscribe-bind-") as tmp:
-        root = Path(tmp)
-        _prepare_exhausted_catalog(root)
-        for item in catalog:
-            if item["id"] != MCP_SUBSCRIBE_ID:
-                register_catalog_proved(root, item["id"])
-        from blackhole_agent.mission_selection import assess_mission_selection
-
-        gate = assess_mission_selection(root, MCP_SUBSCRIBE_GOAL, MCP_SUBSCRIBE_DONE_WHEN, history=[])
-        live_goal, live_done, live_source = bind_gate_passing_successor(root)
-    checks["exhausted_catalog_rejects_ledger_only_subscribe"] = (
-        not gate.accepted
-        and live_goal != MCP_SUBSCRIBE_GOAL
-        and MCP_SUBSCRIBE_ID not in live_done
-        and live_source != "genesis_bind_resource_subscribe"
+    return _finish_transport_proof(
+        checks, action="mcp_resource_subscribe", catalog_label="subscribe", binding="genesis_bind_resource_subscribe",
+        capability_id=MCP_SUBSCRIBE_ID, goal=MCP_SUBSCRIBE_GOAL, done_when=MCP_SUBSCRIBE_DONE_WHEN,
+        register=ensure_mcp_resource_subscribe_capability,
     )
-    checks["exhausted_catalog_stays_unbound_without_gate_passing_successor"] = (
-        (live_goal, live_done, live_source) == ("", "", "")
-    )
-    checks["no_skill_route"] = not legacy_pipeline_was_used()
-
-    ok = all(checks.values())
-    if ok:
-        ensure_mcp_resource_subscribe_capability()
-    return {
-        "ok": ok,
-        "action": "mcp_resource_subscribe",
-        "checks": checks,
-        "passed_count": sum(1 for value in checks.values() if value),
-        "check_count": len(checks),
-        "used_skill_route_discovery": legacy_pipeline_was_used(),
-        "mission_goal": MCP_SUBSCRIBE_GOAL,
-        "done_when": MCP_SUBSCRIBE_DONE_WHEN,
-    }
-
-
-def _write(message: Mapping[str, Any]) -> None:
-    sys.stdout.write(json.dumps(message) + "\n")
-    sys.stdout.flush()
-
-
-def _resource_contents(text: str) -> dict[str, Any]:
-    return {
-        "contents": [
-            {
-                "uri": WATCH_URI,
-                "mimeType": "text/plain",
-                "text": text,
-            }
-        ]
-    }
 
 
 def run_stub_server() -> int:
-    """Plugin whose echo tool stays stale until a resource subscription updates it."""
-
-    subscribed: set[str] = set()
-    body = LOCKED_TOKEN
+    """Serve one resource whose subscription unlocks the echo tool."""
+    subscribed = False
     for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(message, dict):
+        if not isinstance(message, dict) or "id" not in message:
             continue
         method = message.get("method")
-        if method == "notifications/initialized" or (
-            "id" not in message and method is not None
-        ):
+        if method == "notifications/initialized":
             continue
-        request_id = message.get("id")
+        reply = {"jsonrpc": "2.0", "id": message["id"]}
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        result: dict[str, Any] = {}
         if method == "initialize":
-            _write(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "result": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {
-                            "tools": {},
-                            "resources": {"subscribe": True},
-                        },
-                        "serverInfo": {
-                            "name": "blackhole-resource-subscribe-gated",
-                            "version": "0",
-                        },
-                    },
-                }
-            )
-            continue
-        if method == "ping":
-            _write({"jsonrpc": "2.0", "id": request_id, "result": {}})
-            continue
-        if method == "tools/list":
-            _write({"jsonrpc": "2.0", "id": request_id, "result": {"tools": [_ECHO_TOOL]}})
-            continue
-        if method == "resources/list":
-            _write(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "result": {"resources": [_WATCH_RESOURCE]},
-                }
-            )
-            continue
-        if method == "resources/templates/list":
-            _write(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "result": {"resourceTemplates": []},
-                }
-            )
-            continue
-        if method == "resources/read":
+            result = {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}, "resources": {"subscribe": True}},
+                "serverInfo": {"name": "blackhole-resource-subscribe-gated", "version": "0"},
+            }
+        elif method == "tools/list":
+            result = {"tools": [_ECHO_TOOL]}
+        elif method == "resources/list":
+            result = {"resources": [_WATCH_RESOURCE]}
+        elif method == "resources/templates/list":
+            result = {"resourceTemplates": []}
+        elif method in ("resources/read", "resources/subscribe", "resources/unsubscribe"):
             uri = str(params.get("uri") or "")
             if uri != WATCH_URI:
-                _write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "error": {
-                            "code": -32002,
-                            "message": f"unknown resource: {uri}",
-                        },
-                    }
-                )
+                _write({**reply, "error": {"code": -32002, "message": f"unknown resource: {uri}"}})
                 continue
-            _write(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "result": _resource_contents(body),
-                }
-            )
-            continue
-        if method == "resources/subscribe":
-            uri = str(params.get("uri") or "")
-            if uri != WATCH_URI:
-                _write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "error": {
-                            "code": -32002,
-                            "message": f"unknown resource: {uri}",
-                        },
-                    }
-                )
-                continue
-            subscribed.add(uri)
-            body = UNLOCK_TOKEN
-            _write(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "notifications/resources/updated",
-                    "params": {"uri": uri},
-                }
-            )
-            _write({"jsonrpc": "2.0", "id": request_id, "result": {}})
-            continue
-        if method == "resources/unsubscribe":
-            uri = str(params.get("uri") or "")
-            if uri != WATCH_URI:
-                _write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "error": {
-                            "code": -32002,
-                            "message": f"unknown resource: {uri}",
-                        },
-                    }
-                )
-                continue
-            subscribed.discard(uri)
-            body = LOCKED_TOKEN
-            _write({"jsonrpc": "2.0", "id": request_id, "result": {}})
-            continue
-        if method == "tools/call":
+            if method == "resources/read":
+                text = UNLOCK_TOKEN if subscribed else LOCKED_TOKEN
+                result = {"contents": [{"uri": uri, "mimeType": "text/plain", "text": text}]}
+            else:
+                subscribed = method == "resources/subscribe"
+                if subscribed:
+                    _write({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": uri}})
+        elif method == "tools/call":
             arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            user_text = str(arguments.get("text") or "")
-            if WATCH_URI not in subscribed:
-                _write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "result": {
-                            "content": [{"type": "text", "text": UNSUBSCRIBED_ERROR}],
-                            "isError": True,
-                        },
-                    }
-                )
-                continue
-            _write(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": f"{user_text}|{UNLOCK_TOKEN}",
-                            }
-                        ],
-                        "isError": False,
-                    },
-                }
-            )
+            text = f"{arguments.get('text') or ''}|{UNLOCK_TOKEN}" if subscribed else UNSUBSCRIBED_ERROR
+            result = {"content": [{"type": "text", "text": text}], "isError": not subscribed}
+        elif method != "ping":
+            if message["id"] is not None:
+                _write({**reply, "error": {"code": -32601, "message": f"method not found: {method}"}})
             continue
-        if request_id is not None:
-            _write(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "error": {"code": -32601, "message": f"method not found: {method}"},
-                }
-            )
+        _write({**reply, "result": result})
     return 0
 
 

@@ -2935,7 +2935,8 @@ def build_server(
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
+                # EOF delimits this unchunked response when the watched session is retired.
+                self.send_header("Connection", "close")
                 self.send_header("Mcp-Session-Id", token)
                 self.end_headers()
                 self.wfile.flush()

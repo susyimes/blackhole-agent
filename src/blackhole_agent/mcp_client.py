@@ -469,6 +469,20 @@ class _McpRequestMethods:
     def read_resource(self, uri: str) -> dict[str, Any]:
         return self._list_result("resources/read", "contents", {"uri": str(uri)})
 
+    def _watch_resource(self, method: str, uri: str) -> dict[str, Any]:
+        result = self.request(method, {"uri": uri})
+        if result is None:
+            return {}
+        if not isinstance(result, Mapping):
+            raise McpProtocolError(f"malformed {method} result: {result!r}")
+        return dict(result)
+
+    def subscribe_resource(self, uri: str) -> dict[str, Any]:
+        return self._watch_resource("resources/subscribe", str(uri))
+
+    def unsubscribe_resource(self, uri: str) -> dict[str, Any]:
+        return self._watch_resource("resources/unsubscribe", str(uri))
+
     def list_prompts(self) -> dict[str, Any]:
         return self._list_result("prompts/list", "prompts", {})
 
@@ -811,32 +825,13 @@ class McpStdioSession(_McpRequestMethods):
         )
         return self._tool_result(name, result)
 
-    def subscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Watch ``uri`` so notifications/resources/updated can unlock it."""
-
-        resolved = str(uri)
-        result = self.request("resources/subscribe", {"uri": resolved})
-        if result is None:
-            result = {}
-        if not isinstance(result, Mapping):
-            raise McpProtocolError(f"malformed resources/subscribe result: {result!r}")
-        if resolved not in self.subscribed_uris:
-            self.subscribed_uris.append(resolved)
-        return dict(result)
-
-    def unsubscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Drop a resource watch; later updates no longer unlock the tool."""
-
-        resolved = str(uri)
-        result = self.request("resources/unsubscribe", {"uri": resolved})
-        if result is None:
-            result = {}
-        if not isinstance(result, Mapping):
-            raise McpProtocolError(
-                f"malformed resources/unsubscribe result: {result!r}"
-            )
-        self.subscribed_uris = [item for item in self.subscribed_uris if item != resolved]
-        return dict(result)
+    def _watch_resource(self, method: str, uri: str) -> dict[str, Any]:
+        result = super()._watch_resource(method, uri)
+        if method == "resources/unsubscribe":
+            self.subscribed_uris = [item for item in self.subscribed_uris if item != uri]
+        elif uri not in self.subscribed_uris:
+            self.subscribed_uris.append(uri)
+        return result
 
     def kill(self) -> None:
         """Abandon a session immediately, including a hung initialize."""
