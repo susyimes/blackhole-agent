@@ -1015,6 +1015,22 @@ and disappearing diagnostics as `resolved`. Each finding includes the original R
 on the applicable side. Both commands run with fixes disabled. The report exits nonzero if
 Ruff cannot complete either check.
 
+To recover a candidate rejected by Ruff, give the replay command an unused patch filename.
+
+```bash
+uv run --extra dev python -m blackhole_agent.suite_shards --replay-promotion supervisor-pass.json --write-ruff-patch repair.patch
+```
+
+Replay reproduces the lint failure at the recorded commit and runs Ruff's safe fixes in a private checkout.
+Add `--unsafe-fixes` to include suggestions such as removing an unused local or rules the project explicitly
+marks safe with `extend-safe-fixes`. Replay applies the resulting Git patch to a second checkout and runs
+the recorded pytest and Ruff checks in order. It writes the patch
+only when every check passes. To review it, check out the reported `candidate_commit` in a separate worktree
+and run `git apply --index /path/to/repair.patch`.
+
+The June 23 repair for `b3383a48` removes one unused assignment and passed all 399 archived tests.
+[Review the patch](artifacts/ruff-repairs/20260623T055651Z.patch).
+
 For a scheduled acceptance failure, the daily report records the first failing release under
 `regressions[].history.first_bad`. When that release is a merge, `merge_origin.commits` lists
 the commits where the check began failing along its merged histories. If every parent passes,

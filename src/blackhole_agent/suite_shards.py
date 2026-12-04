@@ -527,6 +527,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                              help="verify a commit against each failed pytest command in a rejected turn")
     replay_mode.add_argument("--verify-behavior-repair", metavar="COMMIT", default="",
                              help="verify a repair commit with the acceptance probe from a rejected turn")
+    replay_mode.add_argument("--write-ruff-patch", metavar="FILE", type=Path,
+                             help="export a Ruff fix after replaying the rejected candidate's recorded health checks")
+    parser.add_argument("--unsafe-fixes", action="store_true",
+                        help="include Ruff's unsafe fixes when preparing a repair patch")
     parser.add_argument("--shards", type=int, default=DEFAULT_SHARD_COUNT, help="number of shards")
     parser.add_argument("--shard-timeout", type=int, default=DEFAULT_SHARD_TIMEOUT, help="per-shard timeout in seconds")
     parser.add_argument("--case-timeout", type=float, default=os.environ.get("BLACKHOLE_PYTEST_CASE_TIMEOUT"),
@@ -540,7 +544,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     replay_options = dict(isolate_node=args.isolate_pytest_modules, order_node=args.isolate_pytest_order,
                           repair_commit=args.verify_pytest_repair, behavior_repair=args.verify_behavior_repair,
                           change_node=args.isolate_changes, run_deferred=args.run_deferred,
-                          export_bundle=args.export_replay_bundle)
+                          export_bundle=args.export_replay_bundle, ruff_patch=args.write_ruff_patch,
+                          unsafe_fixes=args.unsafe_fixes)
     if args.replay_promotion is not None:
         from blackhole_agent.promotion_replay import replay_promotion
 

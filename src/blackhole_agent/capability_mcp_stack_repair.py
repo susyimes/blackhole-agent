@@ -1,33 +1,18 @@
-"""Restore mixed MCP+absorbed stack health after a red hop is healed.
+"""Grade a mixed composition after repairing its MCP consumer.
 
-Mixed stack-health grades a snapshot: a red MCP hop fails the mixed grade
-and the recovery loop is deliberately not run there, so detection cannot
-hide behind a heal. The MCP recovery plane heals that hop and re-solves
-the composition, but it never re-grades mixed stack health. Default
-recovery still ignores mixed goals, so a red hop that fails the mixed
-grade stays failed after the base loop.
-
-This module closes that restore gap without changing pre-growth semantics:
-
-- default stack health and default recovery still ignore mixed pipelines;
-- a live mixed stack is healthy;
-- stamping the live MCP hop red fails the mixed stack grade;
-- a healable hop break is repaired in-process, the composition re-plans,
-  and mixed stack health returns to green;
-- an unrepairable hop break stays red and leaves the mixed stack unhealthy;
-- a digest-sealed report under ``artifacts/capability-mcp-stack-repair/``
-  whose verification recomputes every verdict from recorded summaries and
-  rejects tamper and misgrade.
+Use the saved bridge to identify the consumer and record how the composition
+behaves after recovery from a stale stamp or a failing proof.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from blackhole_agent._stack_repair import health_projection, observe_repairs, stack_is_healthy, verify_report, write_report
 from blackhole_agent.capability_application import APPLICATION_TASKS, ApplicationTask
 from blackhole_agent.capability_compounder import (
     Capability,
@@ -53,89 +38,13 @@ from blackhole_agent.capability_mcp_stack import (
     collect_mixed_headlines,
     compute_stack_verdicts,
 )
-from blackhole_agent.capability_recovery import (
-    BREAK_FAILING_PROOF,
-    BREAK_STALE_STAMP,
-    apply_synthetic_break,
-    run_recovery_loop,
-)
-from blackhole_agent.capability_repair import _clone_ledger
-from blackhole_agent.durable_state import durable_read_path
+from blackhole_agent.capability_recovery import BREAK_STALE_STAMP, run_recovery_loop
 
 SCHEMA_VERSION = 1
 MCP_STACK_REPAIR_ID = "capability.mcp-stack-repair-plane"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ARTIFACT_DIR = REPO_ROOT / "artifacts" / "capability-mcp-stack-repair"
 LATEST_POINTER = DEFAULT_ARTIFACT_DIR / "latest-repair.json"
-_DIGEST_EXCLUDE = frozenset({"generated_at", "run_at", "report_dir"})
-
-
-def _canonical(payload: Any) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
-def _digest(payload: Any) -> str:
-    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
-
-
-def _health_projection(bundle: Mapping[str, Any]) -> dict[str, Any]:
-    headlines = bundle.get("headlines") or {}
-    health = bundle.get("health") or {}
-    watchdog = headlines.get("watchdog") or {}
-    recovery = headlines.get("recovery") or {}
-    application = headlines.get("application") or {}
-    return {
-        "health": {
-            "healthy": health.get("healthy"),
-            "green_count": health.get("green_count"),
-            "plane_count": health.get("plane_count"),
-            "planes_green": dict(health.get("planes_green") or {}),
-        },
-        "drifted_goals": list(watchdog.get("drifted_goals") or []),
-        "repair_count": recovery.get("repair_count"),
-        "application_ok": application.get("ok"),
-        "unsolvable_count": application.get("unsolvable_count"),
-    }
-
-
-def _repair_projection(capability_id: str, report: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "capability_id": capability_id,
-        "ok": bool(report.get("ok")),
-        "verdict": str(report.get("verdict") or ""),
-        "repair_actions": list(report.get("repair_actions") or []),
-        "honest": bool(report.get("honest")),
-        "last_proof_exit_code": report.get("last_proof_exit_code"),
-    }
-
-
-def _stack_is_healthy(record: Mapping[str, Any]) -> bool:
-    health = record.get("health") or {}
-    return (
-        bool(health.get("healthy"))
-        and health.get("green_count") == health.get("plane_count") == 4
-        and not list(record.get("drifted_goals") or [])
-        and record.get("repair_count") == 0
-        and record.get("unsolvable_count") == 0
-    )
-
-
-def _grade_ledger(
-    ledger,
-    *,
-    tasks: Sequence[ApplicationTask],
-    live_ledger,
-    mcp_id: str,
-    composition_id: str,
-) -> dict[str, Any]:
-    bundle = collect_mixed_headlines(
-        ledger,
-        tasks=tasks,
-        live_ledger=live_ledger,
-        mcp_id=mcp_id,
-        composition_id=composition_id,
-    )
-    return _health_projection(bundle)
 
 
 def compute_repair_verdicts(
@@ -153,8 +62,8 @@ def compute_repair_verdicts(
     live_ledger = load_ledger(default_ledger_path(REPO_ROOT))
     stack = compute_stack_verdicts(tasks=mcp_tasks)
     stack_verdicts = dict(stack.get("verdicts") or {})
-    live = _health_projection(stack.get("live") or {})
-    red = _health_projection(stack.get("red") or {})
+    live = health_projection(stack.get("live") or {})
+    red = health_projection(stack.get("red") or {})
 
     isolation = run_recovery_loop(breaks={mcp_id: BREAK_STALE_STAMP} if mcp_id else None)
     isolation_ids = {str(record.get("id")) for record in (isolation.get("task_records") or [])}
@@ -170,46 +79,9 @@ def compute_repair_verdicts(
         "stack_red_hop_fails": bool(stack_verdicts.get("red_hop_fails_stack")),
     }
 
-    healed = {
-        "repair": {
-            "capability_id": mcp_id,
-            "ok": False,
-            "verdict": "",
-            "repair_actions": [],
-            "honest": False,
-            "last_proof_exit_code": None,
-        },
-        **{
-            key: None
-            for key in ("health", "drifted_goals", "repair_count", "application_ok", "unsolvable_count")
-        },
-    }
-    unrepairable = dict(healed)
-    if mcp_id and mcp_tasks:
-        broken = apply_synthetic_break(_clone_ledger(live_ledger), mcp_id, BREAK_STALE_STAMP)
-        restored_ledger, healed_report = repair_mcp_pipeline_member(broken, mcp_id)
-        healed = {
-            "repair": _repair_projection(mcp_id, healed_report),
-            **_grade_ledger(
-                restored_ledger,
-                tasks=mcp_tasks,
-                live_ledger=live_ledger,
-                mcp_id=mcp_id,
-                composition_id=composition_id,
-            ),
-        }
-        failing = apply_synthetic_break(_clone_ledger(live_ledger), mcp_id, BREAK_FAILING_PROOF)
-        failed_ledger, failed_report = repair_mcp_pipeline_member(failing, mcp_id)
-        unrepairable = {
-            "repair": _repair_projection(mcp_id, failed_report),
-            **_grade_ledger(
-                failed_ledger,
-                tasks=mcp_tasks,
-                live_ledger=live_ledger,
-                mcp_id=mcp_id,
-                composition_id=composition_id,
-            ),
-        }
+    headlines = partial(collect_mixed_headlines, tasks=mcp_tasks, live_ledger=live_ledger,
+                        mcp_id=mcp_id, composition_id=composition_id)
+    healed, unrepairable = observe_repairs(live_ledger, mcp_id, bool(mcp_tasks), repair_mcp_pipeline_member, headlines)
 
     verdicts = {
         "has_mcp_goals": bool(mcp_ids),
@@ -221,7 +93,7 @@ def compute_repair_verdicts(
         and isolation_ids == base_ids
         and bool(isolation_summary["stack_base_isolation"])
         and bool(isolation_summary["base_stack_ignores_red_hop"]),
-        "live_mcp_stack_healthy": _stack_is_healthy(live) and bool(mcp_ids),
+        "live_mcp_stack_healthy": stack_is_healthy(live) and bool(mcp_ids),
         "red_hop_fails_stack": bool(mcp_ids)
         and not bool((red.get("health") or {}).get("healthy"))
         and composition_id in list(red.get("drifted_goals") or [])
@@ -230,7 +102,7 @@ def compute_repair_verdicts(
         "healable_hop_restores_stack": bool(mcp_ids)
         and (healed.get("repair") or {}).get("verdict") == "repaired"
         and (healed.get("repair") or {}).get("last_proof_exit_code") == 0
-        and _stack_is_healthy(healed),
+        and stack_is_healthy(healed),
         "unrepairable_hop_leaves_stack_unhealthy": bool(mcp_ids)
         and (unrepairable.get("repair") or {}).get("verdict") == "unrepairable"
         and (unrepairable.get("repair") or {}).get("last_proof_exit_code") not in (0, None)
@@ -256,49 +128,10 @@ def compute_repair_verdicts(
 def run_mcp_stack_repair_plane(output_dir: Path | None = None) -> dict[str, Any]:
     """Prove fail/heal/restore honesty, seal a report, persist the live artifact."""
 
-    honesty = compute_repair_verdicts()
-    report = {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "capability_mcp_stack_repair",
-        "generated_at": utc_now_iso(),
-        "mcp_ids": honesty["mcp_ids"],
-        "mcp_id": honesty["mcp_id"],
-        "composition_id": honesty["composition_id"],
-        "isolation": honesty["isolation"],
-        "live": honesty["live"],
-        "red": honesty["red"],
-        "healed": honesty["healed"],
-        "unrepairable": honesty["unrepairable"],
-        "verdicts": honesty["verdicts"],
-        "grade": {
-            "ok": honesty["ok"],
-            "verdict_count": len(honesty["verdicts"]),
-            "verdicts_passed": sum(1 for value in honesty["verdicts"].values() if value),
-        },
-        "used_skill_route_discovery": legacy_pipeline_was_used(),
-        "ok": bool(honesty["ok"]) and not legacy_pipeline_was_used(),
-    }
-    report["report_digest"] = _digest(
-        {key: value for key, value in report.items() if key not in _DIGEST_EXCLUDE and key != "report_digest"}
-    )
-    target_dir = output_dir or DEFAULT_ARTIFACT_DIR
-    target_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(target_dir / "report.json", report)
-    if output_dir is None or target_dir.resolve() == DEFAULT_ARTIFACT_DIR.resolve():
-        atomic_write_json(
-            LATEST_POINTER,
-            {"report_dir": str(target_dir), "report_digest": report["report_digest"], "ok": report["ok"]},
-        )
-    return {
-        "ok": report["ok"],
-        "report_dir": str(target_dir),
-        "report_digest": report["report_digest"],
-        "mcp_ids": honesty["mcp_ids"],
-        "verdicts": honesty["verdicts"],
-        "healed": honesty["healed"],
-        "unrepairable": honesty["unrepairable"],
-        "used_skill_route_discovery": report["used_skill_route_discovery"],
-    }
+    directory = output_dir or DEFAULT_ARTIFACT_DIR
+    pointer = LATEST_POINTER if directory.resolve() == DEFAULT_ARTIFACT_DIR.resolve() else None
+    return write_report(compute_repair_verdicts(), kind="capability_mcp_stack_repair", ids="mcp_ids",
+                        version=SCHEMA_VERSION, directory=directory, pointer=pointer)
 
 
 def _summaries_match_verdicts(report: Mapping[str, Any]) -> dict[str, bool]:
@@ -325,7 +158,7 @@ def _summaries_match_verdicts(report: Mapping[str, Any]) -> dict[str, bool]:
         and isolation_ids == base_ids
         and bool(isolation.get("stack_base_isolation"))
         and bool(isolation.get("base_stack_ignores_red_hop")),
-        "live_mcp_stack_healthy": _stack_is_healthy(live) and bool(mcp_ids),
+        "live_mcp_stack_healthy": stack_is_healthy(live) and bool(mcp_ids),
         "red_hop_fails_stack": bool(mcp_ids)
         and not bool((red.get("health") or {}).get("healthy"))
         and composition_id in list(red.get("drifted_goals") or [])
@@ -334,7 +167,7 @@ def _summaries_match_verdicts(report: Mapping[str, Any]) -> dict[str, bool]:
         "healable_hop_restores_stack": bool(mcp_ids)
         and (healed.get("repair") or {}).get("verdict") == "repaired"
         and (healed.get("repair") or {}).get("last_proof_exit_code") == 0
-        and _stack_is_healthy(healed),
+        and stack_is_healthy(healed),
         "unrepairable_hop_leaves_stack_unhealthy": bool(mcp_ids)
         and (unrepairable.get("repair") or {}).get("verdict") == "unrepairable"
         and (unrepairable.get("repair") or {}).get("last_proof_exit_code") not in (0, None)
@@ -355,31 +188,8 @@ def _summaries_match_verdicts(report: Mapping[str, Any]) -> dict[str, bool]:
 
 
 def verify_mcp_stack_repair_report(report_dir: Path) -> dict[str, Any]:
-    """Re-check the sealed digest and that verdicts follow recorded summaries.
-
-    Verification never re-executes a repair. A report whose digest was
-    retargeted, whose verdicts disagree with its summaries, or whose grade
-    hides a failed verdict fails verification.
-    """
-
-    report_path = durable_read_path(report_dir / "report.json")
-    if not report_path.is_file():
-        return {"ok": False, "error": f"missing report.json in {report_dir}"}
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    recorded_body = {
-        key: value
-        for key, value in report.items()
-        if key not in _DIGEST_EXCLUDE and key != "report_digest"
-    }
-    recorded_digest = _digest(recorded_body)
-    consistency = _summaries_match_verdicts(report)
-    checks = {
-        "digest_match": recorded_digest == report.get("report_digest"),
-        "no_skill_route": not bool(report.get("used_skill_route_discovery"))
-        and not legacy_pipeline_was_used(),
-        **consistency,
-    }
-    return {"ok": all(checks.values()), "checks": checks, "report_digest": report.get("report_digest")}
+    """Recompute the sealed digest and check the verdicts against their recorded observations."""
+    return verify_report(report_dir, _summaries_match_verdicts)
 
 
 def mcp_stack_repair_proof_command() -> str:
@@ -425,6 +235,7 @@ def ensure_mcp_stack_repair_capability(*, repo_path: Path | None = None) -> Capa
         ),
         behavior_paths=(
             "src/blackhole_agent/capability_mcp_stack_repair.py",
+            "src/blackhole_agent/_stack_repair.py",
             "src/blackhole_agent/capability_mcp_stack.py",
             "src/blackhole_agent/capability_mcp_recovery.py",
             "src/blackhole_agent/capability_recovery.py",

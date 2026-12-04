@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -220,8 +221,16 @@ def _run_ruff(tree: Path, env: dict, python: Path | None, timeout: float, args: 
     return run_captured_process([*launcher, "check", *args], cwd=tree, env=env, timeout=timeout, **capture)
 
 
-def _observe_lint(tree: Path, env: dict, python: Path | None, timeout: float) -> list[dict]:
-    args = [".", "--output-format=json", "--no-cache", "--no-fix-only", "--no-fix", "--no-show-fixes"]
+def _ruff_args(selection: _CheckSelection, *mode: str) -> list[str]:
+    filters = [arg for arg in selection.filters if arg not in {"--no-cache", "--no-fix"}]
+    return [*filters, "--no-cache", "--no-fix-only", *mode, "--", *selection.targets]
+
+
+def _observe_lint(tree: Path, env: dict, python: Path | None, timeout: float,
+                  selection: _CheckSelection | None = None) -> list[dict]:
+    selection = selection or _CheckSelection("ruff", (".",), ())
+    selection.check_paths(tree)
+    args = _ruff_args(selection, "--no-fix", "--no-show-fixes", "--output-format=json")
     run = _run_ruff(tree, env, python, timeout, args, stdout_errors="strict")
     if run.returncode not in (0, 1) or not run.stdout.strip():
         raise ValueError((run.stderr or run.stdout)[-1200:].strip() or f"Ruff exited {run.returncode}")
@@ -347,6 +356,10 @@ class _CheckSelection:
     @property
     def files(self) -> list[str]:
         return list(dict.fromkeys(target.partition("::")[0] for target in self.targets))
+
+    def check_paths(self, tree: Path) -> None:
+        if any(not (tree / name).resolve().is_relative_to(tree) for name in self.files):
+            raise ValueError("recorded path resolves outside the candidate checkout")
 
 
 def _recorded_selection(command: str) -> _CheckSelection | None:
@@ -565,8 +578,7 @@ def _deferred_selection(row: dict) -> _CheckSelection | None:
 
 
 def _run_recorded_check(tree: Path, env: dict, python: Path | None, timeout: float, selection: _CheckSelection):
-    if any(not (tree / name).resolve().is_relative_to(tree) for name in selection.files):
-        raise ValueError("recorded path resolves outside the candidate checkout")
+    selection.check_paths(tree)
     args = [*selection.filters, "--", *selection.targets]
     if selection.tool == "pytest":
         return _run_pytest(tree, env, python, timeout, {"argv": args})
@@ -582,6 +594,109 @@ def _check_outcome(snapshot: tuple[Path, dict, Path | None], timeout: float, sel
 def _check_error(exc: Exception) -> dict:
     return {"status": "timed_out" if isinstance(exc, subprocess.TimeoutExpired) else "unavailable",
             "exit_code": None, "error": _error_detail(exc)}
+
+
+def _safe_ruff_options(snapshot: tuple[Path, dict, Path | None], findings: list[dict], timeout: float) -> list[str]:
+    # Ruff combines extend-safe-fixes across configuration layers. An empty CLI list does not reset it.
+    # Ask the installed Ruff which rules the project explicitly promotes, including nested configurations.
+    directories = {}
+    for row in findings:
+        name = Path(row["filename"])
+        directories.setdefault(name.parent, name.as_posix())
+    promoted = set()
+    for name in directories.values():
+        settings = _run_ruff(*snapshot, timeout, ["--show-settings", "--", name])
+        settings.check_returncode()
+        table = re.search(r"(?m)^linter\.safety_table\.forced_safe = \[([^\]]*)\]", settings.stdout)
+        if table is None:
+            raise ValueError("could not determine the archived Ruff fix-safety settings")
+        for rule in table[1].splitlines():
+            if rule.strip():
+                match = re.fullmatch(r"\s*[\w-]+ \(([A-Z]+\d+)\),?\s*", rule)
+                if match is None:
+                    raise ValueError(f"unrecognized Ruff fix-safety entry: {rule.strip()}")
+                promoted.add(match[1])
+    options = ["--no-unsafe-fixes"]
+    if promoted:
+        options.extend(["--config", "lint.extend-unsafe-fixes=" + json.dumps(sorted(promoted))])
+    return options
+
+
+def _prepare_ruff_fix(snapshot: tuple[Path, dict, Path | None], lint: _CheckSelection,
+                      timeout: float, unsafe: bool, patch: Path) -> dict:
+    tree, env, python = snapshot
+    findings = _observe_lint(*snapshot, timeout, lint)
+    if not findings:
+        return {"error": "Ruff passed on the archived candidate"}
+    evidence = {"reproduced_rules": sorted({row.get("code") or "unclassified" for row in findings})}
+    # Capture only the fixer's edits. Health checks can write their own files.
+    git = partial(run_captured_process, cwd=tree, env=env, timeout=timeout)
+    git(["git", "diff", "--quiet", "--no-ext-diff", "HEAD", "--"]).check_returncode()
+    policy = ["--unsafe-fixes"] if unsafe else _safe_ruff_options(snapshot, findings, timeout)
+    fixed = _run_ruff(tree, env, python, timeout, _ruff_args(lint, "--fix", *policy), read_output=diagnostic_tail)
+    if fixed.returncode:
+        return {**evidence, "error": "Ruff could not repair all selected findings",
+                "stdout_tail": fixed.stdout, "stderr_tail": fixed.stderr}
+    git(["git", "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+         "--src-prefix=a/", "--dst-prefix=b/", f"--output={patch}", "HEAD", "--"]).check_returncode()
+    if not patch.stat().st_size:
+        return {**evidence, "error": "Ruff produced no tracked source changes"}
+    return evidence
+
+
+def _write_ruff_patch(repo: Path, record: dict, destination: Path, timeout: float, unsafe: bool) -> dict:
+    promotion = record.get("promotion_result") or {}
+    checks = promotion.get("health_checks") or []
+    exits = [row.get("returncode") for row in checks]
+    if (not exits or promotion.get("promoted") is True or any(type(code) is not int for code in exits)
+            or any(exits[:-1]) or exits[-1] != 1 or any(row.get("timed_out") for row in checks)):
+        raise ValueError("expected a supervisor promotion rejected by its final recorded Ruff check")
+    selections = []
+    for row in checks:
+        selection = _tool_selection(row["command"], discovery=True)
+        if selection is None:
+            raise ValueError(f"unsupported recorded health command: {row['command']!r}")
+        selections.append(selection)
+    lint = selections[-1]
+    if lint.tool != "ruff":
+        raise ValueError("the failing health command must be a Ruff check")
+    if destination.exists():
+        raise FileExistsError(f"patch destination already exists: {destination}")
+
+    revision = promotion["candidate_head"]
+    report = {"ok": False, "candidate_commit": revision, "checks": [], "unsafe_fixes": unsafe}
+    with tempfile.TemporaryDirectory(prefix="blackhole-ruff-repair-") as directory:
+        patch = Path(directory).resolve() / "repair.patch"
+        with _checkout(repo, revision, timeout) as snapshot:
+            report.update(_prepare_ruff_fix(snapshot, lint, timeout, unsafe, patch))
+            if "error" in report:
+                return report
+        with _checkout(repo, revision, timeout) as snapshot:
+            tree, env, _ = snapshot
+            applied = run_captured_process(["git", "apply", "--index", "--whitespace=nowarn", "--", str(patch)],
+                                           cwd=tree, env=env, timeout=timeout)
+            applied.check_returncode()
+            for row, selection in zip(checks, selections):
+                if selection.tool == "ruff":
+                    # Stay read-only even when the archived ruff.toml enables fixes.
+                    findings = _observe_lint(*snapshot, timeout, selection)
+                    outcome = {"status": "failed" if findings else "passed",
+                               "exit_code": int(bool(findings)), "findings": findings}
+                else:
+                    outcome = _check_outcome(snapshot, timeout, selection)
+                report["checks"].append({"command": row["command"], **outcome})
+                if outcome["exit_code"]:
+                    return {**report, "error": "patched candidate failed a recorded health check"}
+        # Publish complete bytes atomically, even when two reviewers choose the same output.
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".ruff-publish-", dir=destination.parent) as staging:
+            verified = Path(staging) / "verified.patch"
+            shutil.copyfile(patch, verified)
+            if os.name == "nt":
+                verified.rename(destination)  # Windows rename is exclusive, including on volumes without hard links.
+            else:
+                os.link(verified, destination)
+    return {**report, "ok": True, "patch": str(destination)}
 
 
 def _run_deferred_checks(repo: Path, baseline: str, candidate: str, replays: list[dict], timeout: float) -> dict:
@@ -996,15 +1111,20 @@ def _isolate_command_order(node: str, selection: _CheckSelection, original: dict
 
 def replay_promotion(repo: Path, receipt: Path, *, timeout: float = 120, isolate_node: str = "",
                      repair_commit: str = "", order_node: str = "", run_deferred: bool = False,
-                     change_node: str = "", behavior_repair: str = "", export_bundle: Path | None = None) -> dict[str, Any]:
+                     change_node: str = "", behavior_repair: str = "", export_bundle: Path | None = None,
+                     ruff_patch: Path | None = None, unsafe_fixes: bool = False) -> dict[str, Any]:
     """Recover recorded checks from a local receipt or a portable rejection bundle."""
     try:
         if repair_commit and not _OBJECT_ID.fullmatch(repair_commit):
             raise ValueError("repair verification requires a full Git commit ID and the original test selection")
-        modes = (isolate_node, order_node, repair_commit, behavior_repair, run_deferred, change_node, export_bundle)
+        modes = (isolate_node, order_node, repair_commit, behavior_repair, run_deferred, change_node, export_bundle, ruff_patch)
         if sum(map(bool, modes)) > 1:
             raise ValueError("select one replay mode")
+        if unsafe_fixes and ruff_patch is None:
+            raise ValueError("--unsafe-fixes requires --write-ruff-patch")
         with _replay_input(repo.resolve(), receipt) as (source, record):
+            if ruff_patch is not None:
+                return _write_ruff_patch(source, record, ruff_patch, timeout, unsafe_fixes)
             if export_bundle is not None:
                 if export_bundle.resolve() == receipt.resolve():
                     raise ValueError("choose a bundle destination different from the input receipt")

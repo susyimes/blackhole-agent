@@ -1,0 +1,12 @@
+diff --git a/src/blackhole_agent/harness_eval.py b/src/blackhole_agent/harness_eval.py
+index 1de9819f36cf488b9866a1ef8ab2e449fd212943..04057ac0d0d3d058f3e7aeddb94904f3ac4a2427 100644
+--- a/src/blackhole_agent/harness_eval.py
++++ b/src/blackhole_agent/harness_eval.py
+@@ -1494,7 +1494,6 @@ def build_agent_harness_eval_control_plane(
+         and claim_evaluation.get("mapping_status") in {"all_mapped", "partial"}
+     )
+     route_activation_allowed = activation_gate.get("local_eval_activation_allowed") is True
+-    blocked_before_route_selection = not route_activation_allowed
+     recovery_blockers = []
+     if route_status == "review_only":
+         recovery_blockers.append("safety_boundary_human_review_required")
