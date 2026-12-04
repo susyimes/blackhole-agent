@@ -70,7 +70,7 @@ from blackhole_agent.pattern_register import (
 )
 from blackhole_agent.promotion_replay import retain_rejected_snapshot
 from blackhole_agent.publication_resilience import PublicationResult, publish_lineage
-from blackhole_agent.revision_checkout import CheckoutRemainder, resume_checkout
+from blackhole_agent.revision_checkout import CheckoutRemainder, add_mission_worktree, resume_checkout
 from blackhole_agent.soul import read_soul_snapshot, render_soul_layer
 from blackhole_agent.validation_replay import (
     VALIDATION_REPLAY_TIMEOUT_SECONDS,
@@ -373,9 +373,10 @@ def run_command(
     check: bool = True,
     input_bytes: bytes | None = None,
     exact_stdout: bool = False,
+    stdout_errors: str | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
-    errors = "strict" if exact_stdout else "replace"
+    errors = stdout_errors or ("strict" if exact_stdout else "replace")
     environment = {} if env is None else {"env": env}
     if command_runner is subprocess.run:
         completed = run_captured_process(
@@ -390,7 +391,7 @@ def run_command(
             completed.stderr = completed.stderr.decode("utf-8", errors="replace")
     else:
         completed = command_runner(
-            command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors=errors, timeout=timeout,
             **environment,
         )
     if check and completed.returncode != 0:
@@ -666,26 +667,19 @@ def create_mission(
             if (state.mission_id, Path(state.repo_path), Path(state.workspace_path)) != (mission_id, repo_path, workspace):
                 raise ValueError("Mission state does not match the pending checkout")
         else:
-            state, resolution, recovered = _prepare_mission_creation(
+            state, resolution, expansion = _prepare_mission_creation(
                 repo_path=repo_path, workspace=workspace, intent_path=intent_path, mission_id=mission_id,
                 target_branch=target_branch, branch_prefix=branch_prefix, goal=goal, done_when=done_when,
                 kernel=kernel, model=model, profile=profile, timeout_seconds=timeout_seconds,
                 command_runner=command_runner, kernel_resolver=kernel_resolver,
             )
-            if not recovered:
-                parent.mkdir(parents=True, exist_ok=True)
-                command = ["git"]
-                configured = run_command(["git", "config", "--get", "checkout.workers"], cwd=repo_path,
-                                         command_runner=command_runner, check=False)
-                if configured.returncode == 1:
-                    command.extend(["-c", f"checkout.workers={min(4, os.cpu_count() or 1)}"])
-                try:
-                    run_command([*command, "worktree", "add", "-b", state.branch, str(workspace), state.base_head],
-                                cwd=repo_path, command_runner=command_runner, timeout=WORKTREE_SETUP_TIMEOUT_SECONDS)
-                except subprocess.TimeoutExpired:
-                    if not _recover_mission_checkout(repo_path, workspace, state, command_runner):
-                        raise
-                    recovered = True
+            recovered = expansion is None
+            if expansion is not None:
+                recovered = add_mission_worktree(
+                    repo_path, workspace, state.branch, state.base_head, sparse=bool(expansion.get("sparse_checkout")),
+                    timeout=WORKTREE_SETUP_TIMEOUT_SECONDS, run=partial(run_command, command_runner=command_runner),
+                    recover=partial(_recover_mission_checkout, repo_path, workspace, state, command_runner),
+                )
                 if git_head(workspace, command_runner=command_runner) != state.base_head:
                     raise RuntimeError(f"Checkout moved from the admitted commit. Preserved at {workspace}")
             ensure_git_longpaths(workspace, command_runner=command_runner)
@@ -728,7 +722,7 @@ def _recover_mission_checkout(
 ) -> bool:
     def git(*args: str, cwd: Path, **kwargs: Any) -> str:
         return run_command(["git", "--no-optional-locks", *args], cwd=cwd,
-                           command_runner=command_runner, exact_stdout=True, **kwargs).stdout
+                           command_runner=command_runner, exact_stdout=True, stdout_errors="surrogateescape", **kwargs).stdout
 
     return resume_checkout(repo_path, workspace, state.branch, state.base_head, git,
                            partial(_authorize_checkout, repo_path, state.base_head, command_runner))
@@ -739,21 +733,22 @@ def _prepare_mission_creation(
     target_branch: str, branch_prefix: str, goal: str, done_when: str,
     kernel: str, model: str | None, profile: str | None, timeout_seconds: int,
     command_runner: Callable[..., Any], kernel_resolver: Callable[..., tuple[str, dict[str, Any]]],
-) -> tuple[UnboundMission, dict[str, Any], bool]:
+) -> tuple[UnboundMission, dict[str, Any], dict[str, Any] | None]:
     """Recover an owned checkout or budget a pinned revision before materializing it."""
     if intent_path.is_file():
         intent = json.loads(intent_path.read_bytes())
         state = UnboundMission.from_dict(intent["state"])
         if (state.mission_id, Path(state.repo_path), Path(state.workspace_path)) != (mission_id, repo_path, workspace):
             raise ValueError("Creation intent does not match the pending checkout")
-        existing = os.path.lexists(workspace)
-        if not existing:
-            _authorize_checkout(repo_path, state.base_head, command_runner)
-        elif not _recover_mission_checkout(repo_path, workspace, state, command_runner):
+        if not os.path.lexists(workspace):
+            expansion = _authorize_checkout(repo_path, state.base_head, command_runner)["expansion"]
+            return state, intent["kernel_resolution"], expansion
+        if not _recover_mission_checkout(repo_path, workspace, state, command_runner):
             raise RuntimeError(f"Interrupted checkout is incomplete or changed. Preserved at {workspace}")
-        return state, intent["kernel_resolution"], existing
+        return state, intent["kernel_resolution"], None
     kernel, resolution = kernel_resolver(kernel)
-    base_head = _authorize_checkout(repo_path, target_branch, command_runner)["expansion"]["checkout_commit"]
+    expansion = _authorize_checkout(repo_path, target_branch, command_runner)["expansion"]
+    base_head = expansion["checkout_commit"]
     operator_supplied = bool(goal.strip())
     if not operator_supplied and (forced := required_pattern_mission(repo_path)):
         goal, done_when = forced["goal"], done_when.strip() or forced["done_when"]
@@ -769,7 +764,7 @@ def _prepare_mission_creation(
         base_head=base_head, last_milestone_head=base_head,
     )
     atomic_write_json(intent_path, {"state": asdict(state), "kernel_resolution": resolution})
-    return state, resolution, False
+    return state, resolution, expansion
 
 
 def repository_snapshot(

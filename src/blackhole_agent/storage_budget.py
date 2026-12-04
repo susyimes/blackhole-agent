@@ -20,12 +20,13 @@ import stat
 import subprocess
 import time
 import urllib.parse
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from blackhole_agent.revision_checkout import CheckoutRemainder, parse_worktrees
+from blackhole_agent.revision_checkout import CheckoutRemainder, MissingCheckoutBlobs, parse_worktrees, quote_checkout
 
 POLICY_ID = "BA_LOCAL_STORAGE_BUDGET_V1"
 SCHEMA_VERSION = 1
@@ -963,7 +964,6 @@ def authorize_mission_worktree(
     remaining: CheckoutRemainder | None = None,
 ) -> dict[str, Any]:
     """Price the requested commit against shared storage after eligible reclamation."""
-    from blackhole_agent.revision_checkout import checkout_payload_bytes
     from blackhole_agent.unbound import git_text
 
     repo = Path(repo_path)
@@ -978,37 +978,39 @@ def authorize_mission_worktree(
         pricing_details.update(resume_workspace=str(remaining.worktree), missing_path_count=len(remaining.paths))
     try:
         try:
-            price = checkout_payload_bytes(repo, target_head, remaining=remaining)
+            quote = quote_checkout(repo, target_head, remaining=remaining)
         except subprocess.TimeoutExpired:
             # Restart from a clean scratch index, on the same pinned revision.
             pricing_details["pricing_retried"] = True
-            price = checkout_payload_bytes(repo, target_head, remaining=remaining, timeout=120)
+            quote = quote_checkout(repo, target_head, remaining=remaining, timeout=120)
+        price = quote.payload_bytes
+        if quote.sparse:
+            pricing_details["sparse_checkout"] = True
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = getattr(error, "stderr", None)
         pricing_details["pricing_error"] = (detail.decode(errors="replace").strip() if detail else str(error))[-500:]
-        if isinstance(error, FileNotFoundError) or (
+        trees, unavailable = [], {}
+        if isinstance(error, MissingCheckoutBlobs):
+            unavailable = error.paths
+        elif isinstance(error, FileNotFoundError) or (
             isinstance(error, subprocess.CalledProcessError) and {"read-tree", "ls-files"}.intersection(error.cmd)
         ):
-            try:
+            with suppress(OSError, subprocess.SubprocessError):  # Keep the original pricing diagnostic.
                 trees, unavailable = checkout_gaps(repo, target_head)
                 if remaining is not None and unavailable:
                     paths = set(remaining.paths)
                     unavailable = {name: oid for name, oid in unavailable.items() if os.fsencode(name) in paths}
-            except (OSError, subprocess.SubprocessError):
-                trees, unavailable = [], {}  # Keep the original pricing diagnostic.
-            if trees:
-                pricing_details["unavailable_trees"] = trees
-                pricing_details["pricing_error"] = f"Unavailable Git checkout trees: {', '.join(trees[:3])}"
-            elif unavailable:
-                pricing_details["unavailable_blobs"] = unavailable
-                pricing_details["pricing_error"] = (
-                    f"Unavailable Git blobs for {len(unavailable)} checkout path(s), including {next(iter(unavailable))!r}"
-                )
-            if trees or unavailable:
-                command = "repair-checkout" if trees else "repair-checkout-blobs"
-                pricing_details["repair_command"] = [
-                    "blackhole-unbound", command, target_head, "--repo-path", str(repo.resolve()),
-                ]
+        if trees:
+            pricing_details["unavailable_trees"] = trees
+            pricing_details["pricing_error"] = f"Unavailable Git checkout trees: {', '.join(trees[:3])}"
+        elif unavailable:
+            pricing_details["unavailable_blobs"] = unavailable
+            pricing_details["pricing_error"] = (
+                f"Unavailable Git blobs for {len(unavailable)} checkout path(s), including {next(iter(unavailable))!r}"
+            )
+        if trees or unavailable:
+            command = "repair-checkout" if trees else "repair-checkout-blobs"
+            pricing_details["repair_command"] = ["blackhole-unbound", command, target_head, "--repo-path", str(repo.resolve())]
         price = None
     before = measure_roots(roots)
     after = before

@@ -410,8 +410,13 @@ reviewed commit. If the commit is unavailable from both the publisher and the
 receivers, publication stops and reports the missing commit ID.
 
 Before creating a mission branch, the storage budget resolves the target commit
-and prices its full tracked checkout with Git's line-ending, encoding, and ident
-conversions. The storage receipt records that commit in `expansion.checkout_commit`
+and prices the files Git will check out, including line-ending, encoding, and
+ident conversions. If the controller uses a sparse checkout, `blackhole-unbound start`
+inherits its selection. The creator checks the new worktree's own rules before
+writing files. After an interruption, it can rebuild a missing index from those
+rules and charge only for files still missing. [Git sparse checkout](https://git-scm.com/docs/git-sparse-checkout)
+
+The storage receipt records the commit in `expansion.checkout_commit`
 and its payload in `expansion.additional_bytes`. Existing controller caches count
 once in measured usage. Git metadata and subsequent environment setup fall outside
 the tracked-file estimate. Link entries are charged at their literal length.

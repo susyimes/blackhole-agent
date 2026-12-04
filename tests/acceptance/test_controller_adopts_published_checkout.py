@@ -1,14 +1,4 @@
-"""Outcome probe: a published commit becomes the controller checkout.
-
-A clean controller checkout that is behind a published descendant commit is
-fast-forwarded so HEAD equals that commit, and a fresh interpreter reads the
-marker file that exists only at the published value. A dirty checkout stays
-put. A commit that is not a descendant is refused, and no command resets
-history. The previous milestone leaves the checkout behind, so the same probe
-reports passed=false. Both outcomes exit 0.
-"""
-
-from __future__ import annotations
+"""Replay controller adoption against clean, dirty and diverged Git checkouts."""
 
 import json
 import subprocess
@@ -17,197 +7,90 @@ import tempfile
 from pathlib import Path
 
 
-def _git(repo: Path, *arguments: str) -> str:
-    completed = subprocess.run(
-        ["git", *arguments],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
-    return (completed.stdout or "").strip()
+def git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=repo, stderr=subprocess.PIPE, encoding="utf-8").strip()
 
 
-def _init(root: Path) -> Path:
-    repo = root / "controller"
+def prepare_checkout(repo: Path, case: str = "clean") -> str:
+    """Create a stale controller and return the proposed commit."""
     repo.mkdir(parents=True)
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.email", "controller@test.local")
-    _git(repo, "config", "user.name", "Controller Test")
-    _git(repo, "config", "core.autocrlf", "false")
-    source = repo / "src"
-    source.mkdir()
-    (source / "published_marker.py").write_text('VALUE = "stale"\n', encoding="utf-8")
-    (repo / "README.md").write_text("seed\n", encoding="utf-8")
-    _git(repo, "add", "src/published_marker.py", "README.md")
-    _git(repo, "commit", "-m", "stale controller")
-    return repo
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.email", "controller@test.local")
+    git(repo, "config", "user.name", "Controller Test")
+    git(repo, "config", "core.autocrlf", "false")
+    marker = repo / "src/published_marker.py"
+    marker.parent.mkdir()
+    readme = repo / "README.md"
+    readme.write_text("seed\n", encoding="utf-8")
+    marker.write_text('VALUE = "stale"\n', encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "stale controller")
+
+    def marker_branch(name):
+        git(repo, "checkout", "-b", name)
+        marker.write_text(f'VALUE = "{name}"\n', encoding="utf-8")
+        git(repo, "commit", "-am", name)
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "main")
+        return head
+
+    target = marker_branch("published")
+    git(repo, "update-ref", "refs/remotes/origin/main", target)
+    if case == "dirty":
+        readme.write_text("dirty local\n", encoding="utf-8")
+    elif case == "diverged":
+        target = marker_branch("side")
+        readme.write_text("local edit\n", encoding="utf-8")
+        git(repo, "commit", "-am", "local main")
+    return target
 
 
-def _publish(repo: Path) -> str:
-    _git(repo, "checkout", "-b", "published")
-    (repo / "src" / "published_marker.py").write_text('VALUE = "published"\n', encoding="utf-8")
-    _git(repo, "add", "src/published_marker.py")
-    _git(repo, "commit", "-m", "publish controller")
-    published = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "update-ref", "refs/remotes/origin/main", published)
-    _git(repo, "checkout", "main")
-    return published
+def read_marker(repo):
+    script = "import sys; sys.path.insert(0, 'src'); from published_marker import VALUE; print(VALUE)"
+    run = subprocess.run([sys.executable, "-I", "-B", "-c", script], cwd=repo, capture_output=True, text=True)
+    return run.stdout.strip() if run.returncode == 0 else ""
 
 
-def _diverge(repo: Path) -> str:
-    _git(repo, "checkout", "-b", "side")
-    (repo / "src" / "published_marker.py").write_text('VALUE = "side"\n', encoding="utf-8")
-    _git(repo, "add", "src/published_marker.py")
-    _git(repo, "commit", "-m", "side commit")
-    side = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "checkout", "main")
-    (repo / "README.md").write_text("local edit\n", encoding="utf-8")
-    _git(repo, "add", "README.md")
-    _git(repo, "commit", "-m", "local main")
-    return side
-
-
-def _read_marker(repo: Path) -> str:
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            (
-                "import importlib, sys\n"
-                "from pathlib import Path\n"
-                "sys.path.insert(0, str(Path(sys.argv[1]) / 'src'))\n"
-                "mod = importlib.import_module('published_marker')\n"
-                "sys.stdout.write(mod.VALUE)\n"
-            ),
-            str(repo),
-        ],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if completed.returncode != 0:
-        return ""
-    return (completed.stdout or "").strip()
-
-
-def _uses_reset(report: dict) -> bool:
-    if report.get("reset_used") is True:
-        return True
+def observe(repo, case, adopt):
+    target = prepare_checkout(repo, case)
+    before = git(repo, "rev-parse", "HEAD")
+    readme = repo / "README.md"
+    original = readme.read_text(encoding="utf-8")
+    report = adopt(repo, target)
+    reset = report.get("reset_used") is True
     for command in report.get("commands") or []:
-        parts = str(command).split()
-        if "reset" in parts or "--hard" in parts:
-            return True
-    return False
+        if {"reset", "--hard"}.intersection(command.split() if isinstance(command, str) else command):
+            reset = True
+    row = dict(head_before=before, head_after=git(repo, "rev-parse", "HEAD"), adopted=report.get("adopted"),
+               reason=report.get("reason"), reset_used=reset)
+    if case == "clean":
+        row.update(moved=report.get("moved"), published=target, marker=read_marker(repo))
+        passed = (row["adopted"] is True and row["moved"] is True and row["head_after"] == target != before
+                  and row["marker"] == "published")
+    else:
+        row.update(readme=readme.read_text(encoding="utf-8"), readme_before=original)
+        reason = "dirty" if case == "dirty" else "not_fast_forward"
+        passed = (row["adopted"] is False and row["reason"] == reason and row["head_after"] == before
+                  and row["readme"] == original == ("dirty local\n" if case == "dirty" else "local edit\n"))
+    return passed and not reset, row
 
 
-def _scenario_clean(parent: Path, adopt) -> dict:
-    repo = _init(parent / "clean")
-    published = _publish(repo)
-    before = _git(repo, "rev-parse", "HEAD")
-    report = adopt(repo, published)
-    return {
-        "adopted": report.get("adopted"),
-        "moved": report.get("moved"),
-        "reason": report.get("reason"),
-        "head_before": before,
-        "head_after": _git(repo, "rev-parse", "HEAD"),
-        "published": published,
-        "marker": _read_marker(repo),
-        "reset_used": _uses_reset(report),
-    }
-
-
-def _scenario_dirty(parent: Path, adopt) -> dict:
-    repo = _init(parent / "dirty")
-    published = _publish(repo)
-    (repo / "README.md").write_text("dirty local\n", encoding="utf-8")
-    before = _git(repo, "rev-parse", "HEAD")
-    report = adopt(repo, published)
-    return {
-        "adopted": report.get("adopted"),
-        "reason": report.get("reason"),
-        "head_before": before,
-        "head_after": _git(repo, "rev-parse", "HEAD"),
-        "readme": (repo / "README.md").read_text(encoding="utf-8"),
-        "reset_used": _uses_reset(report),
-    }
-
-
-def _scenario_diverged(parent: Path, adopt) -> dict:
-    repo = _init(parent / "diverged")
-    side = _diverge(repo)
-    before = _git(repo, "rev-parse", "HEAD")
-    readme = (repo / "README.md").read_text(encoding="utf-8")
-    report = adopt(repo, side)
-    return {
-        "adopted": report.get("adopted"),
-        "reason": report.get("reason"),
-        "head_before": before,
-        "head_after": _git(repo, "rev-parse", "HEAD"),
-        "readme": (repo / "README.md").read_text(encoding="utf-8"),
-        "readme_before": readme,
-        "reset_used": _uses_reset(report),
-    }
-
-
-def _passed(clean: dict, dirty: dict, diverged: dict) -> bool:
-    return (
-        clean.get("adopted") is True
-        and clean.get("moved") is True
-        and clean.get("head_after") == clean.get("published")
-        and clean.get("head_before") != clean.get("published")
-        and clean.get("marker") == "published"
-        and clean.get("reset_used") is False
-        and dirty.get("adopted") is False
-        and dirty.get("reason") == "dirty"
-        and dirty.get("head_after") == dirty.get("head_before")
-        and dirty.get("readme") == "dirty local\n"
-        and dirty.get("reset_used") is False
-        and diverged.get("adopted") is False
-        and diverged.get("reason") == "not_fast_forward"
-        and diverged.get("head_after") == diverged.get("head_before")
-        and diverged.get("readme") == diverged.get("readme_before")
-        and diverged.get("reset_used") is False
-    )
-
-
-def main() -> None:
-    observed: dict = {"imported": False}
-    try:
-        from blackhole_agent.controller_adoption import adopt_published_controller
-    except Exception as exc:
-        adopt_published_controller = None
-        observed["import_error"] = exc.__class__.__name__
-
+def main():
     with tempfile.TemporaryDirectory(prefix="controller-adopt-") as temporary:
         parent = Path(temporary)
-        if adopt_published_controller is None:
-            repo = _init(parent / "baseline")
-            published = _publish(repo)
-            head = _git(repo, "rev-parse", "HEAD")
-            observed.update(
-                {
-                    "head": head,
-                    "published": published,
-                    "marker": _read_marker(repo),
-                    "adopted": False,
-                }
-            )
+        try:
+            from blackhole_agent.controller_adoption import adopt_published_controller
+        except ImportError as exc:
+            repo = parent / "baseline"
+            published = prepare_checkout(repo)
+            observed = dict(imported=False, import_error=type(exc).__name__, adopted=False, published=published,
+                            head=git(repo, "rev-parse", "HEAD"), marker=read_marker(repo))
             passed = False
         else:
-            observed["imported"] = True
-            clean = _scenario_clean(parent, adopt_published_controller)
-            dirty = _scenario_dirty(parent, adopt_published_controller)
-            diverged = _scenario_diverged(parent, adopt_published_controller)
-            observed.update({"clean": clean, "dirty": dirty, "diverged": diverged})
-            passed = _passed(clean, dirty, diverged)
+            outcomes = {case: observe(parent / case, case, adopt_published_controller)
+                        for case in ("clean", "dirty", "diverged")}
+            passed = all(ok for ok, _ in outcomes.values())
+            observed = dict(imported=True, **{case: row for case, (_, row) in outcomes.items()})
     print(json.dumps({"passed": passed, "observed": observed}, sort_keys=True))
 
 
